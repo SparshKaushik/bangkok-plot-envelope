@@ -10,7 +10,9 @@
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "bake": "node scripts/bake-zones.mjs",
-    "format": "prettier --write \"src/**/*.{ts,tsx}\""
+    "format": "prettier --write \"src/**/*.{ts,tsx}\"",
+    "extract-buildings": "node scripts/extract-buildings.mjs",
+    "deploy": "npm run build && npx -y wrangler@4.166.0 pages deploy dist --project-name bangkok-plot-envelope --branch main"
   },
   "dependencies": {
     "clipper2-ts": "3.0.0",

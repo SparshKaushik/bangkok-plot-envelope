@@ -1,4 +1,4 @@
-// Plot edges on the map: coloured lines by edge kind + clickable HTML labels at midpoints.
+// Plot edges on the map: coloured lines by edge kind + clickable HTML labels next to each edge.
 import { Marker, type GeoJSONSource, type Map as MLMap } from 'maplibre-gl';
 import type { LngLat } from '../geo/local';
 
@@ -6,6 +6,8 @@ export interface EdgeLabel {
   index: number;
   a: LngLat;
   b: LngLat;
+  /** where the label goes */
+  at: LngLat;
   kind: 'road' | 'private' | 'water';
   text: string;
   selected: boolean;
@@ -54,13 +56,16 @@ export class EdgeOverlay {
         this.markers[i] = m;
       }
       const el = m.getElement() as HTMLButtonElement;
-      el.className = `edge-label ${e.kind}${e.selected ? ' selected' : ''}`;
+      // classList, not className: MapLibre's own marker classes (position: absolute) must stay.
+      el.classList.remove('road', 'private', 'water');
+      el.classList.add(e.kind);
+      el.classList.toggle('selected', e.selected);
       el.textContent = e.text;
       el.onclick = (ev) => {
         ev.stopPropagation();
         this.onSelect(e.index);
       };
-      m.setLngLat([(e.a[0] + e.b[0]) / 2, (e.a[1] + e.b[1]) / 2]);
+      m.setLngLat(e.at);
     });
   }
 

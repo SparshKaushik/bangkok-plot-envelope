@@ -23,6 +23,8 @@ npm run build      # type-check + production build into dist/
 
 Needs Node 20.19+ or 22.12+ (Vite 8). The site is static: `dist/` can be served by any static host.
 
+Deploy (Cloudflare Pages): `npm run extract-buildings` once (needs the `pmtiles` CLI), then `npm run deploy` with `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` set.
+
 ## How it works
 
 ```

@@ -264,7 +264,7 @@ export function App() {
     if (!ov || !ready) return;
     if (!plot || drawing) return ov.clear();
     ov.update(
-      plot.edges.map((_e, i) => {
+      plot.edges.map((e, i) => {
         const s = rows[i]?.spec ?? { kind: 'private' };
         const text =
           s.kind === 'road'
@@ -276,6 +276,8 @@ export function App() {
           index: i,
           a: plot.ringLngLat[i],
           b: plot.ringLngLat[(i + 1) % plot.ringLngLat.length],
+          // label 5 m outside the edge midpoint, clear of the massing
+          at: plot.frame.toLngLat([(e.a[0] + e.b[0]) / 2 + 5 * e.normal[0], (e.a[1] + e.b[1]) / 2 + 5 * e.normal[1]]),
           kind: s.kind,
           text,
           selected: selectedEdge === i,
