@@ -422,6 +422,13 @@ export function App() {
   // --- street view (Google Street View AR + zero-key 3D pedestrian fallback)
   const svEdges = useMemo(() => (plot ? streetEdges(plot, rows) : []), [plot, rows]);
   const roadEdgeIndices = useMemo(() => rows.map((r, i) => (r.spec.kind === 'road' ? i : -1)).filter((i) => i >= 0), [rows]);
+  const roadWidths = useMemo(() => {
+    const out: Record<number, number> = {};
+    rows.forEach((r, i) => {
+      if (r.spec.kind === 'road' && r.spec.roadWidth != null) out[i] = r.spec.roadWidth;
+    });
+    return out;
+  }, [rows]);
   const enterStreet = (edge = svEdges[0]) => {
     const map = mapRef.current?.getMap();
     if (!map || !plot || edge == null) return;
@@ -947,6 +954,7 @@ export function App() {
           <GoogleStreetViewAR
             plot={plot}
             roadEdgeIndices={roadEdgeIndices}
+            roadWidths={roadWidths}
             designs={designs}
             selectedDesign={Math.min(selDesign, Math.max(0, designs.length - 1))}
             onSelectDesign={setSelDesign}
