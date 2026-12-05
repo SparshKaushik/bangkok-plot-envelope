@@ -12,45 +12,46 @@ interface Props {
   type: BuildingType;
 }
 
-/** Floating key for everything drawn in 3D. */
+/** Key for everything drawn in 3D (shown in a popover from the layers pill). */
 export function MapLegend({ hasPlot, envelopes, show, massing, type }: Props) {
   return (
-    <div className="map-legend" aria-label="Map legend">
-      <div className="ml-group">
-        <span className="ml-item">
-          <i className="ml-sw" style={{ background: '#c9c4bb' }} /> Height mapped
-        </span>
-        <span className="ml-item" title="No height or floor count in the source data: height is a default for the building's class">
-          <i className="ml-sw est" /> Height estimated
-        </span>
+    <div className="legend" aria-label="Map legend">
+      <div className="legend-h">Context buildings</div>
+      <div className="legend-item">
+        <i className="ml-sw" style={{ background: '#c9c4bb' }} /> Height mapped <small>OSM / Overture</small>
       </div>
-      {hasPlot && envelopes && ((show.B && envelopes.B.available) || (show.C && envelopes.C.available)) && (
-        <div className="ml-group">
-          {show.B && envelopes.B.available && (
-            <span className="ml-item">
-              <i className="ml-sw" style={{ background: 'rgba(18,184,134,.45)', borderColor: '#0b7a5a' }} /> Mid-rise envelope
-            </span>
-          )}
-          {show.C && envelopes.C.available && (
-            <span className="ml-item">
-              <i className="ml-sw" style={{ background: 'rgba(112,72,232,.35)', borderColor: '#5235b8' }} /> High-rise envelope
-            </span>
-          )}
-        </div>
-      )}
-      {hasPlot && massing && (
-        <div className="ml-group">
-          <span className="ml-item">
-            <i className="ml-sw" style={{ background: MAIN_COLOR[type] }} /> {MAIN_LABEL[type]}
-          </span>
-          <span className="ml-item">
-            <i className="ml-sw" style={{ background: '#b9bec5' }} /> Parking
-          </span>
-          <span className="ml-item">
-            <i className="ml-sw" style={{ background: '#8d8577' }} /> Ground floor
-          </span>
-        </div>
-      )}
+      <div className="legend-item" title="No height or floor count in the source data: height is a default for the building's class">
+        <i className="ml-sw est" /> Height estimated <small>class default</small>
+      </div>
+      <div className="legend-h">Allowed envelopes</div>
+      <div className={`legend-item${show.B && envelopes?.B.available ? '' : ' off'}`}>
+        <i className="ml-sw" style={{ background: 'rgba(16,185,129,.45)', borderColor: '#34d399' }} /> B · Mid-rise envelope
+      </div>
+      <div className={`legend-item${show.C && envelopes?.C.available ? '' : ' off'}`}>
+        <i className="ml-sw" style={{ background: 'rgba(139,92,246,.4)', borderColor: '#a78bfa' }} /> C · High-rise envelope
+      </div>
+      <div className="legend-item">
+        <i className="ml-sw line" style={{ background: '#38bdf8' }} /> Plot boundary
+      </div>
+      <div className="legend-h">Concept massing</div>
+      <div className={`legend-item${hasPlot && massing ? '' : ' off'}`}>
+        <i className="ml-sw" style={{ background: MAIN_COLOR[type] }} /> {MAIN_LABEL[type]}
+      </div>
+      <div className={`legend-item${hasPlot && massing ? '' : ' off'}`}>
+        <i className="ml-sw" style={{ background: '#b9bec5' }} /> Parking
+      </div>
+      <div className={`legend-item${hasPlot && massing ? '' : ' off'}`}>
+        <i className="ml-sw" style={{ background: '#8d8577' }} /> Ground floor
+      </div>
+      <div className="legend-h">Plot edges</div>
+      <div className="legend-item">
+        <i className="ml-sw line" style={{ background: '#e8590c' }} /> Road
+        <i className="ml-sw line" style={{ background: '#868e96', marginLeft: 10 }} /> Neighbour
+        <i className="ml-sw line" style={{ background: '#1c7ed6', marginLeft: 10 }} /> Water
+      </div>
+      <p className="legend-foot">
+        Hover a building for its height source. Basemap © OpenFreeMap / OpenStreetMap; buildings © Overture Maps.
+      </p>
     </div>
   );
 }

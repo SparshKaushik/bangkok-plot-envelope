@@ -1,44 +1,50 @@
 import { useState } from 'react';
-import type { Design } from '../engine/designs';
+import type { Check, Design } from '../engine/designs';
 import type { BuildingType } from '../engine/types';
+import { fmt } from './hooks';
 
-const fmt = (n: number, d = 0) => n.toLocaleString('en-US', { maximumFractionDigits: d, minimumFractionDigits: d });
 const MAIN_LABEL: Record<BuildingType, string> = { condo: 'Residential', hotel: 'Hotel', office: 'Office' };
 const NET_LABEL: Record<BuildingType, string> = { condo: 'Saleable area (NSA)', hotel: 'Room area (net)', office: 'Lettable area (NLA)' };
 const UNIT_LABEL: Record<BuildingType, string> = { condo: 'units', hotel: 'keys', office: '' };
+const UNIT_SHORT: Record<BuildingType, string> = { condo: 'u', hotel: 'keys', office: '' };
 const STATUS = { pass: '✓', fail: '✕', warn: '!', info: 'i' } as const;
 
-export function DesignsCard({
-  designs,
-  type,
-  selected,
-  onSelect,
-}: {
-  designs: Design[];
-  type: BuildingType;
-  selected: number;
-  onSelect(i: number): void;
-}) {
+/** Status chip for a design: which regime it fits, or that it fails. */
+export function designBadge(d: Design): { text: string; tone: 'B' | 'C' | 'bad' } {
+  if (d.feasible) return { text: `Fits ${d.regime}`, tone: d.regime === 'C' ? 'C' : 'B' };
+  return { text: d.totals ? 'Fails' : 'N/A', tone: 'bad' };
+}
+
+/** One compact KPI line for the dock: `13,200 m² · 24 fl · 248 u`. */
+export function designKpiLine(d: Design, type: BuildingType): string {
+  const t = d.totals;
+  if (!t) return 'No buildable massing';
+  const parts = [`${fmt(t.gfa)} m²`, `${t.floors} fl`];
+  if (type === 'office') parts.push(`${fmt(t.net)} m² NLA`);
+  else parts.push(`${t.units} ${UNIT_SHORT[type]}`);
+  return parts.join(' · ');
+}
+
+/** Pass/total over the checks that can pass or fail (info rows excluded). */
+export function checkScore(checks: Check[]) {
+  const counted = checks.filter((c) => c.status !== 'info');
+  const pass = counted.filter((c) => c.status === 'pass').length;
+  const fail = counted.some((c) => c.status === 'fail');
+  const warn = counted.some((c) => c.status === 'warn');
+  return { pass, total: counted.length, tone: fail ? 'bad' : warn ? 'warn' : 'ok' } as const;
+}
+
+/** Full detail for one concept design: KPIs, reconciled areas, floor schedule, checklist, notes. */
+export function DesignBreakdown({ design: d, type }: { design: Design; type: BuildingType }) {
   const [showFloors, setShowFloors] = useState(false);
-  const d = designs[selected] ?? designs[0];
-  if (!d) return null;
   const t = d.totals;
   return (
     <div className="designs">
-      <div className="design-tabs">
-        {designs.map((x, i) => (
-          <button key={x.id} className={`${i === selected ? 'on' : ''} ${x.feasible ? 'ok' : 'bad'}`} onClick={() => onSelect(i)}>
-            <span className="dt-name">{x.name}</span>
-            <span className={`dt-badge ${x.feasible ? 'ok' : 'bad'}`}>{x.feasible ? `fits ${x.regime}` : x.totals ? 'fails' : 'n/a'}</span>
-            {x.totals && <span className="dt-gfa">{fmt(x.totals.gfa)} m²</span>}
-          </button>
-        ))}
-      </div>
       <p className="design-tag">{d.tagline}</p>
-      {!t && <div className="design-fail">{d.reason}</div>}
+      {!t && <div className="callout bad">{d.reason}</div>}
       {t && (
         <>
-          {!d.feasible && <div className="design-fail">Fails: {d.reason}</div>}
+          {!d.feasible && <div className="callout bad">Fails: {d.reason}</div>}
           <div className="dkpis">
             <div>
               <b>{fmt(t.gfa)}</b>
@@ -75,6 +81,7 @@ export function DesignsCard({
             </div>
           </div>
 
+          <div className="section-h">Area breakdown</div>
           <table className="areas">
             <tbody>
               <tr>
@@ -116,8 +123,8 @@ export function DesignsCard({
             </tbody>
           </table>
 
-          <button className="link" onClick={() => setShowFloors((v) => !v)}>
-            {showFloors ? 'Hide' : 'Show'} floor schedule ({d.floors.length})
+          <button className="link" aria-expanded={showFloors} onClick={() => setShowFloors((v) => !v)}>
+            {showFloors ? '▾ Hide' : '▸ Show'} floor schedule ({d.floors.length})
           </button>
           {showFloors && (
             <table className="floors">
@@ -153,10 +160,13 @@ export function DesignsCard({
             </table>
           )}
 
+          <div className="section-h">Checklist</div>
           <div className="checks">
             {d.checks.map((c) => (
               <div key={c.id} className={`check-row ${c.status}`}>
-                <span className={`ck ${c.status}`}>{STATUS[c.status]}</span>
+                <span className={`ck ${c.status}`} aria-label={c.status}>
+                  {STATUS[c.status]}
+                </span>
                 <div className="ck-body">
                   <div className="ck-top">
                     <span className="ck-label">{c.label}</span>
@@ -170,11 +180,14 @@ export function DesignsCard({
             ))}
           </div>
           {d.notes.length > 0 && (
-            <ul className="notes">
-              {d.notes.map((n, i) => (
-                <li key={i}>{n}</li>
-              ))}
-            </ul>
+            <>
+              <div className="section-h">Design notes</div>
+              <ul className="notes">
+                {d.notes.map((n, i) => (
+                  <li key={i}>{n}</li>
+                ))}
+              </ul>
+            </>
           )}
         </>
       )}
