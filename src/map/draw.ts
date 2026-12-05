@@ -115,7 +115,9 @@ export function createPlotDraw(map: MLMap, onChange: (ring: LngLat[] | null) => 
     },
     setPlot(ring) {
       draw.clear();
-      const closed = [...ring, ring[0]];
+      // terra-draw rejects coordinates with > 9 decimals; 7 dp is ~1 cm.
+      const r7 = ring.map(([x, y]) => [Math.round(x * 1e7) / 1e7, Math.round(y * 1e7) / 1e7] as LngLat);
+      const closed = [...r7, r7[0]];
       const [res] = draw.addFeatures([
         { type: 'Feature', geometry: { type: 'Polygon', coordinates: [closed] }, properties: { mode: 'polygon' } },
       ]);

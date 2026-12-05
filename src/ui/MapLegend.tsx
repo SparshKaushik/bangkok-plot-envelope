@@ -24,7 +24,7 @@ export function MapLegend({ hasPlot, envelopes, show, massing, type }: Props) {
           <i className="ml-sw est" /> Height estimated
         </span>
       </div>
-      {hasPlot && envelopes && (show.B || show.C) && (
+      {hasPlot && envelopes && ((show.B && envelopes.B.available) || (show.C && envelopes.C.available)) && (
         <div className="ml-group">
           {show.B && envelopes.B.available && (
             <span className="ml-item">

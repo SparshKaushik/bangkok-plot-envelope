@@ -9,7 +9,9 @@ export function ZoneCard({ zone, onJump }: { zone: ZoneLookup; onJump(id: string
           {zone.zone ?? '—'}
         </span>
         <div>
-          <div className="zone-name">{info ? info.nameEn : zone.zone ? 'Not a regulated zone class' : 'No zone at this point'}</div>
+          <div className="zone-name">
+            {info ? info.nameEn : zone.zone ? 'Not a regulated zone class' : 'Outside the Bangkok land-use map'}
+          </div>
           <div className="zone-sub" lang="th">
             {info?.nameTh ?? ''} {zone.subzone ? `· block ${zone.subzone}` : ''}
           </div>
@@ -31,8 +33,17 @@ export function ZoneCard({ zone, onJump }: { zone: ZoneLookup; onJump(id: string
 
       {!zone.supported && (
         <div className="notice">
-          <strong>Outside the supported zone.</strong> This tool models zone {SUPPORTED_ZONE} only, so no envelope or designs are computed
-          here.
+          {zone.zone ? (
+            <>
+              <strong>Outside the supported zone.</strong> This tool models zone {SUPPORTED_ZONE} only, so no envelope or designs are
+              computed here.
+            </>
+          ) : (
+            <>
+              <strong>No zoning here.</strong> The plot's centre is outside the 2013 Bangkok Comprehensive Plan map (outside Bangkok, or on
+              a river or major road). This tool models zone {SUPPORTED_ZONE} in Bangkok only.
+            </>
+          )}
           {info && info.far != null && (
             <div className="info-row">
               Informational, from the 2013 statute: FAR {info.far} · OSR {info.osr}%

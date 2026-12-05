@@ -1,3 +1,4 @@
+import { NumberField } from './NumberField';
 import type { EdgeKind, EdgeSpec } from '../engine/types';
 import type { PlotEdge } from '../geo/plot';
 
@@ -63,17 +64,7 @@ export function EdgesCard(props: {
                   <>
                     <label className="field">
                       <span>Right-of-way W (m)</span>
-                      <input
-                        type="number"
-                        min={2}
-                        max={80}
-                        step={0.5}
-                        value={s.roadWidth ?? ''}
-                        onChange={(ev) => {
-                          const v = parseFloat(ev.target.value);
-                          if (Number.isFinite(v)) props.onChange(i, { roadWidth: Math.min(80, Math.max(2, v)) });
-                        }}
-                      />
+                      <NumberField value={s.roadWidth} min={2} max={80} onCommit={(v) => props.onChange(i, { roadWidth: v })} />
                     </label>
                     <label className="field">
                       <span>Road name</span>
@@ -96,17 +87,7 @@ export function EdgesCard(props: {
                   <>
                     <label className="field">
                       <span>Waterway width (m)</span>
-                      <input
-                        type="number"
-                        min={1}
-                        max={300}
-                        step={0.5}
-                        value={s.waterWidth ?? 5}
-                        onChange={(ev) => {
-                          const v = parseFloat(ev.target.value);
-                          if (Number.isFinite(v)) props.onChange(i, { waterWidth: Math.max(1, v) });
-                        }}
-                      />
+                      <NumberField value={s.waterWidth ?? 5} min={1} max={300} onCommit={(v) => props.onChange(i, { waterWidth: v })} />
                     </label>
                     <label className="check">
                       <input

@@ -4,7 +4,7 @@ import { MapView, type MapHandle } from './map/MapView';
 import { buildPlot, type PlotGeom } from './geo/plot';
 import type { LngLat } from './geo/local';
 import { EXAMPLE_SITES, loadZones, lookupPlotZone, type ZoneLookup } from './data/zones';
-import { disposeGroup, outline, prismGeometry } from './map/meshes';
+import { disposeGroup, outline } from './map/meshes';
 import { ZoneCard } from './ui/ZoneCard';
 import { EdgesCard, type EdgeRow } from './ui/EdgesCard';
 import { RulesCard } from './ui/RulesCard';
@@ -48,7 +48,11 @@ export const ENV_STYLE = {
   C: { color: 0x7048e8, opacity: 0.16, edgeColor: 0x5235b8 },
 };
 
-const SPIKE = new URLSearchParams(location.search).has('spike');
+/** Plots above this (m²) get a "very large plot" note. */
+const LARGE_PLOT = 50_000;
+/** Farthest plot vertex from the local origin (m), to widen road searches for big plots. */
+const plotReach = (p: PlotGeom) => Math.max(...p.xy.map(([x, y]) => Math.hypot(x, y)));
+
 const fmt = (n: number, d = 0) => n.toLocaleString('en-US', { maximumFractionDigits: d, minimumFractionDigits: d });
 
 export function App() {
@@ -135,7 +139,7 @@ export function App() {
         bma = [];
       }
       if (cancelled) return;
-      const next = roadCandidates(pl.frame, bma, map);
+      const next = roadCandidates(pl.frame, bma, map, 400 + plotReach(pl));
       setRoadsPending(!!map && !map.isSourceLoaded('openmaptiles'));
       setRoadLL((prev) => {
         const key = (rs: RoadLineLL[]) =>
@@ -155,7 +159,7 @@ export function App() {
   // Auto-detected edge specs.
   const auto = useMemo(() => {
     if (!plot) return [];
-    const roads = projectRoads(plot.frame, roadLL);
+    const roads = projectRoads(plot.frame, roadLL, 200 + plotReach(plot));
     return plot.edges.map((e) => {
       const m = matchEdge(e.a, e.b, e.normal, roads);
       if (!m) return { spec: { kind: 'private' } as EdgeSpec, widthSource: null, suspect: false };
@@ -295,14 +299,6 @@ export function App() {
         if (show.B && envelopes.B.available) group.add(envelopeObject(envelopes.B, fade(ENV_STYLE.B, 'B')));
         if (show.C && envelopes.C.available) group.add(envelopeObject(envelopes.C, fade(ENV_STYLE.C, 'C')));
       }
-      if (SPIKE) {
-        group.add(
-          new THREE.Mesh(
-            prismGeometry(plot.xy, 0, 60),
-            new THREE.MeshLambertMaterial({ color: 0xff7a1a, transparent: true, opacity: 0.55, side: THREE.DoubleSide, depthWrite: false }),
-          ),
-        );
-      }
     }
     three.root.add(group);
     three.repaint();
@@ -403,6 +399,12 @@ export function App() {
               <span className="kpi-v">{fmt(plot.perimeter)} m</span>
               <span className="kpi-l">perimeter · {plot.edges.length} edges</span>
             </div>
+          </div>
+        )}
+        {plot && plot.area > LARGE_PLOT && (
+          <div className="warn">
+            This is a very large plot ({fmt(plot.area / 10000, 1)} ha). The tool treats it as one plot with one building; land this size
+            usually includes public roads and needs a subdivision or master plan.
           </div>
         )}
         <div className="row">

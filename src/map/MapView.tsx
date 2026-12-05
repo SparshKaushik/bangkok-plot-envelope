@@ -1,4 +1,4 @@
-import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import * as maplibregl from 'maplibre-gl';
 import type { Map as MLMap } from 'maplibre-gl';
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
@@ -15,6 +15,14 @@ const protocol = new Protocol();
 maplibregl.addProtocol('pmtiles', protocol.tile);
 
 const escapeHtml = (t: string) => t.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+
+function hasWebGL2(): boolean {
+  try {
+    return !!document.createElement('canvas').getContext('webgl2');
+  } catch {
+    return false;
+  }
+}
 
 const STYLE_URL = 'https://tiles.openfreemap.org/styles/positron';
 
@@ -79,44 +87,58 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
     edges: () => edgesRef.current,
   }));
 
+  const [glError, setGlError] = useState<string | null>(null);
+  const [netError, setNetError] = useState<string | null>(null);
+
   useEffect(() => {
-    const map = new maplibregl.Map({
-      container: container.current!,
-      style: STYLE_URL,
-      center: props.initialCenter,
-      zoom: props.initialZoom,
-      pitch: 55,
-      bearing: -20,
-      maxPitch: 80,
-      canvasContextAttributes: { antialias: true },
-      attributionControl: {
-        compact: window.innerWidth <= 720,
-        customAttribution: [
-          'Zoning: <a href="https://cpudgiapp.bangkok.go.th" target="_blank">BMA CPUD</a> (2013 Comprehensive Plan)',
-          'Building heights partly estimated',
-        ],
-      },
-    });
+    if (!hasWebGL2()) {
+      setGlError('WebGL 2 is not available');
+      return;
+    }
+    let map: MLMap;
+    try {
+      map = new maplibregl.Map({
+        container: container.current!,
+        style: STYLE_URL,
+        center: props.initialCenter,
+        zoom: props.initialZoom,
+        pitch: 55,
+        bearing: -20,
+        maxPitch: 80,
+        canvasContextAttributes: { antialias: true },
+        attributionControl: {
+          compact: window.innerWidth <= 720,
+          customAttribution: [
+            'Zoning: <a href="https://cpudgiapp.bangkok.go.th" target="_blank">BMA CPUD</a> (2013 Comprehensive Plan)',
+            'Building heights partly estimated',
+          ],
+        },
+      });
+    } catch (e) {
+      setGlError(e instanceof Error ? e.message : String(e));
+      return;
+    }
     mapRef.current = map;
+    map.on('webglcontextlost', () => setGlError('The graphics context was lost'));
+    let styleLoaded = false;
+    map.on('error', (e) => {
+      // Tile errors are survivable; failing to load the basemap style is not.
+      if (!styleLoaded) setNetError(e.error?.message ?? 'unknown error');
+    });
     map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'bottom-right');
     map.addControl(new maplibregl.ScaleControl({ unit: 'metric' }), 'bottom-left');
 
     // Compact attribution (phones) starts expanded over the map; start it collapsed.
     map.once('load', () => map.getContainer().querySelector('.maplibregl-compact-show')?.classList.remove('maplibregl-compact-show'));
     map.on('style.load', () => {
+      styleLoaded = true;
+      setNetError(null);
       // Hide the basemap's flat OSM buildings; Overture replaces them.
       if (map.getLayer('building')) map.setLayoutProperty('building', 'visibility', 'none');
       // Basemap fonts have no Thai glyphs (labels render as boxes), so show Latin names only.
       for (const l of map.getStyle().layers) {
         if (l.type === 'symbol' && map.getLayoutProperty(l.id, 'text-field') != null) {
-          map.setLayoutProperty(l.id, 'text-field', [
-            'coalesce',
-            ['get', 'name:en'],
-            ['get', 'name_en'],
-            ['get', 'name:latin'],
-            ['get', 'name_int'],
-            '',
-          ]);
+          map.setLayoutProperty(l.id, 'text-field', ['coalesce', ['get', 'name:en'], ['get', 'name_en'], ['get', 'name:latin'], '']);
         }
       }
       const firstSymbol = map.getStyle().layers.find((l: { type: string }) => l.type === 'symbol')?.id;
@@ -171,5 +193,29 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  return <div ref={container} className="map" />;
+  return (
+    <>
+      <div ref={container} className="map" />
+      {glError && (
+        <div className="gl-error" role="alert">
+          <h2>3D map unavailable</h2>
+          <p>
+            This tool draws the plot, envelope and designs in 3D and needs WebGL 2. Turn on hardware acceleration in your browser settings,
+            or open it in a recent Chrome, Edge, Firefox or Safari.
+          </p>
+          <p className="muted small">Details: {glError}</p>
+        </div>
+      )}
+      {netError && !glError && (
+        <div className="gl-error" role="alert">
+          <h2>Map could not load</h2>
+          <p>The basemap (OpenFreeMap) did not respond. Check your connection and reload the page.</p>
+          <p className="muted small">Details: {netError}</p>
+          <button className="btn primary" onClick={() => location.reload()}>
+            Reload
+          </button>
+        </div>
+      )}
+    </>
+  );
 });

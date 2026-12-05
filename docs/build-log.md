@@ -67,3 +67,13 @@ One line per technical decision, with the reason. Raw material for the write-up.
 - **Vendor code split** (rolldown `codeSplitting` groups): app 28 KB gz, react 68, geometry libs 66, three 132, maplibre 298. Vendor chunks load in parallel and stay cached across deploys.
 - **Clipper work cut ~10× on many-vertex plots:** (1) a half-plane clip first tests all vertices: all inside → unchanged, all outside → empty (exact, the half-plane is convex), which skips most clipper calls in floor plates and regions; (2) region clipping goes in order of how much each other plane undercuts, so regions shrink fast; (3) runs of edges with the same setback buffer as one round-joined polyline, which is exactly the union of the segment buffers. 200-vertex curved plot: designs 1.8 s → 0.1 s, envelopes 95–185 → 36–87 ms.
 - **Robustness tests** (12): tiny, sliver, collinear, duplicate vertices, no road, corner, island block, 10 ha, 200 vertices, comb-shaped, absurd road widths, water edge. The engine never throws or returns NaN, and an infeasible design always carries a reason.
+
+## Block 6: robustness (2026-12-05)
+
+- **Number inputs keep a draft while typing:** clamping on every keystroke turned "12" into "22" (the "1" clamped to the 2 m minimum). Valid values apply live; out-of-range ones are flagged and snapped to the range on blur or Enter.
+- **Plot coordinates rounded to 7 dp before terra-draw:** it silently rejects features with more than 9 decimals, so a hand-edited or generated share link restored nothing.
+- **Road search radius grows with the plot** (400 m + farthest vertex), so edges of a large plot aren't outside the search window. Plots > 5 ha get a note that they are treated as one plot.
+- **Outside Bangkok** now says the plot is outside the 2013 plan map, rather than "No zone at this point".
+- **Thai labels:** `name_int` dropped from the label fallback because it falls back to the Thai name, which the basemap fonts render as boxes.
+- **Failure screens:** no WebGL 2 (checked before creating the map, plus constructor errors and context loss) and basemap style failing to load each show a plain-language card instead of a blank page. Tile errors after load are ignored (they are survivable).
+- **Dead spike code removed** (the `?spike` orange prism and its helper).
