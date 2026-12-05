@@ -1,12 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { MapView, type MapHandle } from './map/MapView';
 import { buildPlot, type PlotGeom } from './geo/plot';
 import type { LngLat } from './geo/local';
-import { EXAMPLE_SITES, loadZones, lookupPlotZone, type ZoneLookup } from './data/zones';
+import { EXAMPLE_SITES, SUPPORTED_ZONE, loadZones, lookupPlotZone, type ZoneLookup } from './data/zones';
 import { disposeGroup, outline } from './map/meshes';
-import { ZoneCard } from './ui/ZoneCard';
-import { EdgesCard, type EdgeRow } from './ui/EdgesCard';
 import { RulesCard } from './ui/RulesCard';
 import { AssumptionsCard } from './ui/AssumptionsCard';
 import {
@@ -27,33 +25,42 @@ import { analyseSite } from './engine/analysis';
 import { buildEnvelope, type Envelope } from './engine/envelope';
 import { envelopeObject } from './map/envelopeMesh';
 import { EnvelopeCard } from './ui/EnvelopeCard';
-import { DesignsCard } from './ui/DesignsCard';
+import { DesignBreakdown, checkScore, designBadge } from './ui/DesignsCard';
 import { generateDesigns, type Design } from './engine/designs';
 import { designObject } from './map/designMesh';
 import { DEFAULT_TOGGLES, type BuildingType, type EdgeSpec, type Toggles } from './engine/types';
 import { readUrlState, writeUrlState } from './urlState';
 import { useMedia } from './ui/useMedia';
 import { MapLegend } from './ui/MapLegend';
+import { EdgePopover, type EdgeRow } from './ui/EdgePopover';
+import { SitePopover, LARGE_PLOT } from './ui/SitePopover';
+import { ZoneNotice, exampleChip } from './ui/ZoneCard';
+import { DesignDock, PlotMenu, type PlotActions } from './ui/DesignDock';
+import { Modal, Tabs, DISCLAIMER } from './ui/Modal';
+import { StreetViewBar } from './ui/StreetViewBar';
+import { fitPlot, flyStreet, resetLimits, restoreCamera, saveCamera, streetEdges, type CameraState } from './ui/camera';
+import { fmt, useDismiss } from './ui/hooks';
+import { IconCheck, IconChevron, IconGear, IconPen, IconPin, IconRules, IconShare, IconStreet } from './ui/icons';
 
 const INITIAL = readUrlState();
 
-const TYPES: { id: BuildingType; label: string; th: string }[] = [
-  { id: 'condo', label: 'Condominium', th: 'อาคารอยู่อาศัยรวม' },
-  { id: 'hotel', label: 'Hotel', th: 'โรงแรม' },
-  { id: 'office', label: 'Office', th: 'อาคารสำนักงาน' },
+const TYPES: { id: BuildingType; label: string; short: string; th: string }[] = [
+  { id: 'condo', label: 'Condominium', short: 'Condo', th: 'อาคารอยู่อาศัยรวม' },
+  { id: 'hotel', label: 'Hotel', short: 'Hotel', th: 'โรงแรม' },
+  { id: 'office', label: 'Office', short: 'Office', th: 'อาคารสำนักงาน' },
 ];
 
 export const ENV_STYLE = {
-  B: { color: 0x12b886, opacity: 0.22, edgeColor: 0x0b7a5a },
-  C: { color: 0x7048e8, opacity: 0.16, edgeColor: 0x5235b8 },
+  B: { color: 0x10b981, opacity: 0.2, edgeColor: 0x34d399 },
+  C: { color: 0x8b5cf6, opacity: 0.15, edgeColor: 0xa78bfa },
 };
+const PLOT_OUTLINE = 0x38bdf8;
 
-/** Plots above this (m²) get a "very large plot" note. */
-const LARGE_PLOT = 50_000;
 /** Farthest plot vertex from the local origin (m), to widen road searches for big plots. */
 const plotReach = (p: PlotGeom) => Math.max(...p.xy.map(([x, y]) => Math.hypot(x, y)));
 
-const fmt = (n: number, d = 0) => n.toLocaleString('en-US', { maximumFractionDigits: d, minimumFractionDigits: d });
+type Pop = 'site' | 'legend' | null;
+type ModalId = 'rules' | 'assume' | 'breakdown' | null;
 
 export function App() {
   const mapRef = useRef<MapHandle>(null);
@@ -70,16 +77,16 @@ export function App() {
   const [roadLL, setRoadLL] = useState<RoadLineLL[]>([]);
   const [stations, setStations] = useState<Stations | null>(null);
   const [widening, setWidening] = useState<WideningFC | null>(null);
-  const [tab, setTab] = useState<'rules' | 'assume'>('rules');
   const [show, setShow] = useState<{ B: boolean; C: boolean }>({ B: true, C: true });
   const [selDesign, setSelDesign] = useState(INITIAL.d ?? 0);
   const [showMassing, setShowMassing] = useState(true);
-  const narrow = useMedia('(max-width: 1179px)');
-  const [view, setView] = useState<'setup' | 'results'>('setup');
-  const sheetRef = useRef<HTMLElement>(null);
-  useEffect(() => {
-    if (sheetRef.current) sheetRef.current.scrollTop = 0;
-  }, [view]);
+  const phone = useMedia('(max-width: 720px)');
+
+  // HUD state: one popover and one modal at a time.
+  const [pop, setPop] = useState<Pop>(null);
+  const [modal, setModal] = useState<ModalId>(null);
+  const [rulesTab, setRulesTab] = useState<'rules' | 'env'>('rules');
+  const [street, setStreet] = useState<{ edge: number; saved: CameraState } | null>(null);
 
   useEffect(() => {
     loadZones().then(setZones, (e) => setZonesError(String(e)));
@@ -241,22 +248,40 @@ export function App() {
     return r;
   }, [analysis, siteInput]);
 
-  // Designs are heavier (tens of clipper ops per floor count): envelopes update every frame while
-  // dragging, designs follow ~90 ms after the plot settles.
+  // Designs are heavier (tens of clipper ops per floor count). They are computed before paint whenever the
+  // input changes discretely (plot loaded or redrawn, corner added/removed, roads, type, assumptions) and
+  // trail by 60 ms only while a corner is being dragged (same edge count, new plot geometry).
   const [designs, setDesigns] = useState<Design[]>([]);
-  useEffect(() => {
+  const designsNow = useRef(true); // set by loadPlot: the next computation runs synchronously
+  const prevPlot = useRef<{ plot: PlotGeom | null; edges: number }>({ plot: null, edges: 0 });
+  useLayoutEffect(() => {
+    const prev = prevPlot.current;
+    prevPlot.current = { plot, edges: edgeCount };
     if (!analysis || !siteInput || !envelopes) {
       setDesigns([]);
       return;
     }
-    const t = setTimeout(() => {
+    const run = () => {
       const t0 = performance.now();
       setDesigns(generateDesigns(siteInput, analysis, envelopes.B, envelopes.C));
       if (import.meta.env.DEV) console.debug(`designs ${(performance.now() - t0).toFixed(1)} ms`);
-    }, 90);
+    };
+    const dragging = !designsNow.current && !!prev.plot && prev.plot !== plot && prev.edges === edgeCount;
+    designsNow.current = false;
+    if (!dragging) return run();
+    const t = setTimeout(run, 60);
     return () => clearTimeout(t);
-  }, [analysis, siteInput, envelopes]);
-  const design = designs[selDesign] ?? null;
+  }, [analysis, siteInput, envelopes, plot, edgeCount]);
+  const design = designs[Math.min(selDesign, designs.length - 1)] ?? null;
+
+  // Where each edge's label sits (5 m outside the edge midpoint, clear of the massing).
+  const edgeAnchors: LngLat[] = useMemo(
+    () =>
+      plot
+        ? plot.edges.map((e) => plot.frame.toLngLat([(e.a[0] + e.b[0]) / 2 + 5 * e.normal[0], (e.a[1] + e.b[1]) / 2 + 5 * e.normal[1]]))
+        : [],
+    [plot],
+  );
 
   // Edge overlay on the map.
   useEffect(() => {
@@ -264,7 +289,7 @@ export function App() {
     if (!ov || !ready) return;
     if (!plot || drawing) return ov.clear();
     ov.update(
-      plot.edges.map((e, i) => {
+      plot.edges.map((_, i) => {
         const s = rows[i]?.spec ?? { kind: 'private' };
         const text =
           s.kind === 'road'
@@ -276,24 +301,23 @@ export function App() {
           index: i,
           a: plot.ringLngLat[i],
           b: plot.ringLngLat[(i + 1) % plot.ringLngLat.length],
-          // label 5 m outside the edge midpoint, clear of the massing
-          at: plot.frame.toLngLat([(e.a[0] + e.b[0]) / 2 + 5 * e.normal[0], (e.a[1] + e.b[1]) / 2 + 5 * e.normal[1]]),
+          at: edgeAnchors[i],
           kind: s.kind,
           text,
           selected: selectedEdge === i,
         };
       }),
     );
-  }, [plot, rows, selectedEdge, ready, drawing]);
+  }, [plot, rows, selectedEdge, ready, drawing, edgeAnchors]);
 
-  // 3D scene: plot outline + envelopes.
+  // 3D scene: plot outline + envelopes + selected design.
   useEffect(() => {
     const three = mapRef.current?.three();
     if (!three || !ready) return;
     const group = new THREE.Group();
     if (plot) {
       three.setOrigin(plot.frame.origin);
-      group.add(outline(plot.xy, 0.3, 0x1f6feb));
+      group.add(outline(plot.xy, 0.3, PLOT_OUTLINE));
       if (envelopes && !drawing) {
         if (showMassing && design?.floors.length) group.add(designObject(design, type));
         const massing = showMassing && !!design?.floors.length;
@@ -317,14 +341,23 @@ export function App() {
     w.__setPlot = (r: LngLat[]) => mapRef.current?.setPlot(r);
     w.__map = () => mapRef.current?.getMap();
   }, []);
-  if (import.meta.env.DEV) (window as unknown as Record<string, unknown>).__debug = { roadLL, auto, analysis, plot, siteInput };
+  if (import.meta.env.DEV) (window as unknown as Record<string, unknown>).__debug = { roadLL, auto, analysis, plot, siteInput, designs };
 
   const onPlotChange = useCallback((r: LngLat[] | null) => setRing(r), []);
 
-  const loadPlot = useCallback((r: LngLat[]) => {
-    mapRef.current?.setPlot(r);
-    mapRef.current?.fitPlot(r);
+  const fitView = useCallback((r: LngLat[], duration?: number) => {
+    const map = mapRef.current?.getMap();
+    if (map) fitPlot(map, r, { dock: true, duration });
   }, []);
+
+  const loadPlot = useCallback(
+    (r: LngLat[]) => {
+      designsNow.current = true;
+      mapRef.current?.setPlot(r);
+      fitView(r);
+    },
+    [fitView],
+  );
 
   // Restore a shared link once the map is ready.
   useEffect(() => {
@@ -354,8 +387,15 @@ export function App() {
     }
   };
 
+  const closeAll = () => {
+    setPop(null);
+    setModal(null);
+    setSelectedEdge(null);
+  };
+
   const jumpTo = (id: string) => {
     const s = EXAMPLE_SITES.find((x) => x.id === id)!;
+    closeAll();
     setOverrides({});
     if (s.plot) loadPlot(s.plot);
     else {
@@ -364,212 +404,124 @@ export function App() {
     }
   };
 
+  // --- street view
+  const svEdges = useMemo(() => (plot ? streetEdges(plot, rows) : []), [plot, rows]);
+  const enterStreet = (edge = svEdges[0]) => {
+    const map = mapRef.current?.getMap();
+    if (!map || !plot || edge == null) return;
+    closeAll();
+    const saved = street?.saved ?? saveCamera(map);
+    flyStreet(map, plot, edge);
+    setStreet({ edge, saved });
+  };
+  const streetRef = useRef(street);
+  streetRef.current = street;
+  const exitStreet = useCallback(() => {
+    const map = mapRef.current?.getMap();
+    const s = streetRef.current;
+    if (s && map) restoreCamera(map, s.saved);
+    setStreet(null);
+  }, []);
+  // Leave street view if the plot goes away, is redrawn, or loses that edge.
+  useEffect(() => {
+    if (!street) return;
+    if (!plot || drawing || street.edge >= plot.edges.length) {
+      const map = mapRef.current?.getMap();
+      if (map) resetLimits(map, street.saved);
+      setStreet(null);
+    }
+  }, [plot, drawing, street]);
+
+  const startDrawing = () => {
+    closeAll();
+    if (street) exitStreet();
+    mapRef.current?.startDrawing();
+  };
+  const plotActions: PlotActions = {
+    redraw: startDrawing,
+    fit: () => plot && fitView(plot.ringLngLat),
+    clear: () => {
+      closeAll();
+      mapRef.current?.clearPlot();
+    },
+    example: jumpTo,
+  };
+
+  /** Open the edge editor; pan if its label is off screen. */
+  const openEdge = (i: number) => {
+    setPop(null);
+    setSelectedEdge(i);
+    const map = mapRef.current?.getMap();
+    const at = edgeAnchors[i];
+    if (!map || !at) return;
+    const p = map.project(at);
+    const { clientWidth: w, clientHeight: h } = map.getContainer();
+    if (p.x < 160 || p.x > w - 160 || p.y < 200 || p.y > h - 200) map.easeTo({ center: at, duration: 600 });
+  };
+
+  // Esc closes the top-most layer: modal → popover → edge editor → street view. (Drawing handles its own Esc.)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || drawing) return;
+      if (modal) setModal(null);
+      else if (pop) setPop(null);
+      else if (selectedEdge != null) setSelectedEdge(null);
+      else if (street) exitStreet();
+      else return;
+      e.preventDefault();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [drawing, modal, pop, selectedEdge, street, exitStreet]);
+
+  // Popovers close on outside click (their trigger buttons count as inside).
+  const siteRef = useRef<HTMLDivElement>(null);
+  const siteBtn = useRef<HTMLButtonElement>(null);
+  const legendRef = useRef<HTMLDivElement>(null);
+  const legendBtn = useRef<HTMLButtonElement>(null);
+  const closePop = useCallback(() => setPop(null), []);
+  useDismiss(pop === 'site', closePop, [siteRef, siteBtn]);
+  useDismiss(pop === 'legend', closePop, [legendRef, legendBtn]);
+  const togglePop = (p: Exclude<Pop, null>) => {
+    setSelectedEdge(null);
+    setPop((cur) => (cur === p ? null : p));
+  };
+
   const stationText = station
     ? `${station.name} ${fmt(station.distance)} m (${station.basis})`
     : stations
       ? 'none within 3 km'
       : 'loading…';
 
+  const supported = !!zone?.supported;
   const hasResults = !!(analysis && envelopes);
-  const header = (
-    <header className="panel-head">
-      <div className="brand">
-        <span className="brand-mark" />
-        <div>
-          <h1>Plot Envelope</h1>
-          <p>Bangkok · 2013 Comprehensive Plan · zone ย.7</p>
-        </div>
-      </div>
-    </header>
-  );
-  const setupPane = (
-    <>
-      <section className="card">
-        <div className="card-title">
-          <span className="step">1</span> Site
-        </div>
-        {!plot && !drawing && (
-          <>
-            <p className="muted">Draw your plot boundary on the map: click each corner, then click the first point to close it.</p>
-            <div className="examples">
-              <span>Or open an example:</span>
-              {EXAMPLE_SITES.map((x) => (
-                <button key={x.id} className="btn small" disabled={!ready} onClick={() => jumpTo(x.id)}>
-                  {x.short}
-                </button>
-              ))}
-            </div>
-          </>
-        )}
-        {drawing && <p className="hint">Click to add corners · click the first point to finish · Esc to cancel</p>}
-        {plot && (
-          <div className="kpis">
-            <div className="kpi">
-              <span className="kpi-v">{fmt(plot.area)} m²</span>
-              <span className="kpi-l">site area · {fmt(plot.area / 1600, 2)} rai</span>
-            </div>
-            <div className="kpi">
-              <span className="kpi-v">{fmt(plot.perimeter)} m</span>
-              <span className="kpi-l">perimeter · {plot.edges.length} edges</span>
-            </div>
-          </div>
-        )}
-        {plot && plot.area > LARGE_PLOT && (
-          <div className="warn">
-            This is a very large plot ({fmt(plot.area / 10000, 1)} ha). The tool treats it as one plot with one building; land this size
-            usually includes public roads and needs a subdivision or master plan.
-          </div>
-        )}
-        <div className="row">
-          {drawing ? (
-            <button className="btn" onClick={() => mapRef.current?.cancelDrawing()}>
-              Cancel drawing
-            </button>
-          ) : (
-            <button className="btn primary" disabled={!ready} onClick={() => mapRef.current?.startDrawing()}>
-              {plot ? 'Redraw plot' : 'Draw plot'}
-            </button>
-          )}
-          {plot && !drawing && (
-            <>
-              <button className="btn" onClick={() => mapRef.current?.clearPlot()}>
-                Clear
-              </button>
-              <button
-                className="btn icon"
-                title="Zoom to plot"
-                aria-label="Zoom to plot"
-                onClick={() => mapRef.current?.fitPlot(plot.ringLngLat)}
-              >
-                ⤢
-              </button>
-              <button className="btn" onClick={copyLink}>
-                {copied ? 'Copied' : 'Copy link'}
-              </button>
-            </>
-          )}
-        </div>
-        {plot && <p className="muted small">Drag corners to edit · drag a midpoint to add a corner · right-click a corner to delete it.</p>}
-      </section>
+  const score = design ? checkScore(design.checks) : null;
+  const assumptionsChanged = (Object.keys(DEFAULT_TOGGLES) as (keyof Toggles)[]).some((k) => toggles[k] !== DEFAULT_TOGGLES[k]);
+  const siteWarnings =
+    !!plot && (wHits.length > 0 || plot.area > LARGE_PLOT || (zone?.straddles.length ?? 0) > 0 || (supported && roadsPending));
+  const typeInfo = TYPES.find((t) => t.id === type)!;
+  const edgeOpen = plot && selectedEdge != null && rows[selectedEdge] && !drawing && !street ? selectedEdge : null;
 
-      <section className="card">
-        <div className="card-title">
-          <span className="step">2</span> Zone & location
-        </div>
-        {zonesError && <p className="error">Could not load zoning data ({zonesError}).</p>}
-        {!plot && <p className="muted">The zone is looked up from the BMA land-use map once a plot is drawn.</p>}
-        {plot && !zones && !zonesError && <p className="muted">Loading zoning map…</p>}
-        {plot && zone && <ZoneCard zone={zone} onJump={jumpTo} />}
-        {plot && zone?.supported && (
-          <div className="facts">
-            <div>
-              <span>Nearest station</span>
-              <b>{station ? `${station.name} · ${fmt(station.distance)} m` : stations ? 'none within 3 km' : '…'}</b>
-            </div>
-            {wHits.length > 0 && (
-              <div className="warn">
-                A planned road-widening line ({wHits.map((h) => `${h.name}, ${h.width} m`).join('; ')}) touches this plot. Land inside it
-                may be taken; set the effective road width on the edge if needed.
-              </div>
-            )}
-          </div>
-        )}
-      </section>
-
-      {plot && zone?.supported && (
-        <section className="card">
-          <div className="card-title">
-            <span className="step">3</span> Plot edges & roads
-          </div>
-          <p className="muted small">
-            {roadsPending ? <span className="pending">Detecting roads from map tiles… </span> : null}
-            Roads are detected from the BMA road register and OSM. Click an edge to correct it.
-          </p>
-          <EdgesCard
-            edges={plot.edges}
-            rows={rows}
-            selected={selectedEdge}
-            onSelect={setSelectedEdge}
-            onChange={(i, p) => setOverrides((o) => ({ ...o, [i]: { ...o[i], ...p } }))}
-            onReset={(i) =>
-              setOverrides((o) => {
-                const n = { ...o };
-                delete n[i];
-                return n;
-              })
-            }
-          />
-        </section>
-      )}
-
-      <section className="card">
-        <div className="card-title">
-          <span className="step">{plot && zone?.supported ? 4 : 3}</span> Building type
-        </div>
-        <div className="seg">
-          {TYPES.map((t) => (
-            <button key={t.id} className={type === t.id ? 'on' : ''} onClick={() => setType(t.id)}>
-              <span>{t.label}</span>
-              <small lang="th">{t.th}</small>
-            </button>
-          ))}
-        </div>
-      </section>
-
-      {narrow && hasResults && (
-        <div className="card">
-          <button className="btn primary wide" onClick={() => setView('results')}>
-            See envelope & designs →
-          </button>
-        </div>
-      )}
-      <footer className="panel-foot">
-        <p className="muted small">
-          Not legal advice. Zone from BMA GIS; confirm with an official zone certificate (หนังสือรับรองการใช้ประโยชน์ที่ดิน). FAR/OSR from
-          the 2013 statute.
-        </p>
-      </footer>
-    </>
-  );
-  const resultsPane = hasResults ? (
-    <>
-      <section className="card">
-        <div className="card-title">
-          <span className="step">A</span> Allowed envelope
-        </div>
-        <EnvelopeCard envelopes={envelopes} analysis={analysis} show={show} onShow={setShow} />
-      </section>
-      <section className="card">
-        <div className="card-title row-between">
-          <span>
-            <span className="step">B</span> Concept designs
-          </span>
-          <label className="check inline">
-            <input type="checkbox" checked={showMassing} onChange={(e) => setShowMassing(e.target.checked)} /> show in 3D
-          </label>
-        </div>
-        <DesignsCard designs={designs} type={type} selected={Math.min(selDesign, designs.length - 1)} onSelect={setSelDesign} />
-      </section>
-      <section className="card">
-        <div className="tabs">
-          <button className={tab === 'rules' ? 'on' : ''} onClick={() => setTab('rules')}>
-            Rules that apply
-          </button>
-          <button className={tab === 'assume' ? 'on' : ''} onClick={() => setTab('assume')}>
-            Assumptions
-          </button>
-        </div>
-        {tab === 'rules' ? (
-          <RulesCard rules={analysis.rules} />
-        ) : (
-          <AssumptionsCard t={toggles} onChange={(p) => setToggles((t) => ({ ...t, ...p }))} stationText={stationText} />
-        )}
-      </section>
-    </>
+  const zonePill = plot ? (
+    <button
+      ref={siteBtn}
+      className={`pill zone-pill${pop === 'site' ? ' on' : ''}${zone && !supported ? ' unsupported' : ''}`}
+      aria-haspopup="dialog"
+      aria-expanded={pop === 'site'}
+      title="Site, zone & edges"
+      onClick={() => togglePop('site')}
+    >
+      <i className="zone-dot" style={{ background: zone?.info?.colour ?? '#64748b' }} />
+      <b lang="th">{zone ? (zone.zone ?? 'No zone') : zonesError ? 'Zone ?' : '…'}</b>
+      <span className="sep">·</span>
+      <span className="num">{fmt(plot.area)} m²</span>
+      {siteWarnings && <i className="warn-dot" aria-label="Has notes" />}
+      <IconChevron dir={pop === 'site' ? 'up' : 'down'} />
+    </button>
   ) : null;
 
   return (
-    <div className={`app${narrow ? ' narrow' : ''}`}>
+    <div className={`app${phone ? ' phone' : ''}${drawing ? ' is-drawing' : ''}${street ? ' is-street' : ''}`}>
       <MapView
         ref={mapRef}
         initialCenter={EXAMPLE_SITES[0].center}
@@ -577,34 +529,338 @@ export function App() {
         onPlotChange={onPlotChange}
         onDrawingChange={setDrawing}
         onReady={() => setReady(true)}
-        onEdgeSelect={(i) => setSelectedEdge(i)}
+        onEdgeSelect={(i) => {
+          if (street) return;
+          setPop(null);
+          setSelectedEdge(i);
+        }}
       />
 
-      <MapLegend show={show} envelopes={envelopes} massing={showMassing && designs.length > 0} type={type} hasPlot={!!plot} />
-
-      {narrow ? (
-        <aside className="panel sheet" ref={sheetRef}>
-          <div className="sheet-head">
-            {header}
-            <div className="tabs view-tabs">
-              <button className={view === 'setup' ? 'on' : ''} onClick={() => setView('setup')}>
-                Site & inputs
-              </button>
-              <button className={view === 'results' ? 'on' : ''} disabled={!hasResults} onClick={() => setView('results')}>
-                Envelope & designs
-              </button>
-            </div>
-          </div>
-          {view === 'results' && resultsPane ? resultsPane : setupPane}
-        </aside>
+      {drawing ? (
+        <div className="draw-banner glass" role="status">
+          <IconPen />
+          <span>
+            <b>Click corners to draw your plot</b>
+            <span className="db-sub"> · Click first point to close · Esc to cancel</span>
+          </span>
+          <button className="btn sm" onClick={() => mapRef.current?.cancelDrawing()}>
+            Cancel
+          </button>
+        </div>
       ) : (
         <>
-          <aside className="panel">
-            {header}
-            {setupPane}
-          </aside>
-          {resultsPane && <aside className="panel right">{resultsPane}</aside>}
+          {/* Top-left: brand, site pill, building type; cards hang below */}
+          <div className="hud-left">
+            <div className="hud-row">
+              <div className={`pill brand${plot ? ' compact' : ''}`} title="Plot Envelope · Bangkok 2013 Comprehensive Plan">
+                <span className="brand-mark" aria-hidden="true">
+                  PE
+                </span>
+                {!plot && (
+                  <span className="brand-text">
+                    <b>Plot Envelope</b>
+                    <small>Bangkok · zone {SUPPORTED_ZONE}</small>
+                  </span>
+                )}
+                {plot && <h1 className="sr-only">Plot Envelope</h1>}
+              </div>
+              {zonePill}
+              <div className="pill seg-pill" role="radiogroup" aria-label="Building type">
+                {TYPES.map((t) => (
+                  <button
+                    key={t.id}
+                    role="radio"
+                    aria-checked={type === t.id}
+                    className={type === t.id ? 'on' : ''}
+                    title={`${t.label} · ${t.th}`}
+                    onClick={() => setType(t.id)}
+                  >
+                    {t.short}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {pop === 'site' && plot && (
+              <SitePopover
+                ref={siteRef}
+                plot={plot}
+                zone={zone}
+                zonesError={zonesError}
+                station={station}
+                stationsLoaded={!!stations}
+                widening={wHits}
+                rows={rows}
+                roadsPending={roadsPending}
+                selectedEdge={selectedEdge}
+                onEdge={openEdge}
+                onRedraw={startDrawing}
+                onClear={plotActions.clear}
+                onFit={() => {
+                  setPop(null);
+                  plotActions.fit();
+                }}
+              />
+            )}
+
+            {!plot && !street && (
+              <section className="float-card glass welcome">
+                <h2>Test a Bangkok plot</h2>
+                <p className="muted">
+                  Draw any plot in zone {SUPPORTED_ZONE} to see the rules that apply, the allowed 3D envelope and concept designs checked
+                  against them.
+                </p>
+                {zonesError && <p className="error">Could not load zoning data ({zonesError}).</p>}
+                <div className="welcome-actions">
+                  <button className="btn primary" disabled={!ready} onClick={startDrawing}>
+                    <IconPen /> Draw plot
+                  </button>
+                </div>
+                <div className="chip-row">
+                  <span className="muted small">Examples</span>
+                  {EXAMPLE_SITES.map((x) => (
+                    <button key={x.id} className="chip" disabled={!ready} title={x.label} onClick={() => jumpTo(x.id)}>
+                      <IconPin /> {exampleChip(x.id)}
+                    </button>
+                  ))}
+                </div>
+                <p className="fine">{DISCLAIMER}</p>
+              </section>
+            )}
+
+            {plot && zone && !supported && pop !== 'site' && !street && <ZoneNotice zone={zone} onJump={jumpTo} />}
+          </div>
+
+          {/* Top-right toolbar */}
+          <div className="hud-right" role="toolbar" aria-label="View and tools">
+            <div className="pill layers" role="group" aria-label="Layers">
+              <button
+                className={`layer${show.B && envelopes?.B.available ? ' on' : ''}`}
+                aria-pressed={show.B}
+                disabled={!envelopes?.B.available}
+                title="Envelope B · mid-rise"
+                onClick={() => setShow((s) => ({ ...s, B: !s.B }))}
+              >
+                <i className="dot B" /> B
+              </button>
+              <button
+                className={`layer${show.C && envelopes?.C.available ? ' on' : ''}`}
+                aria-pressed={show.C}
+                disabled={!envelopes?.C.available}
+                title="Envelope C · high-rise"
+                onClick={() => setShow((s) => ({ ...s, C: !s.C }))}
+              >
+                <i className="dot C" /> C
+              </button>
+              <button
+                className={`layer${showMassing && designs.length ? ' on' : ''}`}
+                aria-pressed={showMassing}
+                disabled={!designs.length}
+                title="Concept design massing in 3D"
+                onClick={() => setShowMassing((v) => !v)}
+              >
+                3D
+              </button>
+              <button
+                ref={legendBtn}
+                className={`layer legend-btn${pop === 'legend' ? ' on' : ''}`}
+                aria-expanded={pop === 'legend'}
+                aria-label="Map legend"
+                title="Map legend"
+                onClick={() => togglePop('legend')}
+              >
+                ?
+              </button>
+            </div>
+
+            <button
+              className={`pill tool${street ? ' on' : ''}`}
+              disabled={!plot || !ready}
+              aria-pressed={!!street}
+              title={street ? 'Exit street view (Esc)' : 'Street view from the facing road'}
+              onClick={() => (street ? exitStreet() : enterStreet())}
+            >
+              <IconStreet />
+              <span className="tool-label">Street</span>
+            </button>
+
+            {supported && hasResults && (
+              <button
+                className={`pill tool rules-btn${score ? ` ${score.tone}` : ''}`}
+                title="Rules that apply & envelopes"
+                onClick={() => {
+                  setPop(null);
+                  setModal('rules');
+                }}
+              >
+                <IconRules />
+                <span className="tool-label">Rules</span>
+                {score && (
+                  <span className={`score ${score.tone}`}>
+                    {score.pass}/{score.total} {score.tone === 'ok' ? '✓' : '!'}
+                  </span>
+                )}
+              </button>
+            )}
+
+            <button
+              className="pill tool icon-only"
+              aria-label={`Assumptions${assumptionsChanged ? ' (changed from defaults)' : ''}`}
+              title={assumptionsChanged ? 'Assumptions · changed from the conservative defaults' : 'Assumptions'}
+              onClick={() => {
+                setPop(null);
+                setModal('assume');
+              }}
+            >
+              <IconGear />
+              {assumptionsChanged && <i className="warn-dot" />}
+            </button>
+
+            <button className={`pill tool${copied ? ' ok' : ''}`} onClick={copyLink} title="Copy a link to this exact scene">
+              {copied ? <IconCheck /> : <IconShare />}
+              <span className="tool-label">{copied ? 'Copied' : 'Share'}</span>
+            </button>
+
+            {pop === 'legend' && (
+              <div ref={legendRef} className="float-card glass legend-pop" role="dialog" aria-label="Map legend">
+                <MapLegend show={show} envelopes={envelopes} massing={showMassing && designs.length > 0} type={type} hasPlot={!!plot} />
+              </div>
+            )}
+          </div>
+
+          {/* Bottom: design dock, or street-view bar */}
+          {street && plot ? (
+            <StreetViewBar plot={plot} rows={rows} edges={svEdges} edge={street.edge} onEdge={(i) => enterStreet(i)} onExit={exitStreet} />
+          ) : (
+            plot &&
+            supported &&
+            (designs.length > 0 ? (
+              <DesignDock
+                designs={designs}
+                type={type}
+                selected={Math.min(selDesign, designs.length - 1)}
+                onSelect={setSelDesign}
+                onBreakdown={() => {
+                  setPop(null);
+                  setModal('breakdown');
+                }}
+                plotActions={plotActions}
+              />
+            ) : (
+              <div className="dock glass dock-loading" role="status">
+                <span className="spinner" aria-hidden="true" /> Computing envelope & concept designs…
+                <PlotMenu actions={plotActions} up />
+              </div>
+            ))
+          )}
+          {plot && zone && !supported && !street && (
+            <div className="dock-mini">
+              <PlotMenu actions={plotActions} up />
+            </div>
+          )}
+
+          {edgeOpen != null && plot && (
+            <EdgePopover
+              key={edgeOpen}
+              map={mapRef.current?.getMap() ?? null}
+              at={edgeAnchors[edgeOpen]}
+              away={plot.ref}
+              index={edgeOpen}
+              count={plot.edges.length}
+              edge={plot.edges[edgeOpen]}
+              row={rows[edgeOpen]}
+              sheet={phone}
+              onNavigate={openEdge}
+              onChange={(p) => setOverrides((o) => ({ ...o, [edgeOpen]: { ...o[edgeOpen], ...p } }))}
+              onReset={() =>
+                setOverrides((o) => {
+                  const n = { ...o };
+                  delete n[edgeOpen];
+                  return n;
+                })
+              }
+              onClose={() => setSelectedEdge(null)}
+            />
+          )}
         </>
+      )}
+
+      {modal === 'rules' && analysis && envelopes && (
+        <Modal
+          title="Rules & envelopes"
+          subtitle={
+            <>
+              Zone <span lang="th">{zone?.zone}</span> · {typeInfo.label} <span lang="th">({typeInfo.th})</span>
+            </>
+          }
+          onClose={() => setModal(null)}
+          head={
+            <Tabs<'rules' | 'env'>
+              value={rulesTab}
+              onChange={setRulesTab}
+              items={[
+                { id: 'rules', label: 'Rules that apply' },
+                { id: 'env', label: 'Envelopes B vs C' },
+              ]}
+            />
+          }
+          footer={<p className="fine">{DISCLAIMER}</p>}
+        >
+          {rulesTab === 'rules' ? (
+            <RulesCard rules={analysis.rules} />
+          ) : (
+            <EnvelopeCard envelopes={envelopes} analysis={analysis} show={show} onShow={setShow} />
+          )}
+        </Modal>
+      )}
+
+      {modal === 'assume' && (
+        <Modal
+          title="Assumptions"
+          subtitle="Conservative by default · each toggle names the clause it relaxes"
+          onClose={() => setModal(null)}
+          footer={
+            <>
+              <p className="fine">{DISCLAIMER}</p>
+              <button className="btn sm" disabled={!assumptionsChanged} onClick={() => setToggles({ ...DEFAULT_TOGGLES })}>
+                Reset to defaults
+              </button>
+            </>
+          }
+        >
+          <AssumptionsCard t={toggles} onChange={(p) => setToggles((t) => ({ ...t, ...p }))} stationText={stationText} />
+        </Modal>
+      )}
+
+      {modal === 'breakdown' && design && (
+        <Modal
+          wide
+          title={design.name}
+          subtitle={
+            <>
+              <span className={`pill-badge ${designBadge(design).tone}`}>{designBadge(design).text}</span> {typeInfo.label} ·{' '}
+              {plot ? `${fmt(plot.area)} m² site` : ''}
+            </>
+          }
+          onClose={() => setModal(null)}
+          head={
+            <Tabs<Design['id']>
+              value={design.id}
+              onChange={(id) => setSelDesign(designs.findIndex((d) => d.id === id))}
+              items={designs.map((d) => ({
+                id: d.id,
+                label: (
+                  <>
+                    {d.name} <i className={`tab-dot ${designBadge(d).tone}`} />
+                  </>
+                ),
+              }))}
+            />
+          }
+          footer={<p className="fine">{DISCLAIMER}</p>}
+        >
+          <DesignBreakdown key={design.id} design={design} type={type} />
+        </Modal>
       )}
     </div>
   );
