@@ -1,0 +1,818 @@
+// Google Street View with a synchronised three.js overlay of the selected concept design.
+//
+// The three.js scene uses the project-wide local frame (+X east, +Y north, +Z up), so
+// designObject() / envelopeObject() mount unchanged at the plot origin's offset from the
+// panorama. The overlay camera sits at the panorama (0, 0, eyeHeight) and copies the
+// panorama's heading / pitch / zoom every frame they change (see streetViewMath.ts).
+//
+// API key privacy: a user-supplied key lives only in React state. It is never written to
+// localStorage / sessionStorage / cookies / IndexedDB / the URL; its only use is the Maps
+// JS SDK <script> URL, which the browser sends to Google.
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import * as THREE from 'three';
+import type { PlotGeom } from '../geo/plot';
+import type { LngLat } from '../geo/local';
+import type { Design } from '../engine/designs';
+import type { Envelope } from '../engine/envelope';
+import type { BuildingType } from '../engine/types';
+import { designObject } from './designMesh';
+import { envelopeObject, type EnvelopeStyle } from './envelopeMesh';
+import { disposeGroup } from './meshes';
+import {
+  STREET_VIEW_EYE_HEIGHT,
+  applyStreetViewPov,
+  bearingDeg,
+  distanceMeters,
+  latLngOffsetMeters,
+  pickInitialStreetPoint,
+  streetViewUrl,
+} from './streetViewMath';
+
+export interface GoogleStreetViewARProps {
+  plot: PlotGeom;
+  roadEdgeIndices: number[];
+  designs: Design[];
+  selectedDesign: number;
+  onSelectDesign(i: number): void;
+  type: BuildingType;
+  envelopes: { B: Envelope; C: Envelope } | null;
+  showEnvelopes: { B: boolean; C: boolean };
+  onFallbackTo3D(): void;
+  onClose(): void;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Minimal Google Maps JS types (only what we touch; avoids a @types/google.maps dependency).
+
+interface GLatLng {
+  lat(): number;
+  lng(): number;
+}
+interface GListener {
+  remove(): void;
+}
+interface GPanorama {
+  getPov(): { heading: number; pitch: number };
+  getZoom(): number;
+  getPosition(): GLatLng | null | undefined;
+  setVisible(v: boolean): void;
+  addListener(event: string, fn: () => void): GListener;
+}
+interface GPanoData {
+  location?: { latLng?: GLatLng; pano?: string; description?: string | null } | null;
+  imageDate?: string;
+}
+interface GStreetViewLib {
+  StreetViewPanorama: new (el: HTMLElement, opts: Record<string, unknown>) => GPanorama;
+  StreetViewService: new () => { getPanorama(req: Record<string, unknown>): Promise<{ data: GPanoData }> };
+  StreetViewPreference: { NEAREST: string };
+  StreetViewSource: { OUTDOOR: string };
+}
+interface GoogleNS {
+  maps: { importLibrary(name: string): Promise<unknown> };
+}
+type SvWindow = Window & {
+  google?: GoogleNS;
+  gm_authFailure?: () => void;
+  [callback: `__svArInit${string}`]: (() => void) | undefined;
+};
+const win = () => window as unknown as SvWindow;
+
+// ---------------------------------------------------------------------------------------------
+// SDK loader. One Maps SDK per page; switching keys tears the old one down first.
+
+const BUILT_IN_KEY: string = ((import.meta.env.VITE_GOOGLE_MAPS_KEY as string | undefined) ?? '').trim();
+const SDK_TIMEOUT_MS = 20_000;
+
+let sdkPromise: Promise<GoogleNS> | null = null;
+let sdkKey: string | null = null;
+const authFailedKeys = new Set<string>();
+const authListeners = new Set<(key: string) => void>();
+
+function installAuthHook() {
+  // Google calls this global on invalid / referrer-restricted / unbilled keys.
+  win().gm_authFailure = () => {
+    if (sdkKey) authFailedKeys.add(sdkKey);
+    authListeners.forEach((f) => f(sdkKey ?? ''));
+  };
+}
+
+function unloadMapsSdk() {
+  document.querySelectorAll('script[src*="maps.googleapis.com/maps"], script[src*="maps.gstatic.com/maps-api"]').forEach((s) => s.remove());
+  const w = win();
+  delete w.google;
+  sdkPromise = null;
+  sdkKey = null;
+}
+
+function loadMapsSdk(key: string): Promise<GoogleNS> {
+  if (sdkPromise && sdkKey === key) return sdkPromise;
+  if (sdkKey !== null || win().google?.maps) unloadMapsSdk();
+  installAuthHook();
+  sdkKey = key;
+  const p = new Promise<GoogleNS>((resolve, reject) => {
+    const cb = `__svArInit${Math.random().toString(36).slice(2)}` as const;
+    const w = win();
+    const timer = window.setTimeout(() => {
+      delete w[cb];
+      reject(new Error('Timed out loading Google Maps. Check your connection or ad-blocker.'));
+    }, SDK_TIMEOUT_MS);
+    w[cb] = () => {
+      window.clearTimeout(timer);
+      delete w[cb];
+      const g = w.google;
+      if (g?.maps?.importLibrary) resolve(g);
+      else reject(new Error('Google Maps loaded without its API.'));
+    };
+    const s = document.createElement('script');
+    const q = new URLSearchParams({ key, v: 'weekly', loading: 'async', callback: cb });
+    s.src = `https://maps.googleapis.com/maps/api/js?${q.toString()}`;
+    s.async = true;
+    s.onerror = () => {
+      window.clearTimeout(timer);
+      delete w[cb];
+      reject(new Error('Could not reach Google Maps (offline, blocked by an extension, or a network policy).'));
+    };
+    document.head.appendChild(s);
+  });
+  sdkPromise = p;
+  p.catch(() => {
+    if (sdkPromise === p) unloadMapsSdk();
+  });
+  return p;
+}
+
+function describeSvError(e: unknown): { kind: 'no-pano' | 'error'; message: string } {
+  const code = String((e as { code?: unknown })?.code ?? '');
+  const msg = e instanceof Error ? e.message : String(e);
+  if (code === 'ZERO_RESULTS' || /ZERO_RESULTS/.test(msg)) {
+    return { kind: 'no-pano', message: 'Google has no outdoor Street View panorama within 100 m of this plot’s road frontage.' };
+  }
+  if (/OVER_QUERY_LIMIT|quota|RESOURCE_EXHAUSTED/i.test(code + msg)) {
+    return { kind: 'error', message: 'The Google Maps quota for this key is used up for now. Try again later or use your own key.' };
+  }
+  if (/REQUEST_DENIED|ApiNotActivated|InvalidKey|RefererNotAllowed|Billing/i.test(code + msg)) {
+    return { kind: 'error', message: 'Google refused the request for this key (API not enabled, referrer not allowed, or billing off).' };
+  }
+  return { kind: 'error', message: msg || 'Street View failed to load.' };
+}
+
+// ---------------------------------------------------------------------------------------------
+// three.js scene helpers
+
+const ENV_STYLE: Record<'B' | 'C', EnvelopeStyle> = {
+  B: { color: 0x12b886, opacity: 0.2, edgeColor: 0x38d9a9 },
+  C: { color: 0x7048e8, opacity: 0.16, edgeColor: 0x9775fa },
+};
+
+type OpacityMat = THREE.Material & { userData: { baseOpacity?: number; ghost?: boolean } };
+
+function eachMaterial(o: THREE.Object3D, f: (m: OpacityMat) => void) {
+  o.traverse((c) => {
+    const m = (c as THREE.Mesh).material as THREE.Material | THREE.Material[] | undefined;
+    if (Array.isArray(m)) m.forEach((x) => f(x as OpacityMat));
+    else if (m) f(m as OpacityMat);
+  });
+}
+
+/** Design massing whose opacity can be faded cleanly: a depth-only pre-pass keeps only the
+ *  nearest surface visible, so a see-through tower doesn't show its own back walls. */
+function ghostableDesign(d: Design, type: BuildingType): THREE.Group {
+  const g = designObject(d, type);
+  const meshes: THREE.Mesh[] = [];
+  g.traverse((c) => {
+    if ((c as THREE.Mesh).isMesh) meshes.push(c as THREE.Mesh);
+  });
+  for (const m of meshes) {
+    const pre = new THREE.Mesh(m.geometry, new THREE.MeshBasicMaterial({ colorWrite: false, side: THREE.DoubleSide }));
+    pre.renderOrder = m.renderOrder - 1;
+    g.add(pre);
+    const mat = m.material as OpacityMat;
+    mat.userData.ghost = true;
+  }
+  eachMaterial(g, (m) => {
+    if (m.colorWrite === false) return;
+    m.userData.baseOpacity = m.userData.ghost ? 1 : m.opacity;
+  });
+  return g;
+}
+
+function setModelOpacity(root: THREE.Object3D, op: number) {
+  eachMaterial(root, (m) => {
+    const base = m.userData.baseOpacity;
+    if (base === undefined) return;
+    m.opacity = base * op;
+    if (m.userData.ghost) {
+      m.transparent = op < 0.999;
+      m.depthWrite = !m.transparent;
+    } else m.transparent = true;
+    m.needsUpdate = true;
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
+
+type Status = 'no-key' | 'loading' | 'searching' | 'ready' | 'no-pano' | 'error';
+
+interface PanoInfo {
+  pos: LngLat;
+  date?: string;
+  description?: string | null;
+}
+
+const CSS = `
+.sv-root{position:fixed;inset:0;z-index:40;background:#0b0e14;color:#e8ecf3;font:13px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overflow:hidden}
+.sv-pano{position:absolute;inset:0}
+.sv-pano>div{position:absolute;inset:0}
+.sv-canvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;display:block}
+.sv-glass{background:rgba(14,18,27,.78);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);border:1px solid rgba(255,255,255,.1);border-radius:12px;box-shadow:0 10px 30px rgba(0,0,0,.35)}
+.sv-top{position:absolute;top:12px;left:12px;right:12px;display:flex;gap:8px;align-items:center;pointer-events:none;flex-wrap:wrap}
+.sv-top>*{pointer-events:auto}
+.sv-badge{display:flex;align-items:center;gap:8px;padding:7px 12px;font-weight:600;letter-spacing:.01em}
+.sv-dot{width:8px;height:8px;border-radius:50%;background:#f39c38;box-shadow:0 0 0 3px rgba(243,156,56,.25)}
+.sv-sub{color:#9aa4b5;font-weight:400;font-size:12px}
+.sv-spacer{flex:1}
+.sv-btn{appearance:none;border:1px solid rgba(255,255,255,.14);background:rgba(14,18,27,.78);color:#e8ecf3;border-radius:9px;padding:7px 12px;font:inherit;font-weight:500;cursor:pointer;backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);transition:background .15s,border-color .15s}
+.sv-btn:hover{background:rgba(40,48,64,.9);border-color:rgba(255,255,255,.28)}
+.sv-btn:focus-visible,.sv-seg button:focus-visible,.sv-input:focus-visible{outline:2px solid #4c8dff;outline-offset:2px}
+.sv-btn.sv-primary{background:#1f6feb;border-color:#1f6feb;color:#fff}
+.sv-btn.sv-primary:hover{background:#3b82f6}
+.sv-btn.sv-x{width:34px;height:34px;padding:0;font-size:18px;line-height:1}
+.sv-btn small{color:#9aa4b5;font-weight:400;margin-left:6px}
+.sv-bottom{position:absolute;left:50%;bottom:28px;transform:translateX(-50%);display:flex;flex-direction:column;gap:8px;padding:10px 12px;width:min(760px,calc(100vw - 24px));box-sizing:border-box}
+.sv-row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.sv-seg{display:flex;gap:4px;background:rgba(255,255,255,.05);border-radius:9px;padding:3px}
+.sv-seg button{appearance:none;border:0;background:transparent;color:#c9d1de;border-radius:7px;padding:6px 10px;font:inherit;cursor:pointer;white-space:nowrap}
+.sv-seg button.sv-on{background:#f39c38;color:#1b1206;font-weight:600}
+.sv-seg button:disabled{opacity:.4;cursor:not-allowed}
+.sv-env button.sv-on.sv-b{background:#12b886;color:#04140f}
+.sv-env button.sv-on.sv-c{background:#7048e8;color:#fff}
+.sv-label{color:#9aa4b5;font-size:12px;display:flex;align-items:center;gap:8px;white-space:nowrap}
+.sv-label b{color:#e8ecf3;font-weight:600;font-variant-numeric:tabular-nums;min-width:42px;display:inline-block}
+.sv-range{accent-color:#f39c38;width:120px}
+.sv-link{appearance:none;background:none;border:0;color:#8ab4ff;font:inherit;cursor:pointer;padding:0;text-decoration:none}
+.sv-link:hover{text-decoration:underline}
+.sv-tune{display:flex;gap:14px;flex-wrap:wrap;padding-top:6px;border-top:1px solid rgba(255,255,255,.08)}
+.sv-info{color:#9aa4b5;font-size:11.5px}
+.sv-card{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:min(460px,calc(100vw - 32px));padding:22px;box-sizing:border-box;display:flex;flex-direction:column;gap:12px}
+.sv-card h2{margin:0;font-size:17px}
+.sv-card p{margin:0;color:#b5bfcf}
+.sv-spin{width:22px;height:22px;border-radius:50%;border:3px solid rgba(255,255,255,.15);border-top-color:#f39c38;animation:sv-spin .9s linear infinite}
+@keyframes sv-spin{to{transform:rotate(360deg)}}
+.sv-keypanel{position:absolute;top:58px;right:12px;width:min(360px,calc(100vw - 24px));padding:14px;box-sizing:border-box;display:flex;flex-direction:column;gap:10px;z-index:2}
+.sv-card .sv-keypanel{position:static;width:auto;padding:12px;background:rgba(255,255,255,.04);box-shadow:none}
+.sv-input{width:100%;box-sizing:border-box;background:#0b0e14;border:1px solid rgba(255,255,255,.18);color:#e8ecf3;border-radius:8px;padding:8px 10px;font:inherit;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+.sv-note{color:#9aa4b5;font-size:11.5px}
+.sv-ok{color:#63e6be}
+.sv-warn{color:#ffa94d}
+@media (max-width:560px){.sv-badge .sv-sub{display:none}.sv-bottom{bottom:12px}.sv-range{width:90px}}
+@media (prefers-reduced-motion:reduce){.sv-spin{animation:none}}
+`;
+
+function shortName(d: Design): string {
+  if (d.id === 'midrise') return 'Mid-rise';
+  if (d.id === 'tower') return 'Tower on Podium';
+  if (d.id === 'eialight') return 'EIA-light';
+  return d.name;
+}
+
+export function GoogleStreetViewAR(props: GoogleStreetViewARProps) {
+  const { plot, roadEdgeIndices, designs, selectedDesign, onSelectDesign, type, envelopes, onFallbackTo3D, onClose } = props;
+
+  // --- key (memory only) -------------------------------------------------------------------
+  const [customKey, setCustomKey] = useState('');
+  const [keyDraft, setKeyDraft] = useState('');
+  const [keyPanel, setKeyPanel] = useState(false);
+  const activeKey = customKey || BUILT_IN_KEY;
+  const keySource: 'custom' | 'built-in' | 'none' = customKey ? 'custom' : BUILT_IN_KEY ? 'built-in' : 'none';
+
+  // --- view state ----------------------------------------------------------------------------
+  const [status, setStatus] = useState<Status>(activeKey ? 'loading' : 'no-key');
+  const [message, setMessage] = useState('');
+  const [attempt, setAttempt] = useState(0);
+  const [pano, setPano] = useState<PanoInfo | null>(null);
+  const [opacity, setOpacity] = useState(0.85);
+  const [envShow, setEnvShow] = useState(props.showEnvelopes);
+  const [tuneOpen, setTuneOpen] = useState(false);
+  const [headingNudge, setHeadingNudge] = useState(0);
+  const [groundNudge, setGroundNudge] = useState(0);
+
+  const { B: showB, C: showC } = props.showEnvelopes;
+  useEffect(() => setEnvShow({ B: showB, C: showC }), [showB, showC]);
+
+  // Keyed by value so a parent passing a fresh array each render doesn't re-query the panorama.
+  const roadKey = roadEdgeIndices.join(',');
+  const start = useMemo(() => pickInitialStreetPoint(plot, roadKey ? roadKey.split(',').map(Number) : []), [plot, roadKey]);
+  const design = designs[selectedDesign];
+
+  // --- DOM + render refs ------------------------------------------------------------------------
+  const panoHostRef = useRef<HTMLDivElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const panoramaRef = useRef<GPanorama | null>(null);
+  const panoPosRef = useRef<LngLat | null>(null);
+  const live = useRef({ headingNudge: 0, groundNudge: 0, ready: false, origin: plot.frame.origin });
+  live.current.origin = plot.frame.origin;
+  live.current.headingNudge = headingNudge;
+  live.current.groundNudge = groundNudge;
+  live.current.ready = status === 'ready';
+
+  const three = useRef<{
+    renderer: THREE.WebGLRenderer;
+    scene: THREE.Scene;
+    camera: THREE.PerspectiveCamera;
+    anchor: THREE.Group;
+    width: number;
+    height: number;
+  } | null>(null);
+  const frame = useRef(0);
+
+  const renderNow = useCallback(() => {
+    frame.current = 0;
+    const t = three.current;
+    if (!t) return;
+    const p = panoramaRef.current;
+    const pos = panoPosRef.current;
+    if (!live.current.ready || !p || !pos || t.width < 2 || t.height < 2) {
+      t.renderer.clear();
+      return;
+    }
+    const [dx, dy] = latLngOffsetMeters(pos, live.current.origin);
+    t.anchor.position.set(dx, dy, live.current.groundNudge);
+    t.camera.position.set(0, 0, STREET_VIEW_EYE_HEIGHT);
+    const pov = p.getPov();
+    const zoom = p.getZoom();
+    applyStreetViewPov(t.camera, pov.heading, pov.pitch, Number.isFinite(zoom) ? zoom : 1, t.width / t.height, live.current.headingNudge);
+    t.renderer.render(t.scene, t.camera);
+  }, []);
+
+  const requestRender = useCallback(() => {
+    if (!frame.current) frame.current = requestAnimationFrame(renderNow);
+  }, [renderNow]);
+
+  // --- three.js lifecycle ---------------------------------------------------------------------
+  useEffect(() => {
+    const canvas = canvasRef.current!;
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true, premultipliedAlpha: true });
+    } catch {
+      return; // no WebGL: the panorama still works, just without the overlay
+    }
+    renderer.setClearColor(0x000000, 0);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    const scene = new THREE.Scene();
+    scene.add(new THREE.HemisphereLight(0xeaf2ff, 0x7d725f, 2.0));
+    const sun = new THREE.DirectionalLight(0xfff1dc, 1.9);
+    sun.position.set(-0.45, -0.75, 1.25); // high sun from the south-east, as in the map view
+    scene.add(sun);
+    const fill = new THREE.DirectionalLight(0xc9dcff, 0.45);
+    fill.position.set(0.6, 0.8, 0.4);
+    scene.add(fill);
+    const anchor = new THREE.Group();
+    scene.add(anchor);
+    const camera = new THREE.PerspectiveCamera(60, 1, 0.5, 6000);
+    camera.up.set(0, 0, 1);
+    three.current = { renderer, scene, camera, anchor, width: 0, height: 0 };
+
+    const ro = new ResizeObserver(() => {
+      const t = three.current;
+      if (!t) return;
+      const r = canvas.getBoundingClientRect();
+      t.width = Math.max(1, Math.round(r.width));
+      t.height = Math.max(1, Math.round(r.height));
+      t.renderer.setSize(t.width, t.height, false);
+      requestRender();
+    });
+    ro.observe(canvas);
+    return () => {
+      ro.disconnect();
+      if (frame.current) cancelAnimationFrame(frame.current);
+      frame.current = 0;
+      disposeGroup(anchor);
+      renderer.dispose();
+      three.current = null;
+    };
+  }, [requestRender]);
+
+  // --- model (rebuilt when the design / envelopes change) -------------------------------------
+  useEffect(() => {
+    const t = three.current;
+    if (!t) return;
+    const group = new THREE.Group();
+    if (design?.floors.length) group.add(ghostableDesign(design, type));
+    if (envelopes) {
+      for (const k of ['B', 'C'] as const) {
+        const env = envelopes[k];
+        if (envShow[k] && env.available) {
+          const o = envelopeObject(env, ENV_STYLE[k]);
+          eachMaterial(o, (m) => (m.userData.baseOpacity = m.opacity));
+          group.add(o);
+        }
+      }
+    }
+    setModelOpacity(group, opacity);
+    t.anchor.add(group);
+    requestRender();
+    return () => {
+      t.anchor.remove(group);
+      disposeGroup(group);
+    };
+    // opacity is deliberately not a dependency: the effect below fades it without a rebuild
+  }, [design, type, envelopes, envShow.B, envShow.C, requestRender]);
+
+  useEffect(() => {
+    const t = three.current;
+    if (!t) return;
+    setModelOpacity(t.anchor, opacity);
+    requestRender();
+  }, [opacity, requestRender]);
+
+  useEffect(requestRender, [headingNudge, groundNudge, status, plot, requestRender]);
+
+  // Don't leave a session key sitting in the SDK <script src> after the overlay closes.
+  const customKeyRef = useRef(customKey);
+  customKeyRef.current = customKey;
+  useEffect(
+    () => () => {
+      if (customKeyRef.current && sdkKey === customKeyRef.current) unloadMapsSdk();
+    },
+    [],
+  );
+
+  // --- Google auth failures (async, global) ---------------------------------------------------
+  useEffect(() => {
+    const f = (key: string) => {
+      if (key !== activeKey) return;
+      setStatus('error');
+      setMessage(
+        keySource === 'custom'
+          ? 'Google rejected your API key. Check that the Maps JavaScript API is enabled, billing is on, and this site’s URL is an allowed referrer.'
+          : 'The built-in Google Maps key was rejected (restricted, over quota, or disabled). You can use your own key or the 3D eye-level view.',
+      );
+    };
+    authListeners.add(f);
+    return () => {
+      authListeners.delete(f);
+    };
+  }, [activeKey, keySource]);
+
+  // --- SDK + panorama -------------------------------------------------------------------------
+  useEffect(() => {
+    setPano(null);
+    panoPosRef.current = null;
+    if (!activeKey) {
+      setStatus('no-key');
+      setMessage('');
+      return;
+    }
+    if (authFailedKeys.has(activeKey)) {
+      setStatus('error');
+      setMessage('Google already rejected this API key in this tab. Try a different key.');
+      return;
+    }
+    let cancelled = false;
+    const listeners: GListener[] = [];
+    let host: HTMLDivElement | null = null;
+    let panorama: GPanorama | null = null;
+    setStatus('loading');
+    setMessage('');
+
+    (async () => {
+      try {
+        const g = await loadMapsSdk(activeKey);
+        if (cancelled) return;
+        const sv = (await g.maps.importLibrary('streetView')) as GStreetViewLib;
+        if (cancelled) return;
+        setStatus('searching');
+        const { data } = await new sv.StreetViewService().getPanorama({
+          location: { lat: start.queryPos[1], lng: start.queryPos[0] },
+          radius: 100,
+          preference: sv.StreetViewPreference.NEAREST,
+          sources: [sv.StreetViewSource.OUTDOOR],
+        });
+        if (cancelled) return;
+        const ll = data.location?.latLng;
+        if (!ll || !data.location?.pano) throw Object.assign(new Error('ZERO_RESULTS'), { code: 'ZERO_RESULTS' });
+        const pos: LngLat = [ll.lng(), ll.lat()];
+        host = document.createElement('div');
+        panoHostRef.current?.replaceChildren(host);
+        panorama = new sv.StreetViewPanorama(host, {
+          pano: data.location.pano,
+          pov: { heading: bearingDeg(pos, start.target), pitch: 8 },
+          zoom: 1,
+          visible: true,
+          addressControl: false,
+          fullscreenControl: false,
+          enableCloseButton: false,
+          motionTracking: false,
+          motionTrackingControl: false,
+          showRoadLabels: false,
+          panControl: false,
+          zoomControl: true,
+          linksControl: true,
+          clickToGo: true,
+        });
+        panoramaRef.current = panorama;
+        panoPosRef.current = pos;
+        const sync = () => {
+          const p = panorama?.getPosition();
+          if (p) {
+            const next: LngLat = [p.lng(), p.lat()];
+            const prev = panoPosRef.current;
+            panoPosRef.current = next;
+            if (!prev || prev[0] !== next[0] || prev[1] !== next[1]) setPano((s) => (s ? { ...s, pos: next } : { pos: next }));
+          }
+          requestRender();
+        };
+        for (const ev of ['pov_changed', 'zoom_changed', 'position_changed', 'pano_changed'])
+          listeners.push(panorama.addListener(ev, sync));
+        setPano({ pos, date: data.imageDate, description: data.location.description });
+        if (!authFailedKeys.has(activeKey)) setStatus('ready');
+      } catch (e) {
+        if (cancelled) return;
+        const d = describeSvError(e);
+        setStatus(authFailedKeys.has(activeKey) ? 'error' : d.kind);
+        setMessage(d.message);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      listeners.forEach((l) => l.remove());
+      try {
+        panorama?.setVisible(false);
+      } catch {
+        /* SDK may already be unloaded */
+      }
+      if (panoramaRef.current === panorama) panoramaRef.current = null;
+      host?.remove();
+    };
+  }, [activeKey, start, attempt, requestRender]);
+
+  // --- keyboard -------------------------------------------------------------------------------
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      if (keyPanel) setKeyPanel(false);
+      else onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [keyPanel, onClose]);
+
+  // --- key actions ----------------------------------------------------------------------------
+  const applyKey = () => {
+    const k = keyDraft.trim();
+    if (!k) return;
+    if (k !== customKey) authFailedKeys.delete(k);
+    setCustomKey(k);
+    setKeyDraft('');
+    setKeyPanel(false);
+    setAttempt((a) => a + 1);
+  };
+  const clearKey = () => {
+    if (customKey && sdkKey === customKey) unloadMapsSdk();
+    setCustomKey('');
+    setKeyDraft('');
+  };
+
+  const outsideUrl = streetViewUrl(pano?.pos ?? start.queryPos, pano ? bearingDeg(pano.pos, start.target) : start.heading);
+  const panoDist = pano ? distanceMeters(pano.pos, start.queryPos) : null;
+  const ready = status === 'ready';
+
+  const keyPanelEl = (
+    <div className="sv-keypanel sv-glass" role="group" aria-label="Google Maps API key">
+      <div className="sv-row" style={{ justifyContent: 'space-between' }}>
+        <strong>Use your own API key</strong>
+        <span className="sv-note">
+          {keySource === 'custom' ? (
+            <span className="sv-ok">● Session key active</span>
+          ) : keySource === 'built-in' ? (
+            'Using built-in free-tier key'
+          ) : (
+            'No key set'
+          )}
+        </span>
+      </div>
+      <input
+        className="sv-input"
+        type="password"
+        autoComplete="off"
+        spellCheck={false}
+        data-1p-ignore=""
+        data-lpignore="true"
+        placeholder="AIza… (Maps JavaScript API key)"
+        aria-label="Google Maps JavaScript API key"
+        value={keyDraft}
+        onChange={(e) => setKeyDraft(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') applyKey();
+        }}
+      />
+      <div className="sv-row">
+        <button className="sv-btn sv-primary" onClick={applyKey} disabled={!keyDraft.trim()}>
+          Use key
+        </button>
+        {customKey && (
+          <button className="sv-btn" onClick={clearKey}>
+            Clear key
+          </button>
+        )}
+      </div>
+      <div className="sv-note">
+        Held in tab memory only — never saved locally or sent to any server (it goes only to Google to load Maps). Closing or reloading the
+        tab forgets it.
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="sv-root" role="dialog" aria-modal="true" aria-label="Google Street View with 3D building overlay">
+      <style>{CSS}</style>
+      <div ref={panoHostRef} className="sv-pano" style={{ visibility: ready ? 'visible' : 'hidden' }} />
+      <canvas ref={canvasRef} className="sv-canvas" aria-hidden="true" style={{ visibility: ready ? 'visible' : 'hidden' }} />
+
+      <div className="sv-top">
+        <div className="sv-badge sv-glass">
+          <span className="sv-dot" />
+          Google Street View · 3D AR Overlay
+          {ready && panoDist !== null && (
+            <span className="sv-sub">
+              · pano {Math.round(panoDist)} m from frontage{pano?.date ? ` · imagery ${pano.date}` : ''}
+            </span>
+          )}
+        </div>
+        <span className="sv-spacer" />
+        <button className="sv-btn" onClick={onFallbackTo3D} title="Switch to the built-in 3D eye-level view">
+          3D Eye-Level View
+        </button>
+        <button className="sv-btn" onClick={() => setKeyPanel((v) => !v)} aria-expanded={keyPanel}>
+          API Key<small>{keySource === 'custom' ? 'session' : keySource === 'built-in' ? 'built-in' : 'none'}</small>
+        </button>
+        <button className="sv-btn sv-x" onClick={onClose} aria-label="Close Street View (Esc)" title="Close (Esc)">
+          ×
+        </button>
+      </div>
+
+      {keyPanel && (ready || status === 'loading' || status === 'searching') && keyPanelEl}
+
+      {!ready && (
+        <div className="sv-card sv-glass" role="status" aria-live="polite">
+          {status === 'loading' || status === 'searching' ? (
+            <>
+              <div className="sv-row">
+                <div className="sv-spin" />
+                <h2>{status === 'loading' ? 'Loading Google Street View…' : 'Finding the nearest street panorama…'}</h2>
+              </div>
+              <p>Looking within 100 m of the plot’s road frontage.</p>
+            </>
+          ) : (
+            <>
+              <h2>
+                {status === 'no-key'
+                  ? 'Street View needs a Google Maps key'
+                  : status === 'no-pano'
+                    ? 'No Street View imagery here'
+                    : 'Street View couldn’t load'}
+              </h2>
+              <p>
+                {status === 'no-key'
+                  ? 'This deployment has no built-in Google Maps key. The 3D eye-level view shows the same design from the street without one.'
+                  : message}
+              </p>
+              <button className="sv-btn sv-primary" onClick={onFallbackTo3D}>
+                Switch to 3D Eye-Level View (No API key needed)
+              </button>
+              {status === 'no-key' || keyPanel ? (
+                keyPanelEl
+              ) : (
+                <div className="sv-row">
+                  <button className="sv-link" onClick={() => setKeyPanel(true)}>
+                    Use your own API key
+                  </button>
+                  {status === 'error' && (
+                    <button className="sv-link" onClick={() => setAttempt((a) => a + 1)}>
+                      Retry
+                    </button>
+                  )}
+                </div>
+              )}
+              <a className="sv-link" href={outsideUrl} target="_blank" rel="noopener noreferrer">
+                Open exact spot in Google Street View ↗
+              </a>
+            </>
+          )}
+        </div>
+      )}
+
+      {ready && (
+        <div className="sv-bottom sv-glass">
+          <div className="sv-row">
+            <div className="sv-seg" role="radiogroup" aria-label="Concept design">
+              {designs.map((d, i) => (
+                <button
+                  key={d.id}
+                  role="radio"
+                  aria-checked={i === selectedDesign}
+                  className={i === selectedDesign ? 'sv-on' : ''}
+                  disabled={!d.feasible || !d.floors.length}
+                  title={d.feasible ? `${d.name} — ${d.tagline}` : d.reason}
+                  onClick={() => onSelectDesign(i)}
+                >
+                  {shortName(d)}
+                </button>
+              ))}
+            </div>
+            <span className="sv-spacer" />
+            {envelopes && (
+              <div className="sv-seg sv-env" aria-label="Envelopes">
+                {(['B', 'C'] as const).map((k) => (
+                  <button
+                    key={k}
+                    className={`${envShow[k] ? 'sv-on' : ''} sv-${k.toLowerCase()}`}
+                    aria-pressed={envShow[k]}
+                    disabled={!envelopes[k].available}
+                    title={envelopes[k].available ? `Show envelope ${k}` : envelopes[k].reason}
+                    onClick={() => setEnvShow((s) => ({ ...s, [k]: !s[k] }))}
+                  >
+                    Env {k}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+          <div className="sv-row">
+            <label className="sv-label">
+              Opacity <b>{Math.round(opacity * 100)}%</b>
+              <input
+                className="sv-range"
+                type="range"
+                min={20}
+                max={100}
+                step={1}
+                value={Math.round(opacity * 100)}
+                onChange={(e) => setOpacity(Number(e.target.value) / 100)}
+              />
+            </label>
+            <span className="sv-spacer" />
+            <button className="sv-link" onClick={() => setTuneOpen((v) => !v)} aria-expanded={tuneOpen}>
+              {tuneOpen ? 'Hide alignment ▴' : 'Fine-tune alignment ▾'}
+            </button>
+          </div>
+          {tuneOpen && (
+            <div className="sv-tune">
+              <label className="sv-label">
+                Heading{' '}
+                <b>
+                  {headingNudge > 0 ? '+' : ''}
+                  {headingNudge.toFixed(1)}°
+                </b>
+                <input
+                  className="sv-range"
+                  type="range"
+                  min={-15}
+                  max={15}
+                  step={0.5}
+                  value={headingNudge}
+                  onChange={(e) => setHeadingNudge(Number(e.target.value))}
+                />
+              </label>
+              <label className="sv-label">
+                Ground{' '}
+                <b>
+                  {groundNudge > 0 ? '+' : ''}
+                  {groundNudge.toFixed(1)} m
+                </b>
+                <input
+                  className="sv-range"
+                  type="range"
+                  min={-3}
+                  max={3}
+                  step={0.1}
+                  value={groundNudge}
+                  onChange={(e) => setGroundNudge(Number(e.target.value))}
+                />
+              </label>
+              <button
+                className="sv-link"
+                onClick={() => {
+                  setHeadingNudge(0);
+                  setGroundNudge(0);
+                }}
+              >
+                Reset
+              </button>
+              <span className="sv-info">Corrects GPS / compass drift between the panorama and the plot.</span>
+            </div>
+          )}
+          {!design?.floors.length && (
+            <span className="sv-info sv-warn">This design has no massing to show{design?.reason ? `: ${design.reason}` : ''}.</span>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default GoogleStreetViewAR;
