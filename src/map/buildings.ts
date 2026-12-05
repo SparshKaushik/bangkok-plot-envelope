@@ -2,6 +2,8 @@
 // Height chain (spec §4 / research 03 §1.4): mapped height -> floors x 3.3 m -> class default.
 // Buildings with no mapped height or floors are drawn paler and flagged "estimated" in the legend.
 import type { ExpressionSpecification, Map as MLMap } from 'maplibre-gl';
+import { PMTiles, type Protocol } from 'pmtiles';
+import { ChunkedSource, type PartsManifest } from './chunkedSource';
 
 export const OVERTURE_RELEASE = '2026-11-18.0';
 export const OVERTURE_URL = `https://tiles.overturemaps.org/${OVERTURE_RELEASE}/buildings.pmtiles`;
@@ -84,10 +86,31 @@ const buildingBase: ExpressionSpecification = [
   0,
 ];
 
-export function addOvertureBuildings(map: MLMap, beforeId?: string) {
+/**
+ * Self-hosted extract of the ย.7 area (scripts/extract-buildings.mjs) when deployed with the site,
+ * otherwise the Overture release archive (kept ~60 days by Overture).
+ */
+export async function resolveBuildingsUrl(protocol: Protocol): Promise<string> {
+  try {
+    const base = new URL(`${import.meta.env.BASE_URL}tiles/`, location.href).href;
+    const r = await fetch(base + 'buildings.json');
+    if (r.ok && (r.headers.get('content-type') ?? '').includes('json')) {
+      const m = (await r.json()) as PartsManifest;
+      if (m.release === OVERTURE_RELEASE && Array.isArray(m.parts) && m.parts.length > 0) {
+        protocol.add(new PMTiles(new ChunkedSource('bkk-buildings', base, m)));
+        return 'pmtiles://bkk-buildings';
+      }
+    }
+  } catch {
+    /* fall back to streaming */
+  }
+  return `pmtiles://${OVERTURE_URL}`;
+}
+
+export function addOvertureBuildings(map: MLMap, url: string, beforeId?: string) {
   map.addSource('overture-buildings', {
     type: 'vector',
-    url: `pmtiles://${OVERTURE_URL}`,
+    url,
     attribution: '<a href="https://overturemaps.org" target="_blank">© Overture Maps Foundation</a>',
   });
   const common = {

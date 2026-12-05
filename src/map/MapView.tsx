@@ -4,7 +4,7 @@ import type { Map as MLMap } from 'maplibre-gl';
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import { Protocol } from 'pmtiles';
 import 'maplibre-gl/dist/maplibre-gl.css';
-import { addOvertureBuildings, heightInfo } from './buildings';
+import { addOvertureBuildings, heightInfo, resolveBuildingsUrl } from './buildings';
 import { createPlotDraw, type PlotDraw } from './draw';
 import { ThreeLayer } from './threeLayer';
 import { EdgeOverlay } from './edgeOverlay';
@@ -13,6 +13,7 @@ import type { LngLat } from '../geo/local';
 maplibregl.setWorkerUrl(workerUrl);
 const protocol = new Protocol();
 maplibregl.addProtocol('pmtiles', protocol.tile);
+const buildingsUrl = resolveBuildingsUrl(protocol);
 
 const escapeHtml = (t: string) => t.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
@@ -130,7 +131,7 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
 
     // Compact attribution (phones) starts expanded over the map; start it collapsed.
     map.once('load', () => map.getContainer().querySelector('.maplibregl-compact-show')?.classList.remove('maplibregl-compact-show'));
-    map.on('style.load', () => {
+    map.on('style.load', async () => {
       styleLoaded = true;
       setNetError(null);
       // Hide the basemap's flat OSM buildings; Overture replaces them.
@@ -142,7 +143,9 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
         }
       }
       const firstSymbol = map.getStyle().layers.find((l: { type: string }) => l.type === 'symbol')?.id;
-      addOvertureBuildings(map, firstSymbol);
+      const url = await buildingsUrl;
+      if (mapRef.current !== map) return; // unmounted while waiting
+      addOvertureBuildings(map, url, firstSymbol);
       const three = new ThreeLayer();
       threeRef.current = three;
       map.addLayer(three, firstSymbol);

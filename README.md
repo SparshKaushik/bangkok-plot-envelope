@@ -55,12 +55,12 @@ The reasoning behind each technical decision is in [`docs/build-log.md`](docs/bu
 | Road register (right-of-way widths) | BMA GI Platform `ROAD_BMA` | baked into 0.05° cells under `public/data/roads/` (`scripts/bake-roads.mjs`) |
 | Planned road widening | BMA GI Platform | baked to `public/data/widening-lines.geojson` |
 | Mass-transit stations and platforms | OpenStreetMap via Overpass | baked to `public/data/stations.json` (`scripts/bake-stations.mjs`) |
-| Buildings and heights | Overture Maps (PMTiles release `2026-11-18.0`) | streamed; heights are mapped where the source has them, otherwise **estimated** from the building class and drawn paler |
+| Buildings and heights | Overture Maps (PMTiles release `2026-11-18.0`) | the ย.7 area is extracted and self-hosted (`scripts/extract-buildings.mjs`); heights are mapped where the source has them, otherwise **estimated** from the building class and drawn paler |
 | Basemap and road geometry | OpenFreeMap (OpenMapTiles schema, © OpenStreetMap contributors) | streamed |
 
 FAR and OSR come from the statutory table in the 2013 regulation, not from GIS attributes. Re-run the bakes with `npm run bake` (zones), `node scripts/bake-roads.mjs` and `node scripts/bake-stations.mjs`.
 
-Overture keeps each release's PMTiles for about 60 days, so the streamed `2026-11-18.0` archive expires around 2027-01-18.
+Overture keeps each release's PMTiles for only about 60 days (`2026-11-18.0` expires around 2027-01-18), so the deploy carries its own extract: every ย.7 polygon's bounding box plus a 1.3 km margin, 61 MB, split into 20 MiB parts because Cloudflare Pages caps files at 25 MiB. The app reads the parts through a small chunked PMTiles source (`src/map/chunkedSource.ts`) using HTTP Range requests. Without the extract (a fresh clone running `npm run dev`), it streams the Overture release instead. To build the extract, install the [`pmtiles` CLI](https://github.com/protomaps/go-pmtiles) and run `node scripts/extract-buildings.mjs`.
 
 ## Known limits
 
@@ -68,8 +68,9 @@ Overture keeps each release's PMTiles for about 60 days, so the streamed `2026-1
 - Most Bangkok buildings have no mapped height in the open data. Those heights are estimates and are marked as such (legend and hover).
 - Road continuity to a wider road (ข้อ ๓๖) can't be checked from data; it is an assumption toggle, on by default and flagged on the rule.
 - Under-construction transit stations are not counted.
+- Context buildings are self-hosted for the ย.7 areas only; elsewhere the map shows roads but no buildings.
 - Concept designs are massing studies: simple floor stacks and area splits, not architectural layouts.
 
 ## Licences
 
-Data: BMA (Bangkok Metropolitan Administration), © OpenStreetMap contributors (ODbL), Overture Maps Foundation (ODbL / CDLA-Permissive per source), OpenFreeMap / OpenMapTiles.
+Code: [MIT](LICENSE). Data: BMA (Bangkok Metropolitan Administration), © OpenStreetMap contributors (ODbL), Overture Maps Foundation (ODbL / CDLA-Permissive per source), OpenFreeMap / OpenMapTiles.

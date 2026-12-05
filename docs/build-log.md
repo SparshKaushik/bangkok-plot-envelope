@@ -77,3 +77,10 @@ One line per technical decision, with the reason. Raw material for the write-up.
 - **Thai labels:** `name_int` dropped from the label fallback because it falls back to the Thai name, which the basemap fonts render as boxes.
 - **Failure screens:** no WebGL 2 (checked before creating the map, plus constructor errors and context loss) and basemap style failing to load each show a plain-language card instead of a blank page. Tile errors after load are ignored (they are survivable).
 - **Dead spike code removed** (the `?spike` orange prism and its helper).
+
+## Hosting prep (2026-12-05)
+
+- **Host: Cloudflare Pages; repo SparshKaushik/bangkok-plot-envelope; MIT** (the user's choices).
+- **Overture buildings self-hosted for the ย.7 area:** `pmtiles extract` over each ย.7 polygon's bbox + 1.3 km (61 MB, z14), so the map keeps working after Overture drops the release (~2027-01-18). All of Bangkok would be 202 MB.
+- **Archive split into 20 MiB parts** for Cloudflare Pages' 25 MiB file limit. A ~60-line pmtiles `Source` maps each byte range onto the parts with Range requests (header and directory reads may span two parts), registered under `pmtiles://bkk-buildings`. One archive, no extra service, no R2 bucket. Falls back to streaming the Overture release when no manifest is deployed (e.g. a fresh clone).
+- **Layer order kept** by awaiting the manifest before adding layers on `style.load`, so buildings still sit under the three.js layer (translucent envelopes must draw after the buildings behind them).
