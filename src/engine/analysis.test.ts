@@ -117,8 +117,8 @@ describe('site analysis', () => {
   });
   it('2:1 plane measured from the far road boundary', () => {
     const a = analyseSite(site());
-    expect(a.governing?.key).toBe('r1');
-    const pl = a.planes[0];
+    expect(a.governing.B?.key).toBe('r1');
+    const pl = a.planes.B[0];
     // At the near road boundary (y=0) height = 2W = 24; at y = 10 → 44.
     const h = (x: number, y: number) => 2 * ((x - pl.p[0]) * pl.n[0] + (y - pl.p[1]) * pl.n[1]);
     expect(h(20, 0)).toBeCloseTo(24);
@@ -128,14 +128,17 @@ describe('site analysis', () => {
     const edges = [road(30, { roadKey: 'wide', roadName: 'Wide' }), road(8, { roadKey: 'soi', roadName: 'Soi' }), priv, priv];
     const a = analyseSite(site({ edges }));
     // setback 8 m soi = 2 m, 30 m road = 2 m → tie → narrower governs
-    expect(a.governing?.key).toBe('soi');
+    expect(a.governing.B?.key).toBe('soi');
+    expect(a.governing.B?.effWidth).toBe(8);
+    // R1c: the soi is treated as wide as the 30 m road it meets at the corner
     const b = analyseSite(site({ edges, toggles: { ...DEFAULT_TOGGLES, cornerRelaxation: true } }));
-    expect(b.governing?.key).toBe('wide');
+    expect(b.governing.B?.key).toBe('soi');
+    expect(b.governing.B?.effWidth).toBe(30);
   });
   it('no public road: no plane, regime C unavailable', () => {
     const a = analyseSite(site({ edges: [priv, priv, priv, priv] }));
-    expect(a.governing).toBeNull();
-    expect(a.planes).toHaveLength(0);
+    expect(a.governing.B).toBeNull();
+    expect(a.planes.B).toHaveLength(0);
     expect(a.regimeC.available).toBe(false);
   });
 });
@@ -231,5 +234,45 @@ describe('R14 front open space and R4 corner splay', () => {
     const withSplay = buildEnvelope(input, a, 'B').footprintArea;
     const without = buildEnvelope(input, { ...a, splays: [] }, 'B').footprintArea;
     expect(Math.abs(withSplay - without)).toBeLessThan(0.01);
+  });
+});
+
+describe('governing road per regime and corner relaxation', () => {
+  const road = (w: number, k: string): EdgeSpec => ({ kind: 'road', roadWidth: w, isPublic: true, roadName: k, roadKey: k });
+  const box = (w: number, d: number): XY[] => [
+    [0, 0],
+    [w, 0],
+    [w, d],
+    [0, d],
+  ];
+  const run = (plot: XY[], edges: EdgeSpec[], cornerRelaxation = false) => {
+    const input: SiteInput = {
+      plot,
+      edges,
+      zone: 'ย.7',
+      stationDistance: 100,
+      type: 'office',
+      toggles: { ...DEFAULT_TOGGLES, cornerRelaxation },
+    };
+    const a = analyseSite(input);
+    return { a, B: buildEnvelope(input, a, 'B'), C: buildEnvelope(input, a, 'C') };
+  };
+  it('regime C: every road is 6 m away, so the narrower road governs', () => {
+    const { a } = run(box(60, 60), [road(30, 'wide'), road(6, 'soi'), priv, priv]);
+    expect(a.governing.B?.key).toBe('wide'); // B: 30 m road setback 2 m < soi 3 m
+    expect(a.governing.C?.key).toBe('soi');
+  });
+  it('corner relaxation never reduces the envelope', () => {
+    const plot = box(100, 25);
+    const edges = [road(30, 'wide'), road(12, 'narrow'), priv, priv];
+    const off = run(plot, edges, false);
+    const on = run(plot, edges, true);
+    expect(on.C.volume).toBeGreaterThanOrEqual(off.C.volume - 1e-6);
+    expect(on.B.volume).toBeGreaterThanOrEqual(off.B.volume - 1e-6);
+  });
+  it('corner relaxation does not apply to roads on opposite sides', () => {
+    const { a } = run(box(30, 200), [road(10, 'front'), priv, road(30, 'back'), priv], true);
+    expect(a.governing.B?.key).toBe('front');
+    expect(a.governing.B?.effWidth).toBe(10);
   });
 });

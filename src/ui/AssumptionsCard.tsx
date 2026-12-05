@@ -37,13 +37,20 @@ export function AssumptionsCard({ t, onChange, stationText }: { t: Toggles; onCh
       <label className="check">
         <input type="checkbox" checked={t.cornerRelaxation} onChange={(e) => onChange({ cornerRelaxation: e.target.checked })} />
         <span>
-          Corner plot: 2:1 plane from the wider road <em>MR55 ข้อ46 (R1c), ≤ 60 m along the narrower road</em>
+          Corner plot: narrower road counts as wide as the wider one for the 2:1 plane <em>MR55 ข้อ46 (R1c), roads meeting at a corner, ≤ 60 m along the narrower road</em>
         </span>
       </label>
       <label className="check">
         <input type="checkbox" checked={t.roadConnects} onChange={(e) => onChange({ roadConnects: e.target.checked })} />
         <span>
-          Frontage road runs through to another qualifying public road <em>ข้อ ๓๖ — assumed, verify on site</em>
+          Frontage road runs through to another qualifying public road <em>ข้อ ๓๖ (use gating) and MR33 ข้อ2 (high-rise) — assumed, verify on site</em>
+        </span>
+      </label>
+      <label className="check">
+        <input type="checkbox" checked={t.fireRoadPlanted} onChange={(e) => onChange({ fireRoadPlanted: e.target.checked })} />
+        <span>
+          High-rise: grass-block fire road counts as planted open space
+          <em>MR33 ข้อ3 wants it paved; ข้อ ๑๔(๒) wants half the OSR planted — unclear, default no</em>
         </span>
       </label>
     </div>

@@ -83,7 +83,7 @@ describe('robustness', () => {
 
   it('corner plot with two public roads', () => {
     const { a, designs } = run(rect(60, 60), [road(30), road(12), priv, priv], 'hotel', 200);
-    expect(a.governing).toBeTruthy();
+    expect(a.governing.B).toBeTruthy();
     expect(designs.some((d) => d.feasible)).toBe(true);
   });
 

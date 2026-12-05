@@ -168,12 +168,13 @@ export function heightAt(planes: Plane[], p: XY): number {
 
 /** Height planes for a regime: 2:1 planes from the governing road, plus the regime cap. */
 export function regimePlanes(analysis: SiteAnalysis, regime: Regime): Plane[] {
-  const planes: Plane[] = analysis.planes.map((pl) => ({
+  const g = analysis.governing[regime];
+  const planes: Plane[] = analysis.planes[regime].map((pl) => ({
     a: 2 * pl.n[0],
     b: 2 * pl.n[1],
     c: -2 * (pl.n[0] * pl.p[0] + pl.n[1] * pl.p[1]),
     kind: 'plane',
-    label: `2:1 from far side of ${analysis.governing?.name ?? 'road'}`,
+    label: `2:1 from far side of ${g?.name ?? 'road'}`,
   }));
   if (regime === 'B') planes.push({ a: 0, b: 0, c: HIGH_RISE_H, kind: 'cap', label: 'Mid-rise cap: roof deck < 23 m' });
   return planes;

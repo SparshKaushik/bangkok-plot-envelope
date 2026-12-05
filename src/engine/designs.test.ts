@@ -98,3 +98,65 @@ describe('concept designs', () => {
     expect(ex.totals!.mainGross).toBeGreaterThan(base.totals!.mainGross);
   });
 });
+
+describe('review regressions', () => {
+  it('leftover parking is kept: 80×50 office on 6 m + 8 m roads near a station parks fully', () => {
+    const { designs } = run(rect(80, 50), [road(6), road(8), priv, priv], 'office', 100);
+    const mid = designs[0];
+    expect(mid.checks.find((c) => c.id === 'parking')?.status).toBe('pass');
+    expect(mid.feasible).toBe(true);
+  });
+  it('excluding parking from GFA still keeps the mid-rise under 10,000 m² of total floor area', () => {
+    for (const [type, W] of [
+      ['condo', 12],
+      ['office', 16],
+    ] as const) {
+      const { designs } = run(rect(60, 80), [road(W), priv, priv, priv], type, 100, { ...DEFAULT_TOGGLES, excludeParkingFromGfa: true });
+      const mid = designs[0];
+      expect(mid.totals!.grossAll).toBeLessThan(10000);
+      expect(mid.checks.find((c) => c.id === 'regime')?.status).toBe('pass');
+      reconcile(mid);
+    }
+  });
+  it('relaxing toggles never shrinks the best design', () => {
+    const best = (ds: Design[]) => Math.max(0, ...ds.filter((d) => d.feasible).map((d) => d.totals!.mainGross));
+    const cases: [XY[], EdgeSpec[], BuildingType, number | null][] = [
+      [rect(50, 50), [road(30), priv, priv, priv], 'condo', null],
+      [rect(80, 50), [road(6), road(8), priv, priv], 'office', null],
+      [rect(60, 60), [road(20), road(12), priv, priv], 'hotel', 800],
+    ];
+    for (const [plot, edges, type, st] of cases) {
+      const base = best(run(plot, edges, type, st).designs);
+      expect(best(run(plot, edges, type, st, { ...DEFAULT_TOGGLES, farBonusPct: 20 }).designs)).toBeGreaterThanOrEqual(base - 1);
+      expect(best(run(plot, edges, type, st, { ...DEFAULT_TOGGLES, station: 'yes' }).designs)).toBeGreaterThanOrEqual(base - 1);
+      expect(best(run(plot, edges, type, st, { ...DEFAULT_TOGGLES, cornerRelaxation: true }).designs)).toBeGreaterThanOrEqual(base - 1);
+      // a larger podium also carries a larger lobby under the same GFA cap, so allow 1% of generator noise here
+      expect(best(run(plot, edges, type, st, { ...DEFAULT_TOGGLES, fireRoadPlanted: true }).designs)).toBeGreaterThanOrEqual(0.99 * base);
+    }
+  });
+  it('tower leaves planted open space outside the paved 6 m fire road', () => {
+    for (const [plot, W, type, st] of [
+      [rect(40, 50), 12, 'condo', null],
+      [rect(60, 80), 30, 'condo', 300],
+      [rect(60, 60), 20, 'hotel', 800],
+    ] as const) {
+      const tower = run(plot as XY[], [road(W), priv, priv, priv], type, st).designs.find((d) => d.id === 'tower')!;
+      expect(tower.feasible).toBe(true);
+      for (const id of ['planted', 'fireroad', 'osr']) expect(tower.checks.find((c) => c.id === id)?.status, id).toBe('pass');
+      reconcile(tower);
+    }
+  });
+  it('counting a grass-block fire road as planted gives the tower a larger podium', () => {
+    const plot = rect(60, 80);
+    const edges = [road(30), priv, priv, priv];
+    const paved = run(plot, edges, 'condo', 300).designs.find((d) => d.id === 'tower')!;
+    const grass = run(plot, edges, 'condo', 300, { ...DEFAULT_TOGGLES, fireRoadPlanted: true }).designs.find((d) => d.id === 'tower')!;
+    expect(grass.totals!.footprint).toBeGreaterThan(paved.totals!.footprint);
+  });
+  it('a plot with no road edge fails a road-access check', () => {
+    const { designs } = run(rect(40, 50), [priv, priv, priv, priv], 'condo', null);
+    for (const d of designs.filter((x) => x.feasible)) expect(d.checks.find((c) => c.id === 'access')?.status).toBe('fail');
+    const ok = run(rect(40, 50), [road(12), priv, priv, priv], 'condo', null).designs;
+    for (const d of ok) expect(d.checks.find((c) => c.id === 'access')).toBeUndefined();
+  });
+});

@@ -13,6 +13,17 @@ export interface RoadFrontage {
   edges: number[];
 }
 
+export interface Governing extends RoadFrontage {
+  /** Width the 2:1 plane is measured with (the wider road's, under the R1c corner relaxation). */
+  effWidth: number;
+  relaxedBy: string | null;
+}
+
+/** Do two road frontages meet at a plot corner (an edge of one is adjacent to an edge of the other)? */
+function meetAtCorner(a: RoadFrontage, b: RoadFrontage, n: number): boolean {
+  return a.edges.some((i) => b.edges.includes((i + 1) % n) || b.edges.includes((i - 1 + n) % n));
+}
+
 export interface PlaneLine {
   /** Point on the far road boundary and inward unit normal; height = 2 * (n · (P − p)). */
   p: XY;
@@ -47,11 +58,13 @@ export interface SiteAnalysis {
   splays: XY[][];
   /** R14 front open space (no public frontage): the access road's edges and the band depth. */
   frontBand: { edges: number[]; depth: number; road: string } | null;
-  /** Governing road for the 2:1 plane (null = no public frontage). */
-  governing: RoadFrontage | null;
-  planes: PlaneLine[];
+  /** Governing road for the 2:1 plane per regime (null = no public frontage). */
+  governing: Record<Regime, Governing | null>;
+  planes: Record<Regime, PlaneLine[]>;
   /** Effective GFA cap per regime, combining FAR, use gating and regime thresholds. */
   gfaCap: Record<Regime, number>;
+  /** Cap on total floor area incl. parking (building-control thresholds: B < 10,000 m², R10 30,000 m²). */
+  grossCap: Record<Regime, number>;
   rules: RuleLine[];
 }
 
@@ -257,17 +270,20 @@ export function analyseSite(input: SiteInput): SiteAnalysis {
   }
 
   // --- regime C (R10 frontage, MR33 ข้อ2)
-  const r10 = publicRoads.find((r) => r.width >= 10 && r.frontage >= 12);
-  const r10big = publicRoads.find((r) => r.width >= 18 && r.frontage >= 12);
+  // MR33 ข้อ2 also needs the road to run on at that width to another such road (same assumption toggle).
+  const r10 = toggles.roadConnects ? publicRoads.find((r) => r.width >= 10 && r.frontage >= 12) : undefined;
+  const r10big = toggles.roadConnects ? publicRoads.find((r) => r.width >= 18 && r.frontage >= 12) : undefined;
   const regimeC = r10
     ? {
         available: true,
-        reason: `≥ 12 m frontage on ${r10.name} (W ${fmt(r10.width, 1)} m ≥ 10 m)`,
+        reason: `≥ 12 m frontage on ${r10.name} (W ${fmt(r10.width, 1)} m ≥ 10 m; assumed to connect, verify)`,
         gfaCap: r10big ? Infinity : 30000,
       }
     : {
         available: false,
-        reason: publicRoads.length
+        reason: !toggles.roadConnects
+          ? 'Frontage road not confirmed to connect to another ≥ 10 m public road (Assumptions)'
+          : publicRoads.length
           ? `Needs ≥ 12 m frontage on a public road ≥ 10 m wide; best is ${publicRoads[0].name} at W ${fmt(publicRoads[0].width, 1)} m, ${fmt(publicRoads[0].frontage)} m frontage`
           : 'No public-road frontage',
         gfaCap: 0,
@@ -286,32 +302,37 @@ export function analyseSite(input: SiteInput): SiteAnalysis {
     for (const i of frontBand.edges) for (const r of ['B', 'C'] as Regime[]) setbacks[r][i] = Math.max(setbacks[r][i], frontBand.depth);
   const splays = cornerSplays(plot, edges);
 
-  // --- governing road for 2:1 (D6): public road nearest to the building; tie → narrower (conservative)
-  let governing: RoadFrontage | null = null;
-  if (publicRoads.length) {
-    const byDist = [...publicRoads].sort((p, q) => {
-      const sp = roadSetbackR3(p.width);
-      const sq = roadSetbackR3(q.width);
-      return Math.abs(sp - sq) > 0.5 ? sp - sq : p.width - q.width;
-    });
-    governing = byDist[0];
-    if (toggles.cornerRelaxation && publicRoads.length > 1) {
-      const wider = publicRoads[0];
-      if (governing.frontage <= 60) governing = wider; // R1c: building length on the narrower road ≤ 60 m (checked again per design)
+  // --- governing road for 2:1 (D6), per regime: the public road nearest the building, i.e. the smallest
+  // setback in that regime; ties go to the narrower road (conservative). In regime C every road edge is
+  // set back 6 m, so the narrowest public road governs.
+  const governingFor = (regime: Regime): Governing | null => {
+    if (!publicRoads.length) return null;
+    const sb = (r: RoadFrontage) => Math.min(...r.edges.map((i) => setbacks[regime][i]));
+    const g = [...publicRoads].sort((p, q) => (Math.abs(sb(p) - sb(q)) > 0.5 ? sb(p) - sb(q) : p.width - q.width))[0];
+    // R1c (MR55 ข้อ46): at a corner, the narrower road may be treated as being as wide as the wider one,
+    // for up to 60 m along the narrower road. Shifting its plane outward can only relax the limit.
+    if (toggles.cornerRelaxation) {
+      const wider = publicRoads.filter((r) => r.width > g.width && meetAtCorner(g, r, plot.length));
+      if (wider.length && g.frontage <= 60) return { ...g, effWidth: wider[0].width, relaxedBy: wider[0].name };
     }
-  }
-  const planes: PlaneLine[] = [];
-  if (governing) {
-    for (const i of governing.edges) {
+    return { ...g, effWidth: g.width, relaxedBy: null };
+  };
+  const governing = { B: governingFor('B'), C: governingFor('C') };
+  const planesFor = (g: Governing | null): PlaneLine[] => {
+    const out: PlaneLine[] = [];
+    if (!g) return out;
+    for (const i of g.edges) {
       const a = plot[i];
       const b = plot[(i + 1) % plot.length];
       const L = Math.hypot(b[0] - a[0], b[1] - a[1]);
       if (L < 1e-6) continue;
       const nIn: XY = [-(b[1] - a[1]) / L, (b[0] - a[0]) / L]; // CCW ring: interior on the left
-      const p: XY = [a[0] - nIn[0] * governing.width, a[1] - nIn[1] * governing.width]; // far boundary
-      planes.push({ p, n: nIn, roadKey: governing.key });
+      const p: XY = [a[0] - nIn[0] * g.effWidth, a[1] - nIn[1] * g.effWidth]; // far boundary
+      out.push({ p, n: nIn, roadKey: g.key });
     }
-  }
+    return out;
+  };
+  const planes = { B: planesFor(governing.B), C: planesFor(governing.C) };
 
   // --- GFA caps per regime
   const capB = Math.min(gfaFar, use.gfaCap, EXTRA_LARGE_GFA - 1);
@@ -427,18 +448,25 @@ export function analyseSite(input: SiteInput): SiteAnalysis {
       clause: 'BMA51 (R4)',
       status: 'applies',
     });
+  const gB = governing.B;
+  const gC = governing.C;
   rules.push({
     id: 'plane',
     group: 'height',
     title: '2 : 1 height plane',
-    value: governing
-      ? `From far side of ${governing.name} (W ${fmt(governing.width, 1)} m): H ≤ 2 × (W + x) → ${fmt(2 * (governing.width + roadSetbackR3(governing.width)), 1)} m at the B building line`
+    value: gB
+      ? `From far side of ${gB.name} (W ${fmt(gB.effWidth, 1)} m): H ≤ 2 × (W + x) → ${fmt(2 * (gB.effWidth + roadSetbackR3(gB.width)), 1)} m at the mid-rise building line` +
+        (gC && gC.key !== gB.key ? `; high-rise measured from ${gC.name} (W ${fmt(gC.effWidth, 1)} m, nearest at the 6 m line)` : '')
       : 'No public-road frontage on this plot: measured from a more distant public road; not limiting here',
-    detail: governing
-      ? 'Includes parapet and rooftop plant (D10).' + (toggles.cornerRelaxation ? ' Corner relaxation on (R1c).' : '')
+    detail: gB
+      ? 'Includes parapet and rooftop plant (D10).' +
+        (gB.relaxedBy ? ` Corner relaxation (R1c): ${gB.name} treated as wide as ${gB.relaxedBy}.` : '') +
+        (toggles.cornerRelaxation && !gB.relaxedBy
+          ? ' Corner relaxation is on but does not apply (no wider road meeting it at a corner, or > 60 m frontage).'
+          : '')
       : 'Front open space rules (R14/R15) apply to plots without public frontage.',
-    clause: 'BMA49 / MR55 ข้อ44 (R1)' + (toggles.cornerRelaxation ? '; ข้อ46 (R1c)' : ''),
-    status: governing ? 'applies' : 'warn',
+    clause: 'BMA49 / MR55 ข้อ44 (R1)' + (gB?.relaxedBy || gC?.relaxedBy ? '; ข้อ46 (R1c)' : ''),
+    status: gB ? 'applies' : 'warn',
   });
   rules.push({
     id: 'parking',
@@ -497,6 +525,7 @@ export function analyseSite(input: SiteInput): SiteAnalysis {
     governing,
     planes,
     gfaCap: { B: capB, C: capC },
+    grossCap: { B: EXTRA_LARGE_GFA - 1, C: regimeC.available ? regimeC.gfaCap : 0 },
     rules,
   };
 }

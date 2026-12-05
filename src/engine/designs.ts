@@ -1,7 +1,7 @@
 // Concept designs (spec §6). Each design is a parametric massing inside one envelope, with floor-by-floor
 // area accounting and a checklist that re-verifies the geometry against the envelope (not just the
 // construction), so a bug in a generator shows up as a failed check rather than a wrong number.
-import { differenceD, EndType, FillRule, inflatePathsD, intersectD, JoinType, type PathD, type PathsD } from 'clipper2-ts';
+import { differenceD, EndType, FillRule, inflatePathsD, intersectD, JoinType, simplifyPathsD, type PathD, type PathsD } from 'clipper2-ts';
 import type { XY } from '../geo/local';
 import { openSpaceRequired, requiredParking, type SiteAnalysis } from './analysis';
 import { CAR_AREA, DESIGN, EIA, EXTRA_LARGE_GFA, FLOOR, HIGH_RISE_H, PARAPET, PARKING_MODULE_WIDTH, ZONE_Y7 } from './constants';
@@ -102,14 +102,26 @@ export function insetToArea(ps: PathsD, target: number): PathsD {
 /** Largest inset distance that leaves a non-empty polygon (≈ inradius). */
 export function inradius(ps: PathsD): number {
   if (!ps.length) return 0;
+  ps = simplifyPathsD(ps, 0.1); // 10 cm is plenty for a clear-width check, and insets of dense outlines are slow
   let lo = 0;
-  let hi = 60;
-  for (let i = 0; i < 18; i++) {
+  let hi = Math.min(60, maxInset(ps) + 0.01); // deep insets past the inradius are the slowest
+  for (let i = 0; i < 14; i++) {
     const mid = (lo + hi) / 2;
     if (area(insetPaths(ps, mid)) > 0.01) lo = mid;
     else hi = mid;
   }
   return lo;
+}
+
+/** Upper bound on any inset that leaves area: 2A/P (equal to the inradius for tangential polygons). */
+function maxInset(ps: PathsD): number {
+  let per = 0;
+  for (const path of ps)
+    for (let i = 0; i < path.length; i++) {
+      const q = path[(i + 1) % path.length];
+      per += Math.hypot(q.x - path[i].x, q.y - path[i].y);
+    }
+  return per > 0 ? (2 * area(ps)) / per : 0;
 }
 
 function rectUV(n: XY, uMin: number, uMax: number, vMin: number, vMax: number): PathD {
@@ -122,6 +134,7 @@ interface Params {
   type: BuildingType;
   site: number;
   cap: number; // counted-GFA cap
+  grossCap: number; // total floor area incl. parking (regime thresholds)
   roomCap: number;
   usableCap: number; // cap on main + lobby (EIA-light)
   mainCap: number; // cap on main-use gross (EIA-light units)
@@ -203,10 +216,14 @@ type Plate = { rings: PathsD; z0: number; z1: number; part: Floor['part'] };
  * parking then fills podium/block floors (never the tower); everything else is main use. Then trim to
  * the GFA, room and EIA caps from the top (partial top floor cut along its length; < 40% → dropped).
  */
+/** Whole parking spaces in an area (the epsilon absorbs float drift from scaling floor areas). */
+const spacesIn = (parkingArea: number) => Math.floor(parkingArea / CAR_AREA + 1e-6);
+
 function allocate(p: Params, plates: Plate[], spaces: number): Floor[] {
   let parkLeft = spaces * CAR_AREA;
   const floors: Floor[] = [];
   let gfa = 0;
+  let gross = 0;
   let mainSum = 0;
   let usable = 0;
   const mLim = mainLimit(p);
@@ -216,20 +233,20 @@ function allocate(p: Params, plates: Plate[], spaces: number): Floor[] {
     if (a < 1) break;
     let lobbyArea = i === 0 ? lobbyFor(p.type, a) : 0;
     let parkingArea = pl.part === 'tower' ? 0 : Math.min(a - lobbyArea, parkLeft);
-    if (parkingArea < 0.15 * a && i > 0) parkingArea = 0; // don't leave a few bays on an upper floor
     let mainArea = a - lobbyArea - parkingArea;
-    // caps
+    // caps: counted GFA (FAR, use gating), total floor area (regime thresholds), main-use caps
     const counted = () => mainArea + lobbyArea + (p.excludeParking ? 0 : parkingArea);
-    const roomGfa = p.cap - gfa;
+    const total = () => mainArea + lobbyArea + parkingArea;
     const roomMain = Math.min(mLim - mainSum, p.usableCap - usable - lobbyArea);
     if (mainArea > roomMain) mainArea = Math.max(0, roomMain);
-    if (counted() > roomGfa) {
-      const excess = counted() - roomGfa;
-      const cutMain = Math.min(mainArea, excess);
-      mainArea -= cutMain;
-      if (counted() > roomGfa + 0.01 && !p.excludeParking) parkingArea = Math.max(0, parkingArea - (counted() - roomGfa));
-      if (counted() > roomGfa + 0.01) lobbyArea = Math.max(0, lobbyArea - (counted() - roomGfa));
-    }
+    const trim = (over: () => number, includesParking: boolean) => {
+      if (over() <= 0) return;
+      mainArea -= Math.min(mainArea, over());
+      if (over() > 0.01 && includesParking) parkingArea = Math.max(0, parkingArea - over());
+      if (over() > 0.01) lobbyArea = Math.max(0, lobbyArea - over());
+    };
+    trim(() => counted() - (p.cap - gfa), !p.excludeParking);
+    trim(() => total() - (p.grossCap - gross), true);
     const na = mainArea + lobbyArea + parkingArea;
     if (na < a - 0.5) {
       if (i > 0 && na < 0.4 * a) break;
@@ -252,31 +269,55 @@ function allocate(p: Params, plates: Plate[], spaces: number): Floor[] {
     });
     parkLeft -= parkingArea * k;
     gfa += (mainArea + lobbyArea + (p.excludeParking ? 0 : parkingArea)) * k;
+    gross += (mainArea + lobbyArea + parkingArea) * k;
     mainSum += mainArea * k;
     usable += (mainArea + lobbyArea) * k;
-    if (gfa >= p.cap - 1 || mainSum >= mLim - 1 || usable >= p.usableCap - 1) break;
+    if (gfa >= p.cap - 1 || gross >= p.grossCap - 1 || mainSum >= mLim - 1 || usable >= p.usableCap - 1) break;
   }
   return floors;
 }
 
-/** Fixed point: parking demand depends on the main area, which depends on how much parking takes. */
+/**
+ * Fixed point: parking demand depends on the main area, which depends on how much parking takes.
+ * Plain iteration usually settles in 2–3 passes. When a cap binds it can oscillate, so fall back to a
+ * binary search for the fewest spaces that cover their own demand (more spaces → less main area →
+ * less demand, so that predicate is monotone); the fewest such spaces leave the most main area.
+ */
 function solveStack(p: Params, plates: Plate[]): { floors: Floor[]; ok: boolean; shortfall: number } {
-  let spaces = 0;
-  let floors: Floor[] = [];
-  let shortfall = 0;
-  for (let it = 0; it < 8; it++) {
-    floors = allocate(p, plates, spaces);
+  const evalAt = (spaces: number) => {
+    const floors = allocate(p, plates, spaces);
     const main = floors.reduce((s, f) => s + f.mainArea, 0);
     const lobby = floors.reduce((s, f) => s + f.lobbyArea, 0);
     const deck = floors.length ? floors[floors.length - 1].z1 : 0;
     const req = program(p, main, lobby, deck).req.spaces;
-    const supplied = Math.floor(floors.reduce((s, f) => s + f.parkingArea, 0) / CAR_AREA + 1e-6);
-    shortfall = req - supplied;
-    if (supplied >= req && req >= spaces - 1) break;
-    if (req === spaces) break;
-    spaces = req;
+    const supplied = spacesIn(floors.reduce((s, f) => s + f.parkingArea, 0));
+    return { floors, req, supplied, shortfall: req - supplied };
+  };
+  let spaces = 0;
+  let r = evalAt(0);
+  for (let it = 0; it < 8; it++) {
+    if (r.shortfall <= 0 && r.req >= spaces - 1) return { floors: r.floors, ok: true, shortfall: r.shortfall };
+    if (r.req === spaces) break;
+    spaces = r.req;
+    r = evalAt(spaces);
   }
-  return { floors, ok: shortfall <= 0, shortfall };
+  if (r.shortfall <= 0) return { floors: r.floors, ok: true, shortfall: r.shortfall };
+  // binary search on the number of spaces placed
+  const podium = plates.filter((pl) => pl.part !== 'tower').reduce((s, pl) => s + area(pl.rings), 0);
+  let lo = 0;
+  let hi = Math.ceil(podium / CAR_AREA);
+  let best: ReturnType<typeof evalAt> | null = null;
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const m = evalAt(mid);
+    if (m.shortfall <= 0) {
+      best = m;
+      hi = mid - 1;
+    } else lo = mid + 1;
+  }
+  if (best) return { floors: best.floors, ok: true, shortfall: best.shortfall };
+  const full = evalAt(Math.ceil(podium / CAR_AREA));
+  return { floors: full.floors, ok: false, shortfall: full.shortfall };
 }
 
 function totalsOf(p: Params, floors: Floor[]): Totals {
@@ -300,7 +341,7 @@ function totalsOf(p: Params, floors: Floor[]): Totals {
     net,
     units,
     parkingRequired: req.spaces,
-    parkingSupplied: Math.floor(parkingGross / CAR_AREA),
+    parkingSupplied: spacesIn(parkingGross),
     parkingBasis: req.basis,
     floors: floors.length,
     deck,
@@ -315,7 +356,7 @@ function totalsOf(p: Params, floors: Floor[]): Totals {
 }
 
 function paramsFor(input: SiteInput, a: SiteAnalysis, regime: Regime, mainCap = Infinity, usableCap = Infinity): Params {
-  const pl = a.planes[0];
+  const pl = a.planes[regime][0];
   let cutDir: XY = pl ? [-pl.n[1], pl.n[0]] : [1, 0];
   if (!pl) {
     // fall back to the longest plot edge
@@ -333,6 +374,7 @@ function paramsFor(input: SiteInput, a: SiteAnalysis, regime: Regime, mainCap = 
     type: input.type,
     site: a.area,
     cap: a.gfaCap[regime],
+    grossCap: a.grossCap[regime],
     roomCap: a.use.roomCap,
     mainCap,
     usableCap,
@@ -351,6 +393,82 @@ function coverageLimited(p: Params, base: PathsD, build: (fp: PathsD) => Floor[]
     if (area(fp) <= maxCover + 0.5) break;
     fp = insetToArea(base, maxCover - 0.5);
     floors = build(fp);
+  }
+  return { fp, floors };
+}
+
+const FIRE_ROAD = 6;
+
+/** Ground footprint plus its 6 m fire-road ring, clipped to the plot; `outside` is ring area that falls off the plot (R9). */
+function fireRing(ground: PathsD, plot: PathsD): { covered: number; outside: number } {
+  if (!ground.length) return { covered: 0, outside: 0 };
+  // 2 cm under 6 m absorbs the arc approximation of the round setback buffer the footprint came from
+  const ring = inflatePathsD(ground, FIRE_ROAD - 0.02, JoinType.Round, EndType.Polygon, 2, PREC, 0.05);
+  const inside = area(intersectD(ring, plot, FillRule.NonZero, PREC));
+  return { covered: inside, outside: Math.max(0, area(ring) - inside) };
+}
+
+/** Does the paved fire road eat into the open space that could be planted? (high-rise, unless the toggle counts grass-block as planted) */
+const fireRoadPaved = (input: SiteInput, regime: Regime) => regime === 'C' && !input.toggles.fireRoadPlanted;
+
+/** Open space that can be planted on natural ground: all of it, minus the paved fire-road ring where that applies. */
+function plantedAvailable(input: SiteInput, regime: Regime, site: number, openSpace: number, ground: PathsD): number {
+  if (!fireRoadPaved(input, regime)) return openSpace;
+  return site - fireRing(ground, [toPath(input.plot)]).covered;
+}
+
+const plantedRequired = (gfa: number) => (ZONE_Y7.osrPct / 100) * gfa * 0.5;
+
+/**
+ * High-rise: shrink the footprint until the open space left outside the paved fire-road ring covers the
+ * planted half of the OSR. The ring's area falls almost linearly with the inset distance, so a secant
+ * search lands in a few buffer operations (this runs once per podium height on every redraw).
+ */
+function plantedLimited(
+  input: SiteInput,
+  p: Params,
+  r: { fp: PathsD; floors: Floor[] },
+  build: (fp: PathsD) => Floor[],
+): { fp: PathsD; floors: Floor[] } {
+  if (!fireRoadPaved(input, 'C')) return r;
+  const plot = [toPath(input.plot)];
+  let { fp, floors } = r;
+  for (let it = 0; it < 3 && fp.length; it++) {
+    const target = p.site - plantedRequired(totalsOf(p, floors).gfa) - 0.5; // covered area must not exceed this
+    const coveredAt = (d: number) => {
+      const c = insetPaths(fp, d);
+      return { c, covered: c.length ? fireRing(c, plot).covered : 0 };
+    };
+    let a = { d: 0, ...coveredAt(0) };
+    if (a.covered <= target) break;
+    const rIn = maxInset(fp);
+    let b = { d: Math.min(rIn, 1), ...coveredAt(Math.min(rIn, 1)) };
+    const fits = (x: typeof b) => x.c.length > 0 && x.covered <= target;
+    let ok = fits(b) ? b : null;
+    for (let i = 0; i < 8 && !(ok && target - ok.covered < 2); i++) {
+      const slope = (a.covered - b.covered) / (b.d - a.d || 1e-6);
+      let d = b.c.length ? b.d + (b.covered - target) / Math.max(slope, 1e-3) : (a.d + b.d) / 2;
+      if (ok) d = Math.min(d, ok.d);
+      d = Math.max(0, Math.min(rIn, d + (i > 3 ? 0.01 : 0)));
+      a = b;
+      b = { d, ...coveredAt(d) };
+      if (fits(b) && (!ok || b.d < ok.d)) ok = b;
+    }
+    if (!ok) {
+      // secant failed (odd shapes): bisect instead
+      let lo = 0;
+      let hi = rIn;
+      for (let i = 0; i < 14; i++) {
+        const m = { d: (lo + hi) / 2, ...coveredAt((lo + hi) / 2) };
+        if (!m.c.length) hi = m.d;
+        else if (fits(m)) {
+          hi = m.d;
+          ok = m;
+        } else lo = m.d;
+      }
+    }
+    fp = ok?.c ?? [];
+    floors = fp.length ? build(fp) : [];
   }
   return { fp, floors };
 }
@@ -429,7 +547,7 @@ export function towerDesign(input: SiteInput, a: SiteAnalysis, env: Envelope): D
   const name = 'Tower on podium';
   const tagline = 'Parking podium + slender tower, envelope C';
   if (!env.available) return failed('tower', name, tagline, 'C', `High-rise not allowed: ${env.reason}`);
-  const plane0 = a.planes[0];
+  const plane0 = a.planes.C[0];
   if (!plane0) return failed('tower', name, tagline, 'C', 'No public road to orient the tower');
   const F = FLOOR[input.type];
   const p = paramsFor(input, a, 'C');
@@ -495,12 +613,13 @@ export function towerDesign(input: SiteInput, a: SiteAnalysis, env: Envelope): D
   for (let pk = 1; pk <= 8; pk++) {
     let ok = false;
     let shortfall = 0;
-    const r = coverageLimited(p, base, (fp) => {
+    const stack = (fp: PathsD) => {
       const s = solveStack(p, build(fp, pk));
       ok = s.ok;
       shortfall = s.shortfall;
       return s.floors;
-    });
+    };
+    const r = plantedLimited(input, p, coverageLimited(p, base, stack), stack);
     const cand = { floors: r.floors, ok, pk, shortfall };
     if (!chosen || (ok && !chosen.ok) || (!ok && !chosen.ok && shortfall < chosen.shortfall)) chosen = cand;
     if (ok) break;
@@ -528,7 +647,9 @@ export function towerDesign(input: SiteInput, a: SiteAnalysis, env: Envelope): D
   const notes = [
     ...lowNote,
     `Podium: ground lobby + ${chosen.pk} floor${chosen.pk === 1 ? '' : 's'} (parking first, the rest ${input.type === 'condo' ? 'units' : input.type === 'hotel' ? 'rooms' : 'offices'}); tower ${towerFloors.length} floors × ${fmt(towerFloors[0]?.area ?? 0)} m², ${depth} m deep, set at the back of the plot where the 2 : 1 plane is highest.`,
-    'The 6 m clear band around the building doubles as the fire-engine road (must be paved and uncovered).',
+    input.toggles.fireRoadPlanted
+      ? 'The 6 m clear band around the building doubles as the fire-engine road, in grass-block counted as planted (Assumptions).'
+      : 'The 6 m clear band around the building doubles as the fire-engine road (paved, uncovered); the planted open space lies beyond it, so the podium is pulled in where needed.',
   ];
   return finish(
     { id: 'tower', name, tagline, regime: 'C', feasible: true, floors: chosen.floors, totals: tt, checks: [], notes },
@@ -546,6 +667,15 @@ function finish(d: Design, input: SiteInput, a: SiteAnalysis, env: Envelope, p: 
   const checks: Check[] = [];
   const st = (ok: boolean): CheckStatus => (ok ? 'pass' : 'fail');
   const farMax = a.far;
+  if (!a.roads.length)
+    checks.push({
+      id: 'access',
+      label: 'Road access',
+      value: 'no plot edge is on a road',
+      limit: 'a right of way to a public road (mark the access edge as a road)',
+      clause: 'BMA52(6); MR33 ข้อ2',
+      status: 'fail',
+    });
   checks.push({
     id: 'far',
     label: 'Floor area ratio',
@@ -586,13 +716,15 @@ function finish(d: Design, input: SiteInput, a: SiteAnalysis, env: Envelope, p: 
     clause: 'ข้อ ๑๔(๒)',
     status: st(t.openSpace + 0.5 >= osr),
   });
+  const ground = ringsToPaths(d.floors.filter((f) => f.level === 1).flatMap((f) => f.rings));
+  const planted = plantedAvailable(input, d.regime, p.site, t.openSpace, ground);
   checks.push({
     id: 'planted',
     label: 'Planted, permeable half of OSR',
-    value: `${fmt(osr / 2)} m² on natural ground`,
-    limit: 'no basement below it',
+    value: `${fmt(planted)} m² on natural ground${fireRoadPaved(input, d.regime) ? ' (outside the paved fire road)' : ''}`,
+    limit: `≥ ${fmt(osr / 2)} m², no basement below it`,
     clause: 'ข้อ ๑๔(๒)',
-    status: st(t.openSpace + 0.5 >= osr),
+    status: st(planted + 0.5 >= osr / 2),
   });
   const landShare = input.type === 'condo' ? 0.3 : 0.1;
   checks.push({
@@ -663,13 +795,14 @@ function finish(d: Design, input: SiteInput, a: SiteAnalysis, env: Envelope, p: 
       clause: 'MR33 ข้อ2 (R10)',
       status: st(a.regimeC.available && (t.grossAll <= 30000 || a.regimeC.gfaCap === Infinity)),
     });
+    const fire = fireRing(ground, [toPath(input.plot)]);
     checks.push({
       id: 'fireroad',
       label: '6 m fire road around the building',
-      value: 'inside the 6 m clear band',
-      limit: '≥ 6 m paved, uncovered',
+      value: fire.outside < 1 ? '6 m clear on every side, within the plot' : `${fmt(fire.outside)} m² of the 6 m ring falls off the plot`,
+      limit: input.toggles.fireRoadPlanted ? '≥ 6 m clear, uncovered (grass-block allowed per Assumptions)' : '≥ 6 m paved, uncovered',
       clause: 'MR33 ข้อ3 (R9)',
-      status: st(sbMin >= 6),
+      status: st(fire.outside < 1),
     });
     checks.push({
       id: 'r11',

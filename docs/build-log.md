@@ -91,3 +91,18 @@ One line per technical decision, with the reason. Raw material for the write-up.
 - **R14 front open space added:** with no public-road frontage, the widest private access road gets a 12 m front band (6 m applies only at ≤ 3 storeys; the mid-rise designs here are 4–7, so 12 m is the conservative default). A binding rule line explains it. A plot touching no road at all gets a "no road access" warning instead.
 - **R4 corner splay added, and shown to never bind on a building:** the R3 setback for a 3–8 m road is ≥ 2 m. At a corner of angle θ the setback tip is 2/sin(θ/2) from the vertex and the 4 m splay's hypotenuse is 4·cos(θ/2) away, so the splay cuts deeper only if sin θ > 1. It is kept in the geometry (harmless), listed as a rule for the fence line, and a test pins the property.
 - **Cancel drawing restores the previous plot:** Redraw used to wipe the plot immediately, and Esc only dropped the half-drawn polygon while the UI stayed in drawing mode. Now Esc or a Cancel button leaves drawing mode and puts the old plot back. The EIA check now reads definite ("EIA required" / "Close to the EIA threshold" / "No EIA needed") rather than a question.
+
+## Independent review fixes (2026-12-05)
+
+A separate review agent read the engine cold; its confirmed findings and what changed:
+
+- **Governing road per regime:** the 2:1 plane was measured from the road with the smallest setback in regime B, then reused for C. In C every setback is 6 m, so the tie-break (narrowest public road) now picks the governing road per regime.
+- **Corner relaxation (toggle) applies the wider road's width** only where the two roads meet at a plot corner and the narrower road's frontage is ≤ 60 m. Before, it changed nothing in the geometry.
+- **Total floor area cap separate from counted GFA:** with "parking excluded from GFA" on, the mid-rise could exceed 10,000 m² of total floor area (the building-control threshold counts parking). The allocator now trims to both caps.
+- **Parking fixed point no longer drops 15% of spaces:** it now falls back to a binary search on spaces placed when plain iteration oscillates under a cap. Space counts use one rounding everywhere: a 1,674.9999 m² parking area was 67 spaces in the solver and 66 in the totals, so a design could fail its own parking check.
+- **R10 frontage respects the road-continuity toggle**, like use gating.
+- **Planted half of the OSR checked for real:** in high-rise, the 6 m fire road (MR33 ข้อ3) must be paved, so planted area = open space outside the 6 m ring around the ground floor. The tower generator pulls its podium in until that covers half the OSR (secant search on the inset; bisection fallback). New toggle *grass-block fire road counts as planted*, default off, because the law doesn't say whether grass-block satisfies both. The fire-road check now tests that the 6 m ring stays inside the plot (it was always true).
+- **Plot with no road edge** gets a failing "Road access" check on every design, not only a warning in the rules.
+- **Share links validated:** toggles are whitelisted, and edge overrides are type-checked and clamped, so a hand-edited link can't inject odd values.
+- **Speed:** `inradius` bisected from 60 m; deep insets of a 200-vertex outline are slow in clipper2 (~0.5 s). It now simplifies to 10 cm and searches only up to 2A/P (an upper bound). The 200-vertex plot computes designs in ~170 ms.
+- **Not changed:** the roof-pad test uses the inradius of the top plate (≥ 5 m), which is necessary but not sufficient for a 10 × 10 m square. Kept as an approximation; the label says "≈".

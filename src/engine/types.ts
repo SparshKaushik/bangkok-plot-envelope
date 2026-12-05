@@ -27,8 +27,10 @@ export interface Toggles {
   cornerRelaxation: boolean;
   /** Station proximity: auto (from data) or user override. */
   station: 'auto' | 'yes' | 'no';
-  /** ข้อ ๓๖: frontage road runs continuously to another qualifying public road (assumed, verify). */
+  /** ข้อ ๓๖ / MR33 ข้อ2: frontage road runs continuously to another qualifying public road (assumed, verify). */
   roadConnects: boolean;
+  /** Regime C: a grass-block fire road counts toward the planted half of the OSR. Off by default. */
+  fireRoadPlanted: boolean;
 }
 
 export const DEFAULT_TOGGLES: Toggles = {
@@ -37,6 +39,7 @@ export const DEFAULT_TOGGLES: Toggles = {
   cornerRelaxation: false,
   station: 'auto',
   roadConnects: true,
+  fireRoadPlanted: false,
 };
 
 export interface SiteInput {
