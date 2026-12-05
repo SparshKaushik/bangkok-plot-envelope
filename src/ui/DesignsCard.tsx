@@ -56,10 +56,15 @@ export function DesignsCard({
               <b>{fmt(t.deck, 1)} m</b>
               <span>roof deck</span>
             </div>
-            {type !== 'office' && (
+            {type !== 'office' ? (
               <div>
                 <b>{t.units}</b>
                 <span>{UNIT_LABEL[type]}</span>
+              </div>
+            ) : (
+              <div>
+                <b>{fmt(t.net)}</b>
+                <span>lettable m²</span>
               </div>
             )}
             <div>
