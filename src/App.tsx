@@ -24,6 +24,9 @@ import {
 } from './data/sitedata';
 import { matchEdge } from './engine/roads';
 import { analyseSite } from './engine/analysis';
+import { buildEnvelope, type Envelope } from './engine/envelope';
+import { envelopeObject } from './map/envelopeMesh';
+import { EnvelopeCard } from './ui/EnvelopeCard';
 import { DEFAULT_TOGGLES, type BuildingType, type EdgeSpec, type Toggles } from './engine/types';
 
 const TYPES: { id: BuildingType; label: string; th: string }[] = [
@@ -31,6 +34,11 @@ const TYPES: { id: BuildingType; label: string; th: string }[] = [
   { id: 'hotel', label: 'Hotel', th: 'โรงแรม' },
   { id: 'office', label: 'Office', th: 'อาคารสำนักงาน' },
 ];
+
+export const ENV_STYLE = {
+  B: { color: 0x12b886, opacity: 0.22, edgeColor: 0x0b7a5a },
+  C: { color: 0x7048e8, opacity: 0.16, edgeColor: 0x5235b8 },
+};
 
 const SPIKE = new URLSearchParams(location.search).has('spike');
 const fmt = (n: number, d = 0) => n.toLocaleString('en-US', { maximumFractionDigits: d, minimumFractionDigits: d });
@@ -50,6 +58,7 @@ export function App() {
   const [stations, setStations] = useState<Stations | null>(null);
   const [widening, setWidening] = useState<WideningFC | null>(null);
   const [tab, setTab] = useState<'rules' | 'assume'>('rules');
+  const [show, setShow] = useState<{ B: boolean; C: boolean }>({ B: true, C: true });
 
   useEffect(() => {
     loadZones().then(setZones, (e) => setZonesError(String(e)));
@@ -138,6 +147,28 @@ export function App() {
     });
   }, [plot, zone, rows, station, type, toggles]);
 
+  const siteInput = useMemo(
+    () =>
+      analysis && plot
+        ? {
+            plot: plot.xy,
+            edges: rows.map((r) => r.spec),
+            zone: zone!.zone!,
+            stationDistance: station?.distance ?? null,
+            type,
+            toggles,
+          }
+        : null,
+    [analysis, plot, rows, zone, station, type, toggles],
+  );
+  const envelopes: { B: Envelope; C: Envelope } | null = useMemo(() => {
+    if (!analysis || !siteInput) return null;
+    const t0 = performance.now();
+    const r = { B: buildEnvelope(siteInput, analysis, 'B'), C: buildEnvelope(siteInput, analysis, 'C') };
+    if (import.meta.env.DEV) console.debug(`envelopes ${(performance.now() - t0).toFixed(1)} ms`);
+    return r;
+  }, [analysis, siteInput]);
+
   // Edge overlay on the map.
   useEffect(() => {
     const ov = mapRef.current?.edges();
@@ -160,7 +191,7 @@ export function App() {
     );
   }, [plot, rows, selectedEdge, ready, drawing]);
 
-  // 3D scene (block 2: plot outline only; envelopes come in block 3).
+  // 3D scene: plot outline + envelopes.
   useEffect(() => {
     const three = mapRef.current?.three();
     if (!three || !ready) return;
@@ -168,6 +199,10 @@ export function App() {
     if (plot) {
       three.setOrigin(plot.frame.origin);
       group.add(outline(plot.xy, 0.3, 0x1f6feb));
+      if (envelopes && !drawing) {
+        if (show.B && envelopes.B.available) group.add(envelopeObject(envelopes.B, ENV_STYLE.B));
+        if (show.C && envelopes.C.available) group.add(envelopeObject(envelopes.C, ENV_STYLE.C));
+      }
       if (SPIKE) {
         group.add(
           new THREE.Mesh(
@@ -184,7 +219,7 @@ export function App() {
       disposeGroup(group);
       three.repaint();
     };
-  }, [plot, ready]);
+  }, [plot, ready, envelopes, show, drawing]);
 
   useEffect(() => {
     if (!import.meta.env.DEV) return;
@@ -318,6 +353,15 @@ export function App() {
             ))}
           </div>
         </section>
+
+        {analysis && envelopes && (
+          <section className="card">
+            <div className="card-title">
+              <span className="step">5</span> Allowed envelope
+            </div>
+            <EnvelopeCard envelopes={envelopes} analysis={analysis} show={show} onShow={setShow} />
+          </section>
+        )}
 
         {analysis && (
           <section className="card">
