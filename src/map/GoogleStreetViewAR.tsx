@@ -222,11 +222,11 @@ interface PanoInfo {
 
 const CSS = `
 .sv-root{position:fixed;inset:0;z-index:40;background:#0b0e14;color:#e8ecf3;font:13px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overflow:hidden}
-.sv-pano{position:absolute;inset:0}
+.sv-pano{position:absolute;inset:0;z-index:0;isolation:isolate}
 .sv-pano>div{position:absolute;inset:0}
-.sv-canvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;display:block}
+.sv-canvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;display:block;z-index:5}
 .sv-glass{background:rgba(14,18,27,.78);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);border:1px solid rgba(255,255,255,.1);border-radius:12px;box-shadow:0 10px 30px rgba(0,0,0,.35)}
-.sv-top{position:absolute;top:12px;left:12px;right:12px;display:flex;gap:8px;align-items:center;pointer-events:none;flex-wrap:wrap}
+.sv-top{position:absolute;top:12px;left:12px;right:12px;display:flex;gap:8px;align-items:center;pointer-events:none;flex-wrap:wrap;z-index:20}
 .sv-top>*{pointer-events:auto}
 .sv-badge{display:flex;align-items:center;gap:8px;padding:7px 12px;font-weight:600;letter-spacing:.01em}
 .sv-dot{width:8px;height:8px;border-radius:50%;background:#f39c38;box-shadow:0 0 0 3px rgba(243,156,56,.25)}
@@ -239,7 +239,7 @@ const CSS = `
 .sv-btn.sv-primary:hover{background:#3b82f6}
 .sv-btn.sv-x{width:34px;height:34px;padding:0;font-size:18px;line-height:1}
 .sv-btn small{color:#9aa4b5;font-weight:400;margin-left:6px}
-.sv-bottom{position:absolute;left:50%;bottom:28px;transform:translateX(-50%);display:flex;flex-direction:column;gap:8px;padding:10px 12px;width:min(760px,calc(100vw - 24px));box-sizing:border-box}
+.sv-bottom{position:absolute;left:50%;bottom:28px;transform:translateX(-50%);display:flex;flex-direction:column;gap:8px;padding:10px 12px;width:min(760px,calc(100vw - 24px));box-sizing:border-box;z-index:20}
 .sv-row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
 .sv-seg{display:flex;gap:4px;background:rgba(255,255,255,.05);border-radius:9px;padding:3px}
 .sv-seg button{appearance:none;border:0;background:transparent;color:#c9d1de;border-radius:7px;padding:6px 10px;font:inherit;cursor:pointer;white-space:nowrap}
@@ -254,12 +254,12 @@ const CSS = `
 .sv-link:hover{text-decoration:underline}
 .sv-tune{display:flex;gap:14px;flex-wrap:wrap;padding-top:6px;border-top:1px solid rgba(255,255,255,.08)}
 .sv-info{color:#9aa4b5;font-size:11.5px}
-.sv-card{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:min(460px,calc(100vw - 32px));padding:22px;box-sizing:border-box;display:flex;flex-direction:column;gap:12px}
+.sv-card{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:min(460px,calc(100vw - 32px));padding:22px;box-sizing:border-box;display:flex;flex-direction:column;gap:12px;z-index:25}
 .sv-card h2{margin:0;font-size:17px}
 .sv-card p{margin:0;color:#b5bfcf}
 .sv-spin{width:22px;height:22px;border-radius:50%;border:3px solid rgba(255,255,255,.15);border-top-color:#f39c38;animation:sv-spin .9s linear infinite}
 @keyframes sv-spin{to{transform:rotate(360deg)}}
-.sv-keypanel{position:absolute;top:58px;right:12px;width:min(360px,calc(100vw - 24px));padding:14px;box-sizing:border-box;display:flex;flex-direction:column;gap:10px;z-index:2}
+.sv-keypanel{position:absolute;top:58px;right:12px;width:min(360px,calc(100vw - 24px));padding:14px;box-sizing:border-box;display:flex;flex-direction:column;gap:10px;z-index:30}
 .sv-card .sv-keypanel{position:static;width:auto;padding:12px;background:rgba(255,255,255,.04);box-shadow:none}
 .sv-input{width:100%;box-sizing:border-box;background:#0b0e14;border:1px solid rgba(255,255,255,.18);color:#e8ecf3;border-radius:8px;padding:8px 10px;font:inherit;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
 .sv-note{color:#9aa4b5;font-size:11.5px}

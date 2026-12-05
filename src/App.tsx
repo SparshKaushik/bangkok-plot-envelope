@@ -696,9 +696,9 @@ export function App() {
                   ? 'Close Street View (Esc)'
                   : street
                     ? 'Exit 3D street view (Esc)'
-                    : 'Street View with 3D building overlay (Google Street View AR + 3D fallback)'
+                    : 'Eye-level 3D street view (with Google Street View AR option)'
               }
-              onClick={() => (googleSV ? setGoogleSV(false) : street ? exitStreet() : openGoogleStreetView())}
+              onClick={() => (googleSV ? setGoogleSV(false) : street ? exitStreet() : enterStreet())}
             >
               <IconStreet />
               <span className="tool-label">Street</span>
