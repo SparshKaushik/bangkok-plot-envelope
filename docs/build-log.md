@@ -15,3 +15,18 @@ One line per technical decision, with the reason. Raw material for the write-up.
 - **FAR/OSR from the statutory table in code, not GIS** (D12). GIS attributes kept in the file for reference only. Verified: all 30 ย.7 polygons carry 5 / 6.
 - **Zone of a plot** = zone at an interior point (area centroid, or a scanline midpoint for concave plots where the centroid falls outside). Straddling is flagged by sampling vertices and edge midpoints pulled 3% inward, so plots whose edge sits on a zone line along a road don't false-alarm.
 - **Local metric frame:** equirectangular tangent plane at the plot centroid (error ≪ 1 cm over 500 m). Never measure in web-mercator units (3% off at 13.7°N).
+
+## Block 2: roads, stations, rule engine (2026-12-05)
+
+- **Road register baked into a 0.05° grid** (75 cells, 4.8 MB total, ~64 KB per cell): the app fetches only the 1–4 cells around the plot. 18,938 line parts from BMA ROAD_BMA layers 0–2.
+- **OSM road geometry comes from the basemap tiles already on screen** (`querySourceFeatures` on OpenFreeMap's `transportation` layers), so there is no Overpass call at runtime and no extra download. OpenMapTiles carries no `lanes`, so the OSM fallback is a class default (primary 30 m, secondary 20 m, tertiary 16 m, minor 8 m, service 5 m), labelled "estimate".
+- **Register sanitising deviates slightly from the spec:** dropping every row where right-of-way ≤ carriageway would drop most sois (e.g. 7 m / 7 m is plausible for a soi with no footpath). Only rows with ROW < carriageway, < 3 m or > 80 m are dropped.
+- **Main Sukhumvit Rd (a DOH highway) is not in the BMA register**; it is picked up from OSM as a trunk/primary road and treated as public.
+- **Public vs private (D9):** an edge is public if it matches a BMA register line, or an OSM motorway/trunk/primary/secondary/tertiary. Unmatched minor/service roads default to private; one checkbox flips it.
+- **Edge matching:** 3 samples per edge, ≥ 2 must be within min(W/2 + 5, 25) m of a centreline, < 20° off parallel and on the outer side of the edge. Long BMA polylines have vertices ~250 m apart, so "nearby" is tested per segment, not per vertex (a bug found on Pridi Banomyong).
+- **Stations baked from OSM** via Overpass at build time: 191 operational stations (BTS, MRT Blue/Purple/Pink/Yellow, ARL, SRT Red, Gold), 155 platform ways. Under-construction stations are tagged `construction:railway=station` in OSM and are excluded (D4). 28 SRT intercity stations excluded. Overpass needed an explicit User-Agent (406 without it).
+- **Station distance** = plot boundary to nearest platform polygon; the station point is used only where no platform is mapped (it can understate eligibility by ~100 m).
+- **Road continuity (ข้อ ๓๖)** can't be checked from data, so it is an assumption toggle, on by default and flagged "assumed — verify" on the use-gating rule. This is the one place the default isn't the strictest reading; turning it off makes every road-branch exception fail, which would misreport obvious cases like Sukhumvit.
+- **Governing road for 2:1 (D6):** the public road nearest the building = smallest road setback; ties go to the narrower road (conservative). On a corner plot in regime C both setbacks are 6 m, so the narrower road governs unless the R1c toggle is on.
+- **Private soi edges** take max(R3 for their width, 3 m neighbour-land setback), because a private soi is someone else's land.
+- **Engine is pure TS with unit tests** (21 tests): R3 worked table, regime C setbacks, FAR bonus cap, condo/hotel/office gating incl. frontage length and continuity, R10 thresholds, B cap strictly < 10,000 m², 2:1 plane values, corner tie-break, no-frontage case, hotel parking scale, large-building parking, open-space max.

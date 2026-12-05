@@ -87,3 +87,59 @@ html, body, #root { margin: 0; height: 100%; background: var(--bg); }
 @media (max-width: 720px) {
   .panel { top: auto; bottom: 30px; left: 8px; right: 8px; width: auto; max-height: 52%; }
 }
+
+/* --- edges */
+.edges { display: flex; flex-direction: column; gap: 6px; }
+.edge-row { border: 1px solid var(--line); border-radius: 8px; background: #fff; }
+.edge-row.open { border-color: #c9c6bf; box-shadow: 0 2px 8px rgba(0,0,0,.05); }
+.edge-sum { appearance: none; background: none; border: 0; width: 100%; display: flex; align-items: center; gap: 8px; padding: 7px 10px; font: inherit; color: var(--ink); cursor: pointer; text-align: left; }
+.edge-n { width: 20px; height: 20px; border-radius: 6px; display: inline-grid; place-items: center; font-size: 11px; font-weight: 700; color: #fff; flex: none; }
+.edge-n.road { background: #e8590c; } .edge-n.private { background: #868e96; } .edge-n.water { background: #1c7ed6; }
+.edge-t { flex: 1; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.edge-len { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.edge-edit { padding: 4px 10px 10px; display: flex; flex-direction: column; gap: 8px; }
+.src-badge { display: inline-block; margin: 0 10px 7px 38px; font-size: 11px; padding: 1px 7px; border-radius: 99px; background: #f1f3f5; color: var(--ink-2); }
+.edge-edit .src-badge { margin: 0; align-self: flex-start; }
+.src-badge.bma { background: #e6f4ea; color: #1a7f37; }
+.src-badge.default { background: #fff4e5; color: #9a5b00; }
+.src-badge.user { background: #eef4ff; color: #1b4fa8; }
+.seg.mini { grid-template-columns: repeat(3, 1fr); }
+.seg.mini button { padding: 5px; font-size: 12px; }
+.field { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--ink-2); }
+.field em, .check em { font-style: normal; color: var(--muted); font-size: 11px; display: block; }
+.field input, .field select { font: inherit; font-size: 13px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: #fff; color: var(--ink); }
+.check { display: flex; gap: 8px; align-items: flex-start; font-size: 12.5px; color: var(--ink-2); cursor: pointer; }
+.check input { margin-top: 2px; }
+
+.edge-label { appearance: none; border: 0; font: 600 11px Inter, sans-serif; padding: 3px 7px; border-radius: 99px; background: #fff; color: var(--ink); box-shadow: 0 1px 4px rgba(0,0,0,.25); cursor: pointer; white-space: nowrap; }
+.edge-label.road { background: #e8590c; color: #fff; }
+.edge-label.water { background: #1c7ed6; color: #fff; }
+.edge-label.selected { outline: 2px solid var(--ink); }
+
+.facts { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
+.facts > div:not(.warn) { display: flex; justify-content: space-between; gap: 8px; }
+.facts span { color: var(--muted); }
+
+/* --- tabs + rules */
+.tabs { display: flex; gap: 4px; background: var(--bg); border-radius: 8px; padding: 3px; margin-bottom: 10px; }
+.tabs button { flex: 1; appearance: none; border: 0; background: none; font: inherit; font-weight: 600; font-size: 12.5px; padding: 6px; border-radius: 6px; color: var(--ink-2); cursor: pointer; }
+.tabs button.on { background: #fff; color: var(--ink); box-shadow: 0 1px 3px rgba(0,0,0,.08); }
+.rule-group { margin-bottom: 10px; }
+.rule-group-h { font-size: 11px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; margin: 6px 0 4px; }
+.rule { padding: 8px 10px; border-radius: 8px; background: var(--bg); margin-bottom: 5px; border-left: 3px solid #d0cdc6; }
+.rule.binding { border-left-color: #e8590c; }
+.rule.fail { border-left-color: var(--bad); }
+.rule.pass { border-left-color: var(--ok); }
+.rule.warn { border-left-color: #f59f00; }
+.rule-top { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
+.rule-title { font-weight: 600; font-size: 12.5px; }
+.rule-value { font-size: 13px; margin-top: 2px; }
+.rule-detail { font-size: 12px; color: var(--ink-2); margin-top: 2px; }
+.rule-clause { font-size: 11px; color: var(--muted); margin-top: 3px; }
+.badge { font-size: 10.5px; font-weight: 700; padding: 1px 6px; border-radius: 99px; background: #e9ecef; color: var(--ink-2); white-space: nowrap; }
+.badge.binding { background: #fff0e6; color: #c2410c; }
+.badge.fail { background: #fdecec; color: var(--bad); }
+.badge.pass { background: #e6f4ea; color: var(--ok); }
+.badge.warn { background: #fff4db; color: #9a6700; }
+.assume { display: flex; flex-direction: column; gap: 10px; }
+.edge-th { margin: -4px 10px 4px 38px; font-size: 11.5px; color: var(--muted); }

@@ -52,8 +52,20 @@ export const ZONES_2013: Record<string, ZoneInfo> = Object.fromEntries(
 export const SUPPORTED_ZONE = 'ย.7';
 
 /** Example plots inside ย.7 for the "jump to example" button (from research 01 §6.3). */
-export const EXAMPLE_SITES: { id: string; label: string; center: LngLat; zoom: number }[] = [
-  { id: 'pridi', label: 'Pridi Banomyong (Sukhumvit 71), ย.7-17', center: [100.6011, 13.7255], zoom: 16.5 },
+export const EXAMPLE_SITES: { id: string; label: string; center: LngLat; zoom: number; plot?: LngLat[] }[] = [
+  {
+    id: 'pridi',
+    label: 'Pridi Banomyong (Sukhumvit 71), ย.7-17',
+    center: [100.5963, 13.7252],
+    zoom: 17,
+    // ~44 m frontage on Pridi Banomyong (W 29.3 m), ~59 m deep
+    plot: [
+      [100.596012, 13.7250],
+      [100.596562, 13.7250],
+      [100.596572, 13.7254],
+      [100.596022, 13.7254],
+    ],
+  },
   { id: 'bearing', label: 'Sukhumvit near BTS Bearing, ย.7-28', center: [100.6017, 13.6625], zoom: 16.5 },
   { id: 'ekkamai', label: 'Behind Soi Ekkamai, ย.7-16', center: [100.5939, 13.7355], zoom: 16.5 },
 ];

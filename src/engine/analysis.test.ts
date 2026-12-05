@@ -1,0 +1,141 @@
+import { describe, expect, it } from 'vitest';
+import { analyseSite, edgeSetback, hotelParking, openSpaceRequired, requiredParking, roadSetbackR3 } from './analysis';
+import { DEFAULT_TOGGLES, type EdgeSpec, type SiteInput } from './types';
+import type { XY } from '../geo/local';
+
+// 40 m (frontage, along x) × 50 m deep rectangle, road along the bottom edge (edge 0: (0,0)->(40,0)).
+const rect: XY[] = [
+  [0, 0],
+  [40, 0],
+  [40, 50],
+  [0, 50],
+];
+const road = (W: number, extra: Partial<EdgeSpec> = {}): EdgeSpec => ({ kind: 'road', roadWidth: W, isPublic: true, roadName: 'Test Rd', roadKey: 'r1', ...extra });
+const priv: EdgeSpec = { kind: 'private' };
+const site = (over: Partial<SiteInput> = {}): SiteInput => ({
+  plot: rect,
+  edges: [road(12), priv, priv, priv],
+  zone: 'ย.7',
+  stationDistance: 900,
+  type: 'condo',
+  toggles: { ...DEFAULT_TOGGLES },
+  ...over,
+});
+
+describe('road setback R3', () => {
+  it('matches the worked table in research 02 §3.3', () => {
+    expect(roadSetbackR3(4)).toBe(4);
+    expect(roadSetbackR3(6)).toBe(3);
+    expect(roadSetbackR3(8)).toBe(2);
+    expect(roadSetbackR3(12)).toBeCloseTo(1.2);
+    expect(roadSetbackR3(16)).toBeCloseTo(1.6);
+    expect(roadSetbackR3(20)).toBeCloseTo(2);
+    expect(roadSetbackR3(30)).toBe(2);
+  });
+  it('regime C takes at least 6 m everywhere', () => {
+    expect(edgeSetback(road(30), 'C')).toBe(6);
+    expect(edgeSetback(priv, 'C')).toBe(6);
+    expect(edgeSetback(priv, 'B')).toBe(3);
+    expect(edgeSetback({ kind: 'water', waterWidth: 12 }, 'B')).toBe(6);
+    expect(edgeSetback({ kind: 'water', largeWater: true }, 'C')).toBe(12);
+  });
+  it('private soi is at least the neighbour-land setback', () => {
+    expect(edgeSetback(road(12, { isPublic: false }), 'B')).toBe(3);
+  });
+});
+
+describe('site analysis', () => {
+  it('FAR 5 and bonus cap', () => {
+    const a = analyseSite(site());
+    expect(a.area).toBeCloseTo(2000);
+    expect(a.gfaFar).toBeCloseTo(10000);
+    const b = analyseSite(site({ toggles: { ...DEFAULT_TOGGLES, farBonusPct: 50 } }));
+    expect(b.far).toBeCloseTo(6); // capped at +20%
+  });
+  it('condo > 10,000 m² gated by road or station', () => {
+    expect(analyseSite(site()).use.gfaCap).toBe(10000);
+    expect(analyseSite(site({ stationDistance: 450 })).use.gfaCap).toBe(Infinity);
+    // ≥ 30 m road but frontage only 40 m ≥ 30 → eligible
+    expect(analyseSite(site({ edges: [road(30), priv, priv, priv] })).use.eligible).toBe(true);
+    // ≥ 30 m road with 20 m frontage → not eligible
+    const narrow: XY[] = [[0, 0], [20, 0], [20, 50], [0, 50]];
+    expect(analyseSite(site({ plot: narrow, edges: [road(30), priv, priv, priv] })).use.eligible).toBe(false);
+    // continuity toggle off → road branch fails
+    expect(analyseSite(site({ edges: [road(30), priv, priv, priv], toggles: { ...DEFAULT_TOGGLES, roadConnects: false } })).use.eligible).toBe(false);
+    // private road never qualifies
+    expect(analyseSite(site({ edges: [road(30, { isPublic: false }), priv, priv, priv] })).use.eligible).toBe(false);
+    // station override
+    expect(analyseSite(site({ toggles: { ...DEFAULT_TOGGLES, station: 'yes' } })).use.eligible).toBe(true);
+    expect(analyseSite(site({ stationDistance: 100, toggles: { ...DEFAULT_TOGGLES, station: 'no' } })).use.eligible).toBe(false);
+  });
+  it('office and hotel gating', () => {
+    expect(analyseSite(site({ type: 'office' })).use.gfaCap).toBe(1000);
+    expect(analyseSite(site({ type: 'office', edges: [road(16), priv, priv, priv] })).use.gfaCap).toBe(10000);
+    expect(analyseSite(site({ type: 'office', stationDistance: 10 })).use.gfaCap).toBe(10000); // > 10,000 banned regardless
+    expect(analyseSite(site({ type: 'hotel' })).use.roomCap).toBe(50);
+    expect(analyseSite(site({ type: 'hotel', edges: [road(16), priv, priv, priv] })).use.roomCap).toBe(Infinity);
+  });
+  it('R10 gates regime C', () => {
+    expect(analyseSite(site({ edges: [road(8), priv, priv, priv] })).regimeC.available).toBe(false);
+    expect(analyseSite(site({ edges: [road(10), priv, priv, priv] })).regimeC.available).toBe(true);
+    const a = analyseSite(site({ edges: [road(12), priv, priv, priv] }));
+    expect(a.regimeC.gfaCap).toBe(30000);
+    expect(analyseSite(site({ edges: [road(18), priv, priv, priv] })).regimeC.gfaCap).toBe(Infinity);
+    const narrow: XY[] = [[0, 0], [10, 0], [10, 50], [0, 50]];
+    expect(analyseSite(site({ plot: narrow, edges: [road(20), priv, priv, priv] })).regimeC.available).toBe(false);
+  });
+  it('regime B cap stays strictly below 10,000 m²', () => {
+    const big: XY[] = [[0, 0], [100, 0], [100, 100], [0, 100]];
+    const a = analyseSite(site({ plot: big, stationDistance: 100 }));
+    expect(a.gfaCap.B).toBeLessThan(10000);
+    expect(a.gfaCap.C).toBeCloseTo(30000); // 12 m road → ≤ 30,000; FAR allows 50,000
+  });
+  it('2:1 plane measured from the far road boundary', () => {
+    const a = analyseSite(site());
+    expect(a.governing?.key).toBe('r1');
+    const pl = a.planes[0];
+    // At the near road boundary (y=0) height = 2W = 24; at y = 10 → 44.
+    const h = (x: number, y: number) => 2 * ((x - pl.p[0]) * pl.n[0] + (y - pl.p[1]) * pl.n[1]);
+    expect(h(20, 0)).toBeCloseTo(24);
+    expect(h(5, 10)).toBeCloseTo(44);
+  });
+  it('corner plot: nearest road governs, narrower on a tie', () => {
+    const edges = [road(30, { roadKey: 'wide', roadName: 'Wide' }), road(8, { roadKey: 'soi', roadName: 'Soi' }), priv, priv];
+    const a = analyseSite(site({ edges }));
+    // setback 8 m soi = 2 m, 30 m road = 2 m → tie → narrower governs
+    expect(a.governing?.key).toBe('soi');
+    const b = analyseSite(site({ edges, toggles: { ...DEFAULT_TOGGLES, cornerRelaxation: true } }));
+    expect(b.governing?.key).toBe('wide');
+  });
+  it('no public road: no plane, regime C unavailable', () => {
+    const a = analyseSite(site({ edges: [priv, priv, priv, priv] }));
+    expect(a.governing).toBeNull();
+    expect(a.planes).toHaveLength(0);
+    expect(a.regimeC.available).toBe(false);
+  });
+});
+
+describe('parking and open space', () => {
+  it('hotel room scale', () => {
+    expect(hotelParking(20)).toBe(10);
+    expect(hotelParking(50)).toBe(14);
+    expect(hotelParking(100)).toBe(24);
+    expect(hotelParking(150)).toBe(29);
+  });
+  it('large building floor 1 per 120 m²', () => {
+    expect(requiredParking({ type: 'condo', gfaExParking: 6000, height: 22, largeUnits: 0 }).spaces).toBe(50);
+    expect(requiredParking({ type: 'condo', gfaExParking: 900, height: 9, largeUnits: 3 }).spaces).toBe(3);
+    // ≥ 15 m and > 1,000 m² is also "large"
+    expect(requiredParking({ type: 'condo', gfaExParking: 1200, height: 16, largeUnits: 0 }).spaces).toBe(10);
+    expect(requiredParking({ type: 'office', gfaExParking: 6000, height: 22 }).spaces).toBe(100);
+  });
+  it('open space takes the max of OSR, land share, floor share', () => {
+    const o = openSpaceRequired('condo', 2000, 10000, 1200);
+    expect(o.osr).toBeCloseTo(600);
+    expect(o.land).toBeCloseTo(600);
+    expect(o.required).toBeCloseTo(600);
+    const h = openSpaceRequired('hotel', 2000, 10000, 1500);
+    expect(h.required).toBeCloseTo(600); // OSR governs over 10% land
+    expect(h.governs).toBe('OSR');
+  });
+});

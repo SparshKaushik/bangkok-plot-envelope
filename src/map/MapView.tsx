@@ -7,6 +7,7 @@ import 'maplibre-gl/dist/maplibre-gl.css';
 import { addOvertureBuildings } from './buildings';
 import { createPlotDraw, type PlotDraw } from './draw';
 import { ThreeLayer } from './threeLayer';
+import { EdgeOverlay } from './edgeOverlay';
 import type { LngLat } from '../geo/local';
 
 maplibregl.setWorkerUrl(workerUrl);
@@ -22,6 +23,7 @@ export interface MapHandle {
   flyTo(center: LngLat, zoom?: number): void;
   getMap(): MLMap | null;
   three(): ThreeLayer | null;
+  edges(): EdgeOverlay | null;
 }
 
 interface Props {
@@ -30,6 +32,7 @@ interface Props {
   onPlotChange(ring: LngLat[] | null): void;
   onDrawingChange(drawing: boolean): void;
   onReady?(): void;
+  onEdgeSelect?(i: number): void;
 }
 
 export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref) {
@@ -37,6 +40,7 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
   const mapRef = useRef<MLMap | null>(null);
   const drawRef = useRef<PlotDraw | null>(null);
   const threeRef = useRef<ThreeLayer | null>(null);
+  const edgesRef = useRef<EdgeOverlay | null>(null);
   const cb = useRef(props);
   cb.current = props;
 
@@ -47,6 +51,7 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
     flyTo: (center, zoom) => mapRef.current?.flyTo({ center, zoom: zoom ?? mapRef.current.getZoom(), pitch: 55, duration: 1600 }),
     getMap: () => mapRef.current,
     three: () => threeRef.current,
+    edges: () => edgesRef.current,
   }));
 
   useEffect(() => {
@@ -85,6 +90,7 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
       const three = new ThreeLayer();
       threeRef.current = three;
       map.addLayer(three, firstSymbol);
+      edgesRef.current = new EdgeOverlay(map, (i) => cb.current.onEdgeSelect?.(i));
       drawRef.current = createPlotDraw(
         map,
         (ring) => cb.current.onPlotChange(ring),

@@ -1,0 +1,414 @@
+// Site analysis: everything that follows from the plot, its edges, the zone and the building type,
+// before any geometry is generated. Pure and deterministic; unit-tested.
+import { signedArea, type XY } from '../geo/local';
+import {
+  EXTRA_LARGE_GFA,
+  FLOOR_OPEN_SPACE,
+  HR_SETBACK,
+  LAND_OPEN_SPACE,
+  ZONE_Y7,
+  EIA,
+} from './constants';
+import type { BuildingType, EdgeSpec, Regime, RuleLine, SiteInput } from './types';
+
+export interface RoadFrontage {
+  key: string;
+  name: string;
+  width: number;
+  isPublic: boolean;
+  frontage: number; // summed edge length on this road (m)
+  edges: number[];
+}
+
+export interface PlaneLine {
+  /** Point on the far road boundary and inward unit normal; height = 2 * (n · (P − p)). */
+  p: XY;
+  n: XY;
+  roadKey: string;
+}
+
+export interface UseGate {
+  /** Max GFA allowed by the use rules (m²), Infinity if unlimited. */
+  gfaCap: number;
+  /** Max hotel rooms (Infinity if unlimited). */
+  roomCap: number;
+  eligible: boolean;
+  via: 'station' | 'road' | null;
+  rule: string;
+  detail: string;
+}
+
+export interface SiteAnalysis {
+  area: number;
+  far: number;
+  gfaFar: number;
+  roads: RoadFrontage[];
+  stationWithin500: boolean;
+  stationKnown: boolean;
+  use: UseGate;
+  /** R10 frontage: regime C available? */
+  regimeC: { available: boolean; reason: string; gfaCap: number };
+  /** Setback per edge per regime (m from the plot edge). */
+  setbacks: Record<Regime, number[]>;
+  /** Governing road for the 2:1 plane (null = no public frontage). */
+  governing: RoadFrontage | null;
+  planes: PlaneLine[];
+  /** Effective GFA cap per regime, combining FAR, use gating and regime thresholds. */
+  gfaCap: Record<Regime, number>;
+  rules: RuleLine[];
+}
+
+const fmt = (n: number, d = 0) => n.toLocaleString('en-US', { maximumFractionDigits: d, minimumFractionDigits: d });
+
+/** R2/R3 road setback from the road boundary (BMA50 / MR55 ข้อ41) for buildings > 2 storeys or > 8 m. */
+export function roadSetbackR3(W: number): number {
+  if (W < 10) return Math.max(0, 6 - W / 2); // 6 m from centreline (covers R2's 3 m for W < 6)
+  if (W <= 20) return W / 10;
+  return 2;
+}
+
+/** Waterway setback (R5, MR55 ข้อ42). */
+export function waterSetback(width: number, large: boolean): number {
+  if (large) return 12;
+  return width < 10 ? 3 : 6;
+}
+
+/** Side/rear setback to private land, regime B: openings at 3 m because the building exceeds 9 m (R6, D2). */
+export const PRIVATE_SETBACK_B = 3;
+
+export function edgeSetback(e: EdgeSpec, regime: Regime): number {
+  let s: number;
+  switch (e.kind) {
+    case 'road': {
+      const W = e.roadWidth ?? 6;
+      s = roadSetbackR3(W);
+      if (!e.isPublic) s = Math.max(s, PRIVATE_SETBACK_B); // private soi: also treat as neighbour land
+      break;
+    }
+    case 'water':
+      s = waterSetback(e.waterWidth ?? 5, !!e.largeWater);
+      break;
+    default:
+      s = PRIVATE_SETBACK_B;
+  }
+  return regime === 'C' ? Math.max(s, HR_SETBACK) : s;
+}
+
+export function hotelParking(rooms: number): number {
+  if (rooms <= 0) return 0;
+  if (rooms <= 100) return 10 + Math.ceil(Math.max(0, rooms - 30) / 5);
+  return 10 + 14 + Math.ceil((rooms - 100) / 10);
+}
+
+export interface ParkingInput {
+  type: BuildingType;
+  gfaExParking: number;
+  height: number;
+  units?: number; // condo units
+  largeUnits?: number; // condo units ≥ 60 m²
+  rooms?: number;
+  officeArea?: number;
+}
+
+/** Required parking (R26/R27, BMA83–85). Large buildings: at least 1 per 120 m² (parking excluded from the base). */
+export function requiredParking(p: ParkingInput): { spaces: number; basis: string } {
+  let byUse = 0;
+  let basis = '';
+  if (p.type === 'condo') {
+    byUse = p.largeUnits ?? 0;
+    basis = '1 per unit ≥ 60 m²';
+  } else if (p.type === 'hotel') {
+    byUse = hotelParking(p.rooms ?? 0);
+    basis = 'hotel room scale';
+  } else {
+    byUse = Math.ceil((p.officeArea ?? p.gfaExParking) / 60);
+    basis = '1 per 60 m² office';
+  }
+  const large = p.gfaExParking > 2000 || (p.height >= 15 && p.gfaExParking > 1000);
+  const byArea = large ? Math.ceil(p.gfaExParking / 120) : 0;
+  if (byArea > byUse) return { spaces: byArea, basis: 'large building: 1 per 120 m²' };
+  return { spaces: byUse, basis };
+}
+
+export function openSpaceRequired(type: BuildingType, siteArea: number, gfa: number, largestFloor: number) {
+  const osr = (ZONE_Y7.osrPct / 100) * gfa;
+  const land = LAND_OPEN_SPACE[type] * siteArea;
+  const floor = FLOOR_OPEN_SPACE[type] * largestFloor;
+  const req = Math.max(osr, land, floor);
+  const governs = req === osr ? 'OSR' : req === land ? 'land' : 'floor';
+  return { required: req, osr, land, floor, planted: osr / 2, governs };
+}
+
+export function analyseSite(input: SiteInput): SiteAnalysis {
+  const { plot, edges, type, toggles } = input;
+  const area = Math.abs(signedArea(plot));
+  const bonus = Math.min(Math.max(toggles.farBonusPct, 0), ZONE_Y7.bonusCapPct) / 100;
+  const far = ZONE_Y7.far * (1 + bonus);
+  const gfaFar = far * area;
+  const rules: RuleLine[] = [];
+
+  // --- road frontages, grouped per road
+  const groups = new Map<string, RoadFrontage>();
+  edges.forEach((e, i) => {
+    if (e.kind !== 'road') return;
+    const key = e.roadKey ?? `edge-${i}`;
+    const a = plot[i];
+    const b = plot[(i + 1) % plot.length];
+    const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    const g = groups.get(key);
+    if (g) {
+      g.frontage += len;
+      g.edges.push(i);
+      g.width = Math.min(g.width, e.roadWidth ?? 6);
+      g.isPublic = g.isPublic && !!e.isPublic;
+    } else {
+      groups.set(key, { key, name: e.roadName || 'Unnamed road', width: e.roadWidth ?? 6, isPublic: !!e.isPublic, frontage: len, edges: [i] });
+    }
+  });
+  const roads = [...groups.values()].sort((p, q) => q.width - p.width);
+  const publicRoads = roads.filter((r) => r.isPublic);
+
+  // --- station
+  const stationKnown = toggles.station !== 'auto' || input.stationDistance != null;
+  const stationWithin500 = toggles.station === 'yes' || (toggles.station === 'auto' && input.stationDistance != null && input.stationDistance <= 500);
+
+  // --- ข้อ ๓๖ road branch: road class ≥ minW, frontage ≥ minFront, continuous to another qualifying road
+  const roadBranch = (minW: number, minFront: number) =>
+    toggles.roadConnects ? publicRoads.find((r) => r.width >= minW && r.frontage >= minFront) ?? null : null;
+
+  // --- use gating (ข้อ ๑๔)
+  let use: UseGate;
+  if (type === 'condo') {
+    const road = roadBranch(30, 30);
+    const eligible = stationWithin500 || !!road;
+    use = {
+      gfaCap: eligible ? Infinity : 10000,
+      roomCap: Infinity,
+      eligible,
+      via: stationWithin500 ? 'station' : road ? 'road' : null,
+      rule: 'Condo > 10,000 m² needs a ≥ 30 m road (≥ 30 m frontage) or a station within 500 m',
+      detail: eligible
+        ? stationWithin500
+          ? `Station within 500 m${input.stationName ? ` (${input.stationName})` : ''}: no use cap`
+          : `On ${road!.name} (W ${fmt(road!.width, 1)} m, frontage ${fmt(road!.frontage)} m): no use cap`
+        : 'No ≥ 30 m road frontage and no station within 500 m: condo capped at 10,000 m²',
+    };
+  } else if (type === 'hotel') {
+    const road = roadBranch(16, 16);
+    const eligible = stationWithin500 || !!road;
+    use = {
+      gfaCap: Infinity,
+      roomCap: eligible ? Infinity : 50,
+      eligible,
+      via: stationWithin500 ? 'station' : road ? 'road' : null,
+      rule: 'Hotel > 50 rooms needs a ≥ 16 m road (≥ 16 m frontage) or a station within 500 m',
+      detail: eligible ? 'Rooms not capped by use rules' : 'Not eligible: hotel capped at 50 rooms',
+    };
+  } else {
+    const road = roadBranch(16, 16);
+    const eligible = stationWithin500 || !!road;
+    use = {
+      gfaCap: eligible ? 10000 : 1000,
+      roomCap: Infinity,
+      eligible,
+      via: stationWithin500 ? 'station' : road ? 'road' : null,
+      rule: 'Office > 1,000 m² needs a ≥ 16 m road or a station within 500 m; > 10,000 m² is prohibited in ย.7',
+      detail: eligible ? 'Office allowed up to 10,000 m²' : 'Not eligible: office capped at 1,000 m²',
+    };
+  }
+
+  // --- regime C (R10 frontage, MR33 ข้อ2)
+  const r10 = publicRoads.find((r) => r.width >= 10 && r.frontage >= 12);
+  const r10big = publicRoads.find((r) => r.width >= 18 && r.frontage >= 12);
+  const regimeC = r10
+    ? {
+        available: true,
+        reason: `≥ 12 m frontage on ${r10.name} (W ${fmt(r10.width, 1)} m ≥ 10 m)`,
+        gfaCap: r10big ? Infinity : 30000,
+      }
+    : {
+        available: false,
+        reason: publicRoads.length
+          ? `Needs ≥ 12 m frontage on a public road ≥ 10 m wide; best is ${publicRoads[0].name} at W ${fmt(publicRoads[0].width, 1)} m, ${fmt(publicRoads[0].frontage)} m frontage`
+          : 'No public-road frontage',
+        gfaCap: 0,
+      };
+
+  // --- setbacks
+  const setbacks = {
+    B: edges.map((e) => edgeSetback(e, 'B')),
+    C: edges.map((e) => edgeSetback(e, 'C')),
+  };
+
+  // --- governing road for 2:1 (D6): public road nearest to the building; tie → narrower (conservative)
+  let governing: RoadFrontage | null = null;
+  if (publicRoads.length) {
+    const byDist = [...publicRoads].sort((p, q) => {
+      const sp = roadSetbackR3(p.width);
+      const sq = roadSetbackR3(q.width);
+      return Math.abs(sp - sq) > 0.5 ? sp - sq : p.width - q.width;
+    });
+    governing = byDist[0];
+    if (toggles.cornerRelaxation && publicRoads.length > 1) {
+      const wider = publicRoads[0];
+      if (governing.frontage <= 60) governing = wider; // R1c: building length on the narrower road ≤ 60 m (checked again per design)
+    }
+  }
+  const planes: PlaneLine[] = [];
+  if (governing) {
+    for (const i of governing.edges) {
+      const a = plot[i];
+      const b = plot[(i + 1) % plot.length];
+      const L = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      if (L < 1e-6) continue;
+      const nIn: XY = [-(b[1] - a[1]) / L, (b[0] - a[0]) / L]; // CCW ring: interior on the left
+      const p: XY = [a[0] - nIn[0] * governing.width, a[1] - nIn[1] * governing.width]; // far boundary
+      planes.push({ p, n: nIn, roadKey: governing.key });
+    }
+  }
+
+  // --- GFA caps per regime
+  const capB = Math.min(gfaFar, use.gfaCap, EXTRA_LARGE_GFA - 1);
+  const capC = regimeC.available ? Math.min(gfaFar, use.gfaCap, regimeC.gfaCap, 10 * area /* R11 */) : 0;
+
+  // ---------------------------------------------------------------- rule lines
+  rules.push({
+    id: 'far',
+    group: 'intensity',
+    title: 'Floor area ratio',
+    value: `FAR ≤ ${fmt(far, 2)} → GFA ≤ ${fmt(gfaFar)} m²`,
+    detail: bonus > 0 ? `Base 5.0 + ${fmt(bonus * 100)}% bonus (ข้อ ๕๒/๕๕/๕๖, needs commitments)` : 'Bonuses off (up to +20% via affordable housing, rainwater retention, green certification)',
+    clause: 'ผังเมืองรวม กทม. 2556 ข้อ ๑๔(๑); bonus cap ข้อ ๕๗',
+    status: use.gfaCap < gfaFar ? 'applies' : 'binding',
+  });
+  rules.push({
+    id: 'osr',
+    group: 'intensity',
+    title: 'Open space ratio',
+    value: `≥ 6% of GFA built → ${fmt(0.06 * gfaFar)} m² at max GFA`,
+    detail: 'At least half must be permeable, planted, on natural ground (no basement below)',
+    clause: 'ข้อ ๑๔(๒)',
+    status: 'applies',
+  });
+  rules.push({
+    id: 'use',
+    group: 'use',
+    title: 'Use gating',
+    value: use.detail,
+    detail: use.rule + (use.via === 'road' ? ' (road continuity assumed — verify)' : ''),
+    clause: type === 'condo' ? 'ข้อ ๑๔ (๑๑), ๓๖(๔), ๓๗' : type === 'hotel' ? 'ข้อ ๑๔ (๘), ๓๖, ๓๗' : 'ข้อ ๑๔ (๑๓), ๓๖, ๓๗',
+    status: use.eligible ? 'pass' : 'binding',
+  });
+  rules.push({
+    id: 'land-open',
+    group: 'coverage',
+    title: 'Open space on land',
+    value: `≥ ${LAND_OPEN_SPACE[type] * 100}% of site → ${fmt(LAND_OPEN_SPACE[type] * area)} m²; also ≥ ${FLOOR_OPEN_SPACE[type] * 100}% of the largest floor`,
+    clause: 'BMA 2544 ข้อ52; MR33 ข้อ6; MR55 ข้อ33',
+    status: 'applies',
+  });
+  rules.push({
+    id: 'regime-b',
+    group: 'regime',
+    title: 'Mid-rise envelope (B)',
+    value: `Roof deck < 23 m and GFA < 10,000 m² → GFA ≤ ${fmt(capB)} m²`,
+    detail: 'Avoids the high-rise / extra-large regime (MR33) entirely',
+    clause: 'MR33; BMA def. 101, 102, 110',
+    status: 'info',
+  });
+  rules.push({
+    id: 'regime-c',
+    group: 'regime',
+    title: 'High-rise envelope (C)',
+    value: regimeC.available ? `Available — ${regimeC.reason}` : `Not available — ${regimeC.reason}`,
+    detail: regimeC.available
+      ? `6 m clear on every side incl. basements, 6 m fire road, roof pad 10 × 10 m${regimeC.gfaCap < Infinity ? '; GFA ≤ 30,000 m² unless ≥ 18 m road' : ''}`
+      : 'Building must stay below 23 m and 10,000 m²',
+    clause: 'MR33 ข้อ2 (R10), ข้อ3, ข้อ4, ข้อ29',
+    status: regimeC.available ? 'pass' : 'fail',
+  });
+  edges.forEach((e, i) => {
+    const label =
+      e.kind === 'road'
+        ? `${e.roadName || 'Road'} · W ${fmt(e.roadWidth ?? 0, 1)} m${e.isPublic ? '' : ' (private)'}`
+        : e.kind === 'water'
+          ? `Waterway · ${fmt(e.waterWidth ?? 0, 1)} m`
+          : 'Neighbouring land';
+    rules.push({
+      id: `setback-${i}`,
+      group: 'setback',
+      title: `Edge ${i + 1}: ${label}`,
+      value: `B ${fmt(setbacks.B[i], 1)} m · C ${fmt(setbacks.C[i], 1)} m`,
+      clause: e.kind === 'road' ? 'BMA50 / MR55 ข้อ41 (R3); MR33 ข้อ4 (R8)' : e.kind === 'water' ? 'MR55 ข้อ42 (R5); MR33 ข้อ4' : 'BMA54 / MR55 ข้อ50 (R6); MR33 ข้อ4',
+      status: 'applies',
+    });
+  });
+  rules.push({
+    id: 'plane',
+    group: 'height',
+    title: '2 : 1 height plane',
+    value: governing
+      ? `From far side of ${governing.name} (W ${fmt(governing.width, 1)} m): H ≤ 2 × (W + x) → ${fmt(2 * (governing.width + roadSetbackR3(governing.width)), 1)} m at the B building line`
+      : 'No public-road frontage on this plot: measured from a more distant public road; not limiting here',
+    detail: governing ? 'Includes parapet and rooftop plant (D10).' + (toggles.cornerRelaxation ? ' Corner relaxation on (R1c).' : '') : 'Front open space rules (R14/R15) apply to plots without public frontage.',
+    clause: 'BMA49 / MR55 ข้อ44 (R1)' + (toggles.cornerRelaxation ? '; ข้อ46 (R1c)' : ''),
+    status: governing ? 'applies' : 'warn',
+  });
+  rules.push({
+    id: 'parking',
+    group: 'parking',
+    title: 'Parking',
+    value:
+      type === 'condo'
+        ? '1 per unit ≥ 60 m²; large buildings ≥ 1 per 120 m²'
+        : type === 'hotel'
+          ? '10 for first 30 rooms + 1 per 5 (≤ 100), + 1 per 10 beyond; large ≥ 1 per 120 m²'
+          : '1 per 60 m² office; large ≥ 1 per 120 m²',
+    detail: `Bays 2.40 × 5.00 m, aisles 6.00 m (≈ 28 m² per car). Parking ${toggles.excludeParkingFromGfa ? 'excluded from' : 'counted in'} GFA (D1).`,
+    clause: 'BMA84–86, 88 (R27–R29)',
+    status: 'applies',
+  });
+  if (type !== 'office') {
+    rules.push({
+      id: 'eia',
+      group: 'flag',
+      title: 'EIA threshold',
+      value: `≥ ${EIA.units} ${type === 'hotel' ? 'rooms' : 'units'} or ≥ ${fmt(EIA.usableArea)} m² usable → EIA (6–12 months)`,
+      clause: 'MNRE notification 2561 items 30–31 (R33)',
+      status: 'info',
+    });
+  } else {
+    rules.push({
+      id: 'eia',
+      group: 'flag',
+      title: 'EIA (2025 notice)',
+      value: 'Office ≥ 23 m or ≥ 10,000 m² may need an EIA (MNRE No. 2, B.E. 2568; thresholds unverified)',
+      clause: 'MNRE (ฉบับที่ 2) 2568',
+      status: 'warn',
+    });
+  }
+  rules.push({
+    id: 'overlays',
+    group: 'flag',
+    title: 'Height-control overlays',
+    value: 'Airport and Rattanakosin/riverside height overlays are not modelled',
+    clause: 'BMA restricted-zone ordinances (R34)',
+    status: 'info',
+  });
+
+  return {
+    area,
+    far,
+    gfaFar,
+    roads,
+    stationWithin500,
+    stationKnown,
+    use,
+    regimeC,
+    setbacks,
+    governing,
+    planes,
+    gfaCap: { B: capB, C: capC },
+    rules,
+  };
+}
