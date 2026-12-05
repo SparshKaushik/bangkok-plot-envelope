@@ -1,9 +1,7 @@
 // Overture buildings (PMTiles, z14) as native fill-extrusions.
 // Height chain (spec §4 / research 03 §1.4): mapped height -> floors x 3.3 m -> class default.
 // Buildings with no mapped height or floors are drawn paler and flagged "estimated" in the legend.
-import type { ExpressionSpecification, Map as MLMap } from 'maplibre-gl';
-import { PMTiles, type Protocol } from 'pmtiles';
-import { ChunkedSource, type PartsManifest } from './chunkedSource';
+import { addProtocol, type ExpressionSpecification, type Map as MLMap, type VectorSourceSpecification } from 'maplibre-gl';
 
 export const OVERTURE_RELEASE = '2026-11-18.0';
 export const OVERTURE_URL = `https://tiles.overturemaps.org/${OVERTURE_RELEASE}/buildings.pmtiles`;
@@ -86,33 +84,53 @@ const buildingBase: ExpressionSpecification = [
   0,
 ];
 
+const ATTRIBUTION = '<a href="https://overturemaps.org" target="_blank">© Overture Maps Foundation</a>';
+
+interface TilesManifest {
+  release: string;
+  z: number;
+  bounds: [number, number, number, number];
+  tiles: string[];
+}
+
 /**
- * Self-hosted extract of the ย.7 area (scripts/extract-buildings.mjs) when deployed with the site,
- * otherwise the Overture release archive (kept ~60 days by Overture).
+ * The self-hosted ย.7-area extract (scripts/extract-buildings.mjs: one gzip file per z14 tile) when it
+ * is deployed with the site, otherwise the Overture release archive (which Overture keeps ~60 days).
  */
-export async function resolveBuildingsUrl(protocol: Protocol): Promise<string> {
+export async function resolveBuildingsSource(): Promise<VectorSourceSpecification> {
   try {
     const base = new URL(`${import.meta.env.BASE_URL}tiles/`, location.href).href;
     const r = await fetch(base + 'buildings.json');
     if (r.ok && (r.headers.get('content-type') ?? '').includes('json')) {
-      const m = (await r.json()) as PartsManifest;
-      if (m.release === OVERTURE_RELEASE && Array.isArray(m.parts) && m.parts.length > 0) {
-        protocol.add(new PMTiles(new ChunkedSource('bkk-buildings', base, m)));
-        return 'pmtiles://bkk-buildings';
+      const m = (await r.json()) as TilesManifest;
+      if (m.release === OVERTURE_RELEASE && Array.isArray(m.tiles) && m.tiles.length > 0 && typeof DecompressionStream !== 'undefined') {
+        const have = new Set(m.tiles);
+        addProtocol('bkk-bldg', async (params, abort) => {
+          const [z, x, y] = params.url.slice('bkk-bldg://'.length).split('/');
+          if (!have.has(`${x}/${y}`)) return { data: new Uint8Array() }; // outside the extract: empty tile, no request
+          const res = await fetch(`${base}${z}/${x}/${y}.mvt.gz.bin`, { signal: abort.signal });
+          if (!res.ok || !res.body) throw new Error(`building tile ${z}/${x}/${y}: HTTP ${res.status}`);
+          const raw = await new Response(res.body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+          return { data: new Uint8Array(raw) };
+        });
+        return {
+          type: 'vector',
+          tiles: ['bkk-bldg://{z}/{x}/{y}'],
+          minzoom: m.z,
+          maxzoom: m.z,
+          bounds: m.bounds,
+          attribution: ATTRIBUTION,
+        };
       }
     }
   } catch {
     /* fall back to streaming */
   }
-  return `pmtiles://${OVERTURE_URL}`;
+  return { type: 'vector', url: `pmtiles://${OVERTURE_URL}`, attribution: ATTRIBUTION };
 }
 
-export function addOvertureBuildings(map: MLMap, url: string, beforeId?: string) {
-  map.addSource('overture-buildings', {
-    type: 'vector',
-    url,
-    attribution: '<a href="https://overturemaps.org" target="_blank">© Overture Maps Foundation</a>',
-  });
+export function addOvertureBuildings(map: MLMap, source: VectorSourceSpecification, beforeId?: string) {
+  map.addSource('overture-buildings', source);
   const common = {
     source: 'overture-buildings',
     'source-layer': 'building',

@@ -4,7 +4,7 @@ import type { Map as MLMap } from 'maplibre-gl';
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import { Protocol } from 'pmtiles';
 import 'maplibre-gl/dist/maplibre-gl.css';
-import { addOvertureBuildings, heightInfo, resolveBuildingsUrl } from './buildings';
+import { addOvertureBuildings, heightInfo, resolveBuildingsSource } from './buildings';
 import { createPlotDraw, type PlotDraw } from './draw';
 import { ThreeLayer } from './threeLayer';
 import { EdgeOverlay } from './edgeOverlay';
@@ -13,7 +13,7 @@ import type { LngLat } from '../geo/local';
 maplibregl.setWorkerUrl(workerUrl);
 const protocol = new Protocol();
 maplibregl.addProtocol('pmtiles', protocol.tile);
-const buildingsUrl = resolveBuildingsUrl(protocol);
+const buildingsSource = resolveBuildingsSource();
 
 const escapeHtml = (t: string) => t.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
@@ -143,9 +143,9 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
         }
       }
       const firstSymbol = map.getStyle().layers.find((l: { type: string }) => l.type === 'symbol')?.id;
-      const url = await buildingsUrl;
+      const source = await buildingsSource;
       if (mapRef.current !== map) return; // unmounted while waiting
-      addOvertureBuildings(map, url, firstSymbol);
+      addOvertureBuildings(map, source, firstSymbol);
       const three = new ThreeLayer();
       threeRef.current = three;
       map.addLayer(three, firstSymbol);

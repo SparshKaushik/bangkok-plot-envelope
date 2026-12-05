@@ -1,15 +1,20 @@
-// Self-host Overture buildings for the supported area: extract the ย.7 zones (bbox of each polygon plus
-// a ~1.3 km margin) from the Overture release PMTiles, then split the archive into < 25 MiB parts
-// (Cloudflare Pages' per-file limit). The app reads the parts through a chunked PMTiles source.
-// Build time only. Needs the `pmtiles` CLI (github.com/protomaps/go-pmtiles) on PATH or in $PMTILES_BIN.
+// Self-host Overture buildings for the supported area. Build time only.
+//  1. `pmtiles extract` the ย.7 zones (each polygon's bbox plus a ~1.3 km margin) from the Overture
+//     release archive (Overture keeps a release for ~60 days).
+//  2. Unpack it into one gzip file per z14 tile plus a manifest listing which tiles exist.
+// Static tiles because Cloudflare Pages caps files at 25 MiB and ignores HTTP Range requests, so a
+// single PMTiles archive can't be served from it. The app reads the tiles with a protocol handler.
+// Needs the `pmtiles` CLI (github.com/protomaps/go-pmtiles) on PATH or in $PMTILES_BIN.
 // Usage: node scripts/extract-buildings.mjs
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, readFileSync, writeFileSync, rmSync, openSync, readSync, closeSync, statSync, readdirSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { gzipSync } from 'node:zlib';
+import { PMTiles } from 'pmtiles';
 
 const RELEASE = '2026-11-18.0';
 const SRC = `https://tiles.overturemaps.org/${RELEASE}/buildings.pmtiles`;
-const PART = 20 * 1024 * 1024;
+const Z = 14;
 const MARGIN = 0.012; // degrees, ~1.3 km
 const OUT = 'public/tiles';
 const TMP = 'data-raw';
@@ -21,31 +26,64 @@ const boxes = zones.features
   .map((f) => {
     const b = [Infinity, Infinity, -Infinity, -Infinity];
     const walk = (c) =>
-      typeof c[0] === 'number' ? ((b[0] = Math.min(b[0], c[0])), (b[1] = Math.min(b[1], c[1])), (b[2] = Math.max(b[2], c[0])), (b[3] = Math.max(b[3], c[1]))) : c.forEach(walk);
+      typeof c[0] === 'number'
+        ? ((b[0] = Math.min(b[0], c[0])), (b[1] = Math.min(b[1], c[1])), (b[2] = Math.max(b[2], c[0])), (b[3] = Math.max(b[3], c[1])))
+        : c.forEach(walk);
     walk(f.geometry.coordinates);
-    const [x0, y0, x1, y1] = [b[0] - MARGIN, b[1] - MARGIN, b[2] + MARGIN, b[3] + MARGIN];
-    return { type: 'Feature', properties: {}, geometry: { type: 'Polygon', coordinates: [[[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]] } };
+    return [b[0] - MARGIN, b[1] - MARGIN, b[2] + MARGIN, b[3] + MARGIN];
   });
+const ring = ([x0, y0, x1, y1]) => [[[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]];
 mkdirSync(TMP, { recursive: true });
 const region = join(TMP, 'y7-region.geojson');
-writeFileSync(region, JSON.stringify({ type: 'FeatureCollection', features: boxes }));
+writeFileSync(
+  region,
+  JSON.stringify({ type: 'FeatureCollection', features: boxes.map((b) => ({ type: 'Feature', properties: {}, geometry: { type: 'Polygon', coordinates: ring(b) } })) }),
+);
 const archive = join(TMP, 'buildings-y7.pmtiles');
 console.log(`extracting ${boxes.length} ย.7 boxes from ${SRC}`);
-execFileSync(bin, ['extract', SRC, archive, `--region=${region}`, '--minzoom=14'], { stdio: 'inherit' });
+execFileSync(bin, ['extract', SRC, archive, `--region=${region}`, `--minzoom=${Z}`], { stdio: 'inherit' });
+
+class FileSource {
+  constructor(path) {
+    this.path = path;
+    this.fd = openSync(path, 'r');
+  }
+  getKey() {
+    return this.path;
+  }
+  async getBytes(offset, length) {
+    const buf = Buffer.alloc(length);
+    readSync(this.fd, buf, 0, length, offset);
+    return { data: buf.buffer.slice(buf.byteOffset, buf.byteOffset + length) };
+  }
+}
+const src = new FileSource(archive);
+const pm = new PMTiles(src);
+const header = await pm.getHeader();
+if (header.maxZoom !== Z) throw new Error(`expected z${Z} tiles, archive has z${header.minZoom}-${header.maxZoom}`);
+
+const tx = (lng) => Math.floor(((lng + 180) / 360) * 2 ** Z);
+const ty = (lat) => {
+  const r = (lat * Math.PI) / 180;
+  return Math.floor(((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2) * 2 ** Z);
+};
+const wanted = new Set();
+for (const [x0, y0, x1, y1] of boxes) for (let x = tx(x0); x <= tx(x1); x++) for (let y = ty(y1); y <= ty(y0); y++) wanted.add(`${x}/${y}`);
 
 rmSync(OUT, { recursive: true, force: true });
-mkdirSync(OUT, { recursive: true });
-const size = statSync(archive).size;
-const fd = openSync(archive, 'r');
-const parts = [];
-for (let off = 0, i = 0; off < size; off += PART, i++) {
-  const len = Math.min(PART, size - off);
-  const buf = Buffer.alloc(len);
-  readSync(fd, buf, 0, len, off);
-  const name = `buildings-${RELEASE}.part${String(i).padStart(2, '0')}.bin`;
-  writeFileSync(join(OUT, name), buf);
-  parts.push({ path: name, size: len });
+const tiles = [];
+let bytes = 0;
+for (const key of [...wanted].sort()) {
+  const [x, y] = key.split('/').map(Number);
+  const t = await pm.getZxy(Z, x, y);
+  if (!t || !t.data.byteLength) continue;
+  const gz = gzipSync(Buffer.from(t.data), { level: 9 });
+  mkdirSync(join(OUT, String(Z), String(x)), { recursive: true });
+  writeFileSync(join(OUT, String(Z), String(x), `${y}.mvt.gz.bin`), gz);
+  tiles.push(key);
+  bytes += gz.length;
 }
-closeSync(fd);
-writeFileSync(join(OUT, 'buildings.json'), JSON.stringify({ release: RELEASE, bytes: size, parts }, null, 2) + '\n');
-console.log(`${(size / 1e6).toFixed(1)} MB in ${parts.length} parts:`, readdirSync(OUT).join(', '));
+closeSync(src.fd);
+const bounds = [header.minLon, header.minLat, header.maxLon, header.maxLat];
+writeFileSync(join(OUT, 'buildings.json'), JSON.stringify({ release: RELEASE, z: Z, bounds, tiles }) + '\n');
+console.log(`${tiles.length} tiles, ${(bytes / 1e6).toFixed(1)} MB gzip, bounds ${bounds.join(',')}`);

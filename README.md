@@ -60,7 +60,7 @@ The reasoning behind each technical decision is in [`docs/build-log.md`](docs/bu
 
 FAR and OSR come from the statutory table in the 2013 regulation, not from GIS attributes. Re-run the bakes with `npm run bake` (zones), `node scripts/bake-roads.mjs` and `node scripts/bake-stations.mjs`.
 
-Overture keeps each release's PMTiles for only about 60 days (`2026-11-18.0` expires around 2027-01-18), so the deploy carries its own extract: every ย.7 polygon's bounding box plus a 1.3 km margin, 61 MB, split into 20 MiB parts because Cloudflare Pages caps files at 25 MiB. The app reads the parts through a small chunked PMTiles source (`src/map/chunkedSource.ts`) using HTTP Range requests. Without the extract (a fresh clone running `npm run dev`), it streams the Overture release instead. To build the extract, install the [`pmtiles` CLI](https://github.com/protomaps/go-pmtiles) and run `node scripts/extract-buildings.mjs`.
+Overture keeps each release's PMTiles for only about 60 days (`2026-11-18.0` expires around 2027-01-18), so the deploy carries its own extract: every ย.7 polygon's bounding box plus a 1.3 km margin, unpacked into one gzip file per z14 tile (94 tiles, 59 MB) with a manifest of which tiles exist. Static tiles rather than one PMTiles archive because Cloudflare Pages caps files at 25 MiB and ignores HTTP Range requests. A MapLibre protocol handler (`resolveBuildingsSource` in `src/map/buildings.ts`) fetches and decompresses them. Without the extract (a fresh clone running `npm run dev`), it streams the Overture release instead. To build the extract, install the [`pmtiles` CLI](https://github.com/protomaps/go-pmtiles) and run `node scripts/extract-buildings.mjs`.
 
 ## Known limits
 
