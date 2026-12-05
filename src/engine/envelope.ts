@@ -71,13 +71,24 @@ export function openPaths(ps: PathsD, w: number, minArea = 4): PathsD {
 /** Buildable footprint for per-edge setbacks d[i]. */
 export function setbackFootprint(plot: XY[], d: number[]): PathsD {
   const subject = [toPath(plot)];
+  const n = plot.length;
+  // Runs of consecutive edges with the same setback buffer as one polyline: a round-joined polyline
+  // buffer is exactly the union of its segments' round buffers, at a fraction of the clipper work.
+  const di = (i: number) => Math.max(0, d[i] ?? 0);
+  let start = 0;
+  while (start < n && di(start) === di((start + n - 1) % n)) start++;
+  if (start === n) start = 0; // every edge has the same setback
   const buffers: PathsD = [];
-  plot.forEach((a, i) => {
-    const di = d[i] ?? 0;
-    if (di <= 0) return;
-    const b = plot[(i + 1) % plot.length];
-    buffers.push(...inflatePathsD([toPath([a, b])], di, JoinType.Round, EndType.Round, 2, PREC, 0.05));
-  });
+  for (let k = 0; k < n; ) {
+    const i0 = (start + k) % n;
+    const dist = di(i0);
+    const pts: XY[] = [plot[i0]];
+    while (k < n && di((start + k) % n) === dist) {
+      pts.push(plot[(start + k + 1) % n]);
+      k++;
+    }
+    if (dist > 0) buffers.push(...inflatePathsD([toPath(pts)], dist, JoinType.Round, EndType.Round, 2, PREC, 0.05));
+  }
   if (!buffers.length) return subject;
   const u = unionD(buffers, FillRule.NonZero, PREC);
   return differenceD(subject, u, FillRule.NonZero, PREC);
@@ -112,6 +123,20 @@ export function halfPlane(a: number, b: number, c: number): PathD | null | 'all'
 }
 
 function clipHalf(ps: PathsD, a: number, b: number, c: number): PathsD {
+  if (!ps.length) return [];
+  // A half-plane is convex: if every vertex is inside, so is everything; if every vertex is outside, nothing is.
+  // Skips most clipper calls (planes that don't cut the current shape).
+  let inside = 0;
+  let outside = 0;
+  for (const path of ps)
+    for (const p of path) {
+      const v = a * p.x + b * p.y + c;
+      if (v <= 1e-9) inside++;
+      else outside++;
+      if (inside && outside) break;
+    }
+  if (!outside) return ps;
+  if (!inside) return [];
   const h = halfPlane(a, b, c);
   if (h === 'all') return ps;
   if (h === null || !ps.length) return [];
@@ -186,14 +211,22 @@ export function buildEnvelope(input: SiteInput, analysis: SiteAnalysis, regime: 
 
   // Regions where each plane governs.
   const regions: Region[] = [];
+  const fpPts = fp.flat();
   planes.forEach((pj, j) => {
     let reg: PathsD = fp;
-    planes.forEach((pk, k) => {
-      if (k === j || !reg.length) return;
+    // Clip first by the planes that undercut pj the most, so the region shrinks fast and later planes
+    // are skipped by clipHalf's all-inside test.
+    const order = planes
+      .map((pk, k) => ({ k, under: Math.min(...fpPts.map((p) => pk.a * p.x + pk.b * p.y + pk.c - (pj.a * p.x + pj.b * p.y + pj.c))) }))
+      .filter((o) => o.k !== j)
+      .sort((u, v) => u.under - v.under);
+    for (const { k } of order) {
+      if (!reg.length) break;
+      const pk = planes[k];
       // pj ≤ pk (ties go to the lower index)
       const eps = k < j ? 1e-6 : 0;
       reg = clipHalf(reg, pj.a - pk.a, pj.b - pk.b, pj.c - pk.c + eps);
-    });
+    }
     for (const r of pathsToRings(reg)) if (Math.abs(signedArea(r)) > 0.01) regions.push({ ring: r, plane: pj });
   });
   if (!planes.length) {

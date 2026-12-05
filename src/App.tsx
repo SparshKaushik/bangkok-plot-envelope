@@ -319,7 +319,7 @@ export function App() {
     w.__setPlot = (r: LngLat[]) => mapRef.current?.setPlot(r);
     w.__map = () => mapRef.current?.getMap();
   }, []);
-  if (import.meta.env.DEV) (window as unknown as Record<string, unknown>).__debug = { roadLL, auto, analysis, plot };
+  if (import.meta.env.DEV) (window as unknown as Record<string, unknown>).__debug = { roadLL, auto, analysis, plot, siteInput };
 
   const onPlotChange = useCallback((r: LngLat[] | null) => setRing(r), []);
 
