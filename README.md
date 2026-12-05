@@ -1,5 +1,9 @@
 # Plot Envelope · Bangkok
 
+**Live: https://bangkok-plot-envelope.pages.dev**
+
+![A plot on Sukhumvit Road near BTS Bearing: the mid-rise and high-rise envelopes and a tower-on-podium design among the surrounding buildings](public/og.jpg)
+
 Draw a plot on a 3D map of Bangkok, choose a building type, and see:
 
 - **the rules that apply**, with the clause each comes from,
