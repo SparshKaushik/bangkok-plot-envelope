@@ -83,7 +83,9 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
       const ys = ring.map((p) => p[1]);
       // keep the plot clear of the full-bleed HUD: top bar and bottom dock
       const padding =
-        map.getContainer().clientWidth >= 720 ? { left: 80, right: 80, top: 96, bottom: 155 } : { left: 32, right: 32, top: 84, bottom: 180 };
+        map.getContainer().clientWidth >= 720
+          ? { left: 80, right: 80, top: 96, bottom: 155 }
+          : { left: 32, right: 32, top: 84, bottom: 180 };
       map.fitBounds(
         [
           [Math.min(...xs), Math.min(...ys)],
@@ -163,10 +165,10 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
       setNetError(null);
       // Hide the basemap's flat OSM buildings; Overture replaces them.
       if (map.getLayer('building')) map.setLayoutProperty('building', 'visibility', 'none');
-      // Basemap fonts have no Thai glyphs (labels render as boxes), so show Latin names only.
+      // Basemap fonts have no Thai glyphs (labels render as boxes), so show English names only (name:latin falls back to Thai on some Bangkok sois).
       for (const l of map.getStyle().layers) {
         if (l.type === 'symbol' && map.getLayoutProperty(l.id, 'text-field') != null) {
-          map.setLayoutProperty(l.id, 'text-field', ['coalesce', ['get', 'name:en'], ['get', 'name_en'], ['get', 'name:latin'], '']);
+          map.setLayoutProperty(l.id, 'text-field', ['coalesce', ['get', 'name:en'], ['get', 'name_en'], '']);
         }
       }
       const firstSymbol = map.getStyle().layers.find((l: { type: string }) => l.type === 'symbol')?.id;

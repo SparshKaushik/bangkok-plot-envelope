@@ -11,14 +11,20 @@ export function ZoneHead({ zone }: { zone: ZoneLookup }) {
   return (
     <div className="zone-head">
       <span className="zone-chip" style={{ background: info?.colour ?? '#64748b' }}>
-        {zone.zone ?? '—'}
+        {zone.pending ? '…' : (zone.zone ?? '—')}
       </span>
       <div>
         <div className="zone-name">
-          {info ? info.nameEn : zone.zone ? 'Not a regulated zone class' : 'Outside the Bangkok land-use map'}
+          {zone.pending
+            ? 'Checking full Bangkok zoning map…'
+            : info
+              ? info.nameEn
+              : zone.zone
+                ? 'Not a regulated zone class'
+                : 'Outside the Bangkok land-use map'}
         </div>
         <div className="zone-sub" lang="th">
-          {info?.nameTh ?? ''} {zone.subzone ? `· block ${zone.subzone}` : ''}
+          {zone.pending ? 'Not in ย.7 · loading city layer' : `${info?.nameTh ?? ''} ${zone.subzone ? `· block ${zone.subzone}` : ''}`}
         </div>
       </div>
     </div>
@@ -42,7 +48,11 @@ export function ZoneNotice({ zone, onJump }: { zone: ZoneLookup; onJump(id: stri
     <section className="float-card glass notice-card" role="status" aria-live="polite">
       <ZoneHead zone={zone} />
       <p className="notice-text">
-        {zone.zone ? (
+        {zone.pending ? (
+          <>
+            <strong>Outside zone {SUPPORTED_ZONE}.</strong> Loading the full 2013 Bangkok land-use map to identify the exact zone here…
+          </>
+        ) : zone.zone ? (
           <>
             <strong>Outside the supported zone.</strong> This tool models zone {SUPPORTED_ZONE} only, so no envelope or designs are computed
             here.

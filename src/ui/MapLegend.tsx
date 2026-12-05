@@ -18,10 +18,10 @@ export function MapLegend({ hasPlot, envelopes, show, massing, type }: Props) {
     <div className="legend" aria-label="Map legend">
       <div className="legend-h">Context buildings</div>
       <div className="legend-item">
-        <i className="ml-sw" style={{ background: '#c9c4bb' }} /> Height mapped <small>OSM / Overture</small>
+        <i className="ml-sw" style={{ background: '#252d3f', borderColor: '#475569' }} /> Height mapped <small>OSM / Overture</small>
       </div>
       <div className="legend-item" title="No height or floor count in the source data: height is a default for the building's class">
-        <i className="ml-sw est" /> Height estimated <small>class default</small>
+        <i className="ml-sw est" style={{ background: '#1a1f2c', borderColor: '#475569' }} /> Height estimated <small>class default</small>
       </div>
       <div className="legend-h">Allowed envelopes</div>
       <div className={`legend-item${show.B && envelopes?.B.available ? '' : ' off'}`}>
@@ -33,21 +33,19 @@ export function MapLegend({ hasPlot, envelopes, show, massing, type }: Props) {
       <div className="legend-item">
         <i className="ml-sw line" style={{ background: '#38bdf8' }} /> Plot boundary
       </div>
-      <div className="legend-h">Concept massing</div>
+      <div className="legend-h">Concept massing & site</div>
       <div className={`legend-item${hasPlot && massing ? '' : ' off'}`}>
         <i className="ml-sw" style={{ background: MAIN_COLOR[type] }} /> {MAIN_LABEL[type]}
       </div>
       <div className={`legend-item${hasPlot && massing ? '' : ' off'}`}>
-        <i className="ml-sw" style={{ background: '#b9bec5' }} /> Parking
-      </div>
-      <div className={`legend-item${hasPlot && massing ? '' : ' off'}`}>
-        <i className="ml-sw" style={{ background: '#8d8577' }} /> Ground floor
+        <i className="ml-sw" style={{ background: '#1d3a2b', borderColor: '#2f6a45' }} /> Planted OSR
+        <i className="ml-sw" style={{ background: '#2b313c', borderColor: '#64748b', marginLeft: 10 }} /> 6 m fire road
       </div>
       <div className="legend-h">Plot edges</div>
       <div className="legend-item">
-        <i className="ml-sw line" style={{ background: '#e8590c' }} /> Road
-        <i className="ml-sw line" style={{ background: '#868e96', marginLeft: 10 }} /> Neighbour
-        <i className="ml-sw line" style={{ background: '#1c7ed6', marginLeft: 10 }} /> Water
+        <i className="ml-sw line" style={{ background: '#fb923c' }} /> Road
+        <i className="ml-sw line" style={{ background: '#94a3b8', marginLeft: 10 }} /> Neighbour
+        <i className="ml-sw line" style={{ background: '#38bdf8', marginLeft: 10 }} /> Water
       </div>
       <p className="legend-foot">
         Hover a building for its height source. Basemap © OpenFreeMap / OpenStreetMap; buildings © Overture Maps.

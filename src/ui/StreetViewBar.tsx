@@ -11,6 +11,7 @@ export function StreetViewBar(props: {
   edges: number[];
   edge: number;
   onEdge(i: number): void;
+  onGoogleAR?(): void;
   onExit(): void;
 }) {
   const { plot, rows, edges, edge } = props;
@@ -23,7 +24,7 @@ export function StreetViewBar(props: {
   return (
     <div className="sv-bar glass" role="toolbar" aria-label="Street view">
       <span className="sv-title">
-        <IconStreet /> Street view
+        <IconStreet /> 3D Street View
       </span>
       <div className="sv-angles" role="radiogroup" aria-label="View from edge">
         {edges.map((i) => (
@@ -38,8 +39,19 @@ export function StreetViewBar(props: {
           </button>
         ))}
       </div>
-      <a className="btn" href={googleStreetViewUrl(shot.eye, shot.heading)} target="_blank" rel="noopener noreferrer">
-        Google Street View <IconExternal />
+      {props.onGoogleAR && (
+        <button className="btn" onClick={props.onGoogleAR} title="Open Google Street View with 3D AR overlay">
+          Google AR
+        </button>
+      )}
+      <a
+        className="btn"
+        href={googleStreetViewUrl(shot.eye, shot.heading)}
+        target="_blank"
+        rel="noopener noreferrer"
+        title="Open in Google Maps"
+      >
+        Maps <IconExternal />
       </a>
       <button className="btn primary" onClick={props.onExit} title="Exit street view (Esc)">
         <IconClose size={14} /> Exit

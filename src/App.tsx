@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { MapView, type MapHandle } from './map/MapView';
 import { buildPlot, type PlotGeom } from './geo/plot';
 import type { LngLat } from './geo/local';
-import { EXAMPLE_SITES, SUPPORTED_ZONE, loadZones, lookupPlotZone, type ZoneLookup } from './data/zones';
+import { EXAMPLE_SITES, SUPPORTED_ZONE, loadZones, lookupPlotZone, onFullZonesReady, type ZoneLookup } from './data/zones';
 import { disposeGroup, outline } from './map/meshes';
 import { RulesCard } from './ui/RulesCard';
 import { AssumptionsCard } from './ui/AssumptionsCard';
@@ -43,6 +43,7 @@ import { fmt, useDismiss } from './ui/hooks';
 import { IconCheck, IconChevron, IconGear, IconPen, IconPin, IconRules, IconShare, IconStreet } from './ui/icons';
 
 const INITIAL = readUrlState();
+const GoogleStreetViewAR = lazy(() => import('./map/GoogleStreetViewAR').then((m) => ({ default: m.GoogleStreetViewAR })));
 
 const TYPES: { id: BuildingType; label: string; short: string; th: string }[] = [
   { id: 'condo', label: 'Condominium', short: 'Condo', th: 'อาคารอยู่อาศัยรวม' },
@@ -87,11 +88,14 @@ export function App() {
   const [modal, setModal] = useState<ModalId>(null);
   const [rulesTab, setRulesTab] = useState<'rules' | 'env'>('rules');
   const [street, setStreet] = useState<{ edge: number; saved: CameraState } | null>(null);
+  const [googleSV, setGoogleSV] = useState(false);
 
   useEffect(() => {
     loadZones().then(setZones, (e) => setZonesError(String(e)));
+    const unsubFull = onFullZonesReady((full) => setZones(full));
     loadStations().then(setStations, () => setStations(null));
     loadWidening().then(setWidening, () => setWidening(null));
+    return unsubFull;
   }, []);
 
   const plot: PlotGeom | null = useMemo(() => (ring && ring.length >= 3 ? buildPlot(ring) : null), [ring]);
@@ -319,7 +323,7 @@ export function App() {
       three.setOrigin(plot.frame.origin);
       group.add(outline(plot.xy, 0.3, PLOT_OUTLINE));
       if (envelopes && !drawing) {
-        if (showMassing && design?.floors.length) group.add(designObject(design, type));
+        if (showMassing && design?.floors.length) group.add(designObject(design, type, plot.xy));
         const massing = showMassing && !!design?.floors.length;
         const fade = (st: typeof ENV_STYLE.B, k: 'B' | 'C') => (massing ? { ...st, opacity: design!.regime === k ? 0.1 : 0.05 } : st);
         if (show.B && envelopes.B.available) group.add(envelopeObject(envelopes.B, fade(ENV_STYLE.B, 'B')));
@@ -404,15 +408,23 @@ export function App() {
     }
   };
 
-  // --- street view
+  // --- street view (Google Street View AR + zero-key 3D pedestrian fallback)
   const svEdges = useMemo(() => (plot ? streetEdges(plot, rows) : []), [plot, rows]);
+  const roadEdgeIndices = useMemo(() => rows.map((r, i) => (r.spec.kind === 'road' ? i : -1)).filter((i) => i >= 0), [rows]);
   const enterStreet = (edge = svEdges[0]) => {
     const map = mapRef.current?.getMap();
     if (!map || !plot || edge == null) return;
     closeAll();
+    setGoogleSV(false);
     const saved = street?.saved ?? saveCamera(map);
     flyStreet(map, plot, edge);
     setStreet({ edge, saved });
+  };
+  const openGoogleStreetView = () => {
+    if (!plot) return;
+    closeAll();
+    if (street) exitStreet();
+    setGoogleSV(true);
   };
   const streetRef = useRef(street);
   streetRef.current = street;
@@ -424,6 +436,7 @@ export function App() {
   }, []);
   // Leave street view if the plot goes away, is redrawn, or loses that edge.
   useEffect(() => {
+    if (!plot || drawing) setGoogleSV(false);
     if (!street) return;
     if (!plot || drawing || street.edge >= plot.edges.length) {
       const map = mapRef.current?.getMap();
@@ -434,6 +447,7 @@ export function App() {
 
   const startDrawing = () => {
     closeAll();
+    setGoogleSV(false);
     if (street) exitStreet();
     mapRef.current?.startDrawing();
   };
@@ -459,10 +473,10 @@ export function App() {
     if (p.x < 160 || p.x > w - 160 || p.y < 200 || p.y > h - 200) map.easeTo({ center: at, duration: 600 });
   };
 
-  // Esc closes the top-most layer: modal → popover → edge editor → street view. (Drawing handles its own Esc.)
+  // Esc closes the top-most layer: modal → popover → edge editor → street view. (Drawing and Google Street View AR handle their own Esc.)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || drawing) return;
+      if (e.key !== 'Escape' || drawing || googleSV) return;
       if (modal) setModal(null);
       else if (pop) setPop(null);
       else if (selectedEdge != null) setSelectedEdge(null);
@@ -472,7 +486,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [drawing, modal, pop, selectedEdge, street, exitStreet]);
+  }, [drawing, googleSV, modal, pop, selectedEdge, street, exitStreet]);
 
   // Popovers close on outside click (their trigger buttons count as inside).
   const siteRef = useRef<HTMLDivElement>(null);
@@ -674,11 +688,17 @@ export function App() {
             </div>
 
             <button
-              className={`pill tool${street ? ' on' : ''}`}
+              className={`pill tool${street || googleSV ? ' on' : ''}`}
               disabled={!plot || !ready}
-              aria-pressed={!!street}
-              title={street ? 'Exit street view (Esc)' : 'Street view from the facing road'}
-              onClick={() => (street ? exitStreet() : enterStreet())}
+              aria-pressed={!!street || googleSV}
+              title={
+                googleSV
+                  ? 'Close Street View (Esc)'
+                  : street
+                    ? 'Exit 3D street view (Esc)'
+                    : 'Street View with 3D building overlay (Google Street View AR + 3D fallback)'
+              }
+              onClick={() => (googleSV ? setGoogleSV(false) : street ? exitStreet() : openGoogleStreetView())}
             >
               <IconStreet />
               <span className="tool-label">Street</span>
@@ -730,7 +750,15 @@ export function App() {
 
           {/* Bottom: design dock, or street-view bar */}
           {street && plot ? (
-            <StreetViewBar plot={plot} rows={rows} edges={svEdges} edge={street.edge} onEdge={(i) => enterStreet(i)} onExit={exitStreet} />
+            <StreetViewBar
+              plot={plot}
+              rows={rows}
+              edges={svEdges}
+              edge={street.edge}
+              onEdge={(i) => enterStreet(i)}
+              onGoogleAR={openGoogleStreetView}
+              onExit={exitStreet}
+            />
           ) : (
             plot &&
             supported &&
@@ -861,6 +889,25 @@ export function App() {
         >
           <DesignBreakdown key={design.id} design={design} type={type} />
         </Modal>
+      )}
+      {googleSV && plot && (
+        <Suspense fallback={null}>
+          <GoogleStreetViewAR
+            plot={plot}
+            roadEdgeIndices={roadEdgeIndices}
+            designs={designs}
+            selectedDesign={Math.min(selDesign, Math.max(0, designs.length - 1))}
+            onSelectDesign={setSelDesign}
+            type={type}
+            envelopes={envelopes}
+            showEnvelopes={show}
+            onFallbackTo3D={() => {
+              setGoogleSV(false);
+              enterStreet();
+            }}
+            onClose={() => setGoogleSV(false)}
+          />
+        </Suspense>
       )}
     </div>
   );
