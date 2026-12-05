@@ -30,3 +30,29 @@ One line per technical decision, with the reason. Raw material for the write-up.
 - **Governing road for 2:1 (D6):** the public road nearest the building = smallest road setback; ties go to the narrower road (conservative). On a corner plot in regime C both setbacks are 6 m, so the narrower road governs unless the R1c toggle is on.
 - **Private soi edges** take max(R3 for their width, 3 m neighbour-land setback), because a private soi is someone else's land.
 - **Engine is pure TS with unit tests** (21 tests): R3 worked table, regime C setbacks, FAR bonus cap, condo/hotel/office gating incl. frontage length and continuity, R10 thresholds, B cap strictly < 10,000 m², 2:1 plane values, corner tie-break, no-frontage case, hotel parking scale, large-building parking, open-space max.
+
+## Block 3: envelope geometry kernel (2026-12-05)
+
+- **One kernel for footprint and height:** footprint = plot − ∪ round buffers of each edge (as an open path) by its setback (clipper2-ts `inflatePathsD`, precision 3 dp ≈ 1 mm, arc tolerance 5 cm), then a 2 m morphological opening to drop slivers nobody could build on.
+- **Height = lower envelope of planes:** every 2:1 plane is z = 2·(distance to the far road boundary) and so is linear; the footprint is split into regions by half-plane clipping, one plane per region. Volume is exact (area × height at region centroid), with no voxels or sampling.
+- **plate(z) = footprint ∩ {all planes ≥ z}**, the same half-plane clip, so the design generator and the 3D mesh read the same geometry.
+- **Regime B caps at 23 m** as a flat plane in the same lower envelope; regime C has no cap (the 2:1 plane and FAR bind).
+- **3D envelope mesh:** earcut-triangulated region tops + vertical walls along the outer boundary, translucent with crisp edges; B green, C purple, footprint dashed on the ground.
+- **Arc approximation:** the L-plot test accepts ±1.5 m² against the analytic 752 m², because round buffers are polygonised.
+
+## Block 4: concept designs (2026-12-05)
+
+- **Three generators, all reading the envelope plates:** mid-rise block (fills envelope B, deck ≤ 22.9 m), tower on podium (regime C; parking podium at 3.0 m floors, slender tower strip at the back of the plot ≤ 54 m long), EIA-light block (stays under 80 units / 4,000 m² usable; not offered for office).
+- **Every floor is clipped by the 2:1 plane at its top + 1.5 m parapet**, so stepped massing comes from the law, not a hand-picked setback.
+- **Parking is a fixed point:** required bays depend on units/GFA, which depend on how much floor parking takes; solved by iteration (≤ 8 rounds, converges in 2–3). Parking fills from the bottom and never goes into a tower.
+- **Area accounting reconciles by construction:** each floor stores main/parking/lobby areas; totals are sums of floors and unit tests assert floors → totals → FAR/OSR all agree.
+- **Lobby scales with the type:** hotel 30% of the ground floor (200–1,200 m²), others 12% (100–450 m²). A flat 35% made a 1,000 m² office have no office space.
+- **Partial top floors under 40% of a typical plate are dropped**, and caps (GFA, use gating, EIA) are taken off the top floors, not spread thin.
+- **Checks are independent of the generator:** setback compliance is re-tested as a polygon difference against the footprint; 2:1 is checked at every vertex of every floor top; R10/fire road/roof pad (10 × 10 m → inradius ≥ 5 m) for regime C.
+
+## Block 4b: fixes after first browser pass (2026-12-05)
+
+- **Road candidates refresh on map `idle`:** computed before tiles loaded they were empty and never retried. Now re-queried on every idle, applied only if the candidate set changed (keyed by source + first vertex + length), so there's no render loop.
+- **OSM fragments of one road are matched as one line:** vector tiles clip roads at tile seams, and a 50 m edge at a seam saw 2–4 vertex pieces none of which covered 2 of 3 samples (Sukhumvit at Bearing went undetected at zoom 17.6). Fragments are grouped by name + class.
+- **Shareable URL state:** plot, type, toggles, edge overrides and selected design go into `#s=` (base64url JSON, validated on load). Hash rather than query so static hosting needs no rewrites.
+- **Examples carry a real plot**, so one click shows a full result instead of an empty map.

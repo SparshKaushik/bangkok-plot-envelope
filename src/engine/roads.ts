@@ -96,8 +96,17 @@ export function matchEdge(a: XY, b: XY, outward: XY, roads: RoadLine[]): EdgeRoa
   if (len < 2) return null;
   // Sample the edge at 3 interior points; each must be near the road.
   const samples: XY[] = [0.25, 0.5, 0.75].map((t) => [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]);
+  // OSM lines come clipped at tile boundaries: group fragments of the same road so an edge spanning a
+  // tile seam still sees one continuous road.
+  const groups = new Map<string, { road: RoadLine; parts: XY[][] }>();
+  for (const r of roads) {
+    const key = r.source === 'osm' && r.name ? `osm|${r.name}|${r.cls}` : r.id;
+    const g = groups.get(key);
+    if (g) g.parts.push(r.coords);
+    else groups.set(key, { road: r, parts: [r.coords] });
+  }
   const cands: Candidate[] = [];
-  for (const road of roads) {
+  for (const { road, parts } of groups.values()) {
     const w = road.width ?? CLASS_DEFAULT_W[road.cls ?? ''] ?? 8;
     const tol = Math.min(w / 2 + 5, MAX_OFFSET);
     let ok = 0;
@@ -105,23 +114,26 @@ export function matchEdge(a: XY, b: XY, outward: XY, roads: RoadLine[]): EdgeRoa
     let angle = 90;
     for (const s of samples) {
       let best = Infinity;
-      let bestSeg = -1;
-      for (let i = 0; i + 1 < road.coords.length; i++) {
-        const { d } = segDist(s, road.coords[i], road.coords[i + 1]);
-        if (d < best) {
-          best = d;
-          bestSeg = i;
+      let p0: XY | null = null;
+      let p1: XY | null = null;
+      for (const c of parts) {
+        for (let i = 0; i + 1 < c.length; i++) {
+          const { d } = segDist(s, c[i], c[i + 1]);
+          if (d < best) {
+            best = d;
+            p0 = c[i];
+            p1 = c[i + 1];
+          }
         }
       }
-      if (bestSeg < 0 || best > tol) continue;
-      const p0 = road.coords[bestSeg];
-      const p1 = road.coords[bestSeg + 1];
+      if (!p0 || !p1 || best > tol) continue;
       const ang = angleBetween(a, b, p0, p1);
       if (ang > MAX_ANGLE) continue;
       // road must be on the outer side of the edge
       const proj = segDist(s, p0, p1);
-      const cx = p0[0] + Math.max(0, Math.min(1, proj.t)) * (p1[0] - p0[0]);
-      const cy = p0[1] + Math.max(0, Math.min(1, proj.t)) * (p1[1] - p0[1]);
+      const tt = Math.max(0, Math.min(1, proj.t));
+      const cx = p0[0] + tt * (p1[0] - p0[0]);
+      const cy = p0[1] + tt * (p1[1] - p0[1]);
       const side = (cx - s[0]) * outward[0] + (cy - s[1]) * outward[1];
       if (side < -1) continue;
       ok++;

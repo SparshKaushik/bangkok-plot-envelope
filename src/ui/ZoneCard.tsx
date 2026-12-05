@@ -42,7 +42,7 @@ export function ZoneCard({ zone, onJump }: { zone: ZoneLookup; onJump(id: string
           <div className="row">
             {EXAMPLE_SITES.map((s) => (
               <button key={s.id} className="btn small" onClick={() => onJump(s.id)}>
-                Jump to {s.label.split(',')[0]}
+                {s.short}
               </button>
             ))}
           </div>

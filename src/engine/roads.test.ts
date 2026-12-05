@@ -56,3 +56,13 @@ describe('station distance', () => {
     expect(ringToLineDistance(ring, [[5, -5], [5, 15]], false)).toBe(0);
   });
 });
+
+describe('tile-clipped OSM fragments', () => {
+  it('matches an edge whose road is split at a tile seam', () => {
+    const frag = (x0: number, x1: number, id: string): RoadLine => ({ id, name: 'Sukhumvit Road', source: 'osm', cls: 'trunk', coords: [[x0, -15], [x1, -15]] });
+    // seam at x = 12: neither fragment covers 2 of the 3 samples (10, 20, 30) on its own
+    const m = matchEdge(a, b, out, [frag(-50, 12, 'f1'), frag(12, 25, 'f2'), frag(25, 100, 'f3')]);
+    expect(m).not.toBeNull();
+    expect(m!.name).toBe('Sukhumvit Road');
+  });
+});

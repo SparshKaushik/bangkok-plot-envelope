@@ -21,6 +21,7 @@ export interface MapHandle {
   setPlot(ring: LngLat[]): void;
   clearPlot(): void;
   flyTo(center: LngLat, zoom?: number): void;
+  fitPlot(ring: LngLat[]): void;
   getMap(): MLMap | null;
   three(): ThreeLayer | null;
   edges(): EdgeOverlay | null;
@@ -49,6 +50,20 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
     setPlot: (ring) => drawRef.current?.setPlot(ring),
     clearPlot: () => drawRef.current?.clear(),
     flyTo: (center, zoom) => mapRef.current?.flyTo({ center, zoom: zoom ?? mapRef.current.getZoom(), pitch: 55, duration: 1600 }),
+    fitPlot: (ring) => {
+      const map = mapRef.current;
+      if (!map) return;
+      const xs = ring.map((p) => p[0]);
+      const ys = ring.map((p) => p[1]);
+      const wide = map.getContainer().clientWidth > 1100;
+      map.fitBounds(
+        [
+          [Math.min(...xs), Math.min(...ys)],
+          [Math.max(...xs), Math.max(...ys)],
+        ],
+        { padding: wide ? { left: 420, right: 440, top: 140, bottom: 140 } : 60, pitch: 58, bearing: map.getBearing(), maxZoom: 17.6, duration: 1400 },
+      );
+    },
     getMap: () => mapRef.current,
     three: () => threeRef.current,
     edges: () => edgesRef.current,

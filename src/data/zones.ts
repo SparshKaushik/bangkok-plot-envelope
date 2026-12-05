@@ -52,10 +52,11 @@ export const ZONES_2013: Record<string, ZoneInfo> = Object.fromEntries(
 export const SUPPORTED_ZONE = 'ย.7';
 
 /** Example plots inside ย.7 for the "jump to example" button (from research 01 §6.3). */
-export const EXAMPLE_SITES: { id: string; label: string; center: LngLat; zoom: number; plot?: LngLat[] }[] = [
+export const EXAMPLE_SITES: { id: string; label: string; short: string; center: LngLat; zoom: number; plot?: LngLat[] }[] = [
   {
     id: 'pridi',
     label: 'Pridi Banomyong (Sukhumvit 71), ย.7-17',
+    short: 'Pridi Banomyong · cap binds',
     center: [100.5963, 13.7252],
     zoom: 17,
     // ~44 m frontage on Pridi Banomyong (W 29.3 m), ~59 m deep
@@ -66,8 +67,34 @@ export const EXAMPLE_SITES: { id: string; label: string; center: LngLat; zoom: n
       [100.596022, 13.7254],
     ],
   },
-  { id: 'bearing', label: 'Sukhumvit near BTS Bearing, ย.7-28', center: [100.6017, 13.6625], zoom: 16.5 },
-  { id: 'ekkamai', label: 'Behind Soi Ekkamai, ย.7-16', center: [100.5939, 13.7355], zoom: 16.5 },
+  {
+    id: 'bearing',
+    label: 'Sukhumvit Rd near BTS Bearing, ย.7-28',
+    short: 'Sukhumvit @ BTS Bearing · tower',
+    center: [100.6023, 13.6637],
+    zoom: 17,
+    // 50 m frontage on Sukhumvit (trunk road), 70 m deep, ~250 m from BTS Bearing
+    plot: [
+      [100.602505, 13.663365],
+      [100.602678, 13.663784],
+      [100.602077, 13.664021],
+      [100.601904, 13.663601],
+    ],
+  },
+  {
+    id: 'ekkamai',
+    label: 'Pridi Banomyong north (Ekkamai side), ย.7-16',
+    short: 'Ekkamai side · small plot',
+    center: [100.5971, 13.7341],
+    zoom: 17.3,
+    // 36 m frontage, 45 m deep, west side of Pridi Banomyong
+    plot: [
+      [100.597277, 13.733878],
+      [100.597361, 13.734193],
+      [100.596958, 13.734295],
+      [100.596874, 13.73398],
+    ],
+  },
 ];
 
 type Ring = LngLat[];

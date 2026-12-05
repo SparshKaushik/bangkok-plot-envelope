@@ -31,6 +31,9 @@ import { DesignsCard } from './ui/DesignsCard';
 import { generateDesigns, type Design } from './engine/designs';
 import { designObject } from './map/designMesh';
 import { DEFAULT_TOGGLES, type BuildingType, type EdgeSpec, type Toggles } from './engine/types';
+import { readUrlState, writeUrlState } from './urlState';
+
+const INITIAL = readUrlState();
 
 const TYPES: { id: BuildingType; label: string; th: string }[] = [
   { id: 'condo', label: 'Condominium', th: 'อาคารอยู่อาศัยรวม' },
@@ -53,16 +56,17 @@ export function App() {
   const [ring, setRing] = useState<LngLat[] | null>(null);
   const [zones, setZones] = useState<Awaited<ReturnType<typeof loadZones>> | null>(null);
   const [zonesError, setZonesError] = useState<string | null>(null);
-  const [type, setType] = useState<BuildingType>('condo');
-  const [toggles, setToggles] = useState<Toggles>(DEFAULT_TOGGLES);
-  const [overrides, setOverrides] = useState<Record<number, Partial<EdgeSpec>>>({});
+  const [type, setType] = useState<BuildingType>(INITIAL.t ?? 'condo');
+  const [toggles, setToggles] = useState<Toggles>({ ...DEFAULT_TOGGLES, ...(INITIAL.g ?? {}) });
+  const [overrides, setOverrides] = useState<Record<number, Partial<EdgeSpec>>>(INITIAL.o ?? {});
+  const pendingOverrides = useRef<Record<number, Partial<EdgeSpec>> | null>(INITIAL.o ?? null);
   const [selectedEdge, setSelectedEdge] = useState<number | null>(null);
   const [roadLL, setRoadLL] = useState<RoadLineLL[]>([]);
   const [stations, setStations] = useState<Stations | null>(null);
   const [widening, setWidening] = useState<WideningFC | null>(null);
   const [tab, setTab] = useState<'rules' | 'assume'>('rules');
   const [show, setShow] = useState<{ B: boolean; C: boolean }>({ B: true, C: true });
-  const [selDesign, setSelDesign] = useState(0);
+  const [selDesign, setSelDesign] = useState(INITIAL.d ?? 0);
   const [showMassing, setShowMassing] = useState(true);
 
   useEffect(() => {
@@ -80,29 +84,52 @@ export function App() {
   // Reset per-edge overrides when the number of edges changes (indices no longer line up).
   const edgeCount = plot?.edges.length ?? 0;
   useEffect(() => {
-    setOverrides({});
+    if (pendingOverrides.current && edgeCount > 0) {
+      setOverrides(pendingOverrides.current);
+      pendingOverrides.current = null;
+    } else setOverrides({});
     setSelectedEdge(null);
   }, [edgeCount]);
 
-  // Road candidates: refetch when the plot moves by more than ~80 m (debounced).
-  const roadCenterRef = useRef<LngLat | null>(null);
+  // Road candidates (BMA register cells + OSM lines from loaded basemap tiles). Refreshed when the plot
+  // moves and whenever the map goes idle (tiles may finish loading after the plot is drawn).
+  const [tilesTick, setTilesTick] = useState(0);
   useEffect(() => {
-    if (!plot) return;
-    const c = plot.frame.origin;
-    const last = roadCenterRef.current;
-    if (last && Math.hypot((c[0] - last[0]) * 108000, (c[1] - last[1]) * 110600) < 80 && roadLL.length) return;
+    const map = mapRef.current?.getMap();
+    if (!map || !ready) return;
+    const onIdle = () => setTilesTick((t) => t + 1);
+    map.on('idle', onIdle);
+    return () => {
+      map.off('idle', onIdle);
+    };
+  }, [ready]);
+  const plotRef = useRef<PlotGeom | null>(null);
+  plotRef.current = plot;
+  const plotKey = plot ? `${plot.frame.origin[0].toFixed(4)},${plot.frame.origin[1].toFixed(4)}` : '';
+  useEffect(() => {
+    const pl = plotRef.current;
+    if (!pl) return;
+    let cancelled = false;
     const t = setTimeout(async () => {
-      roadCenterRef.current = c;
+      const map = mapRef.current?.getMap() ?? null;
+      let bma: Awaited<ReturnType<typeof loadBmaRoads>> = [];
       try {
-        const bma = await loadBmaRoads(c);
-        setRoadLL(roadCandidates(plot.frame, bma, mapRef.current?.getMap() ?? null));
+        bma = await loadBmaRoads(pl.frame.origin);
       } catch {
-        setRoadLL(roadCandidates(plot.frame, [], mapRef.current?.getMap() ?? null));
+        bma = [];
       }
+      if (cancelled) return;
+      const next = roadCandidates(pl.frame, bma, map);
+      setRoadLL((prev) => {
+        const key = (rs: RoadLineLL[]) => rs.map((r) => `${r.source}:${r.ll[0][0].toFixed(6)},${r.ll[0][1].toFixed(6)}:${r.ll.length}`).sort().join('|');
+        return key(prev) === key(next) ? prev : next;
+      });
     }, 150);
-    return () => clearTimeout(t);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [plot]);
+    return () => {
+      cancelled = true;
+      clearTimeout(t);
+    };
+  }, [plotKey, tilesTick]);
 
   // Auto-detected edge specs.
   const auto = useMemo(() => {
@@ -256,10 +283,36 @@ export function App() {
 
   const onPlotChange = useCallback((r: LngLat[] | null) => setRing(r), []);
 
+  const loadPlot = useCallback((r: LngLat[]) => {
+    mapRef.current?.setPlot(r);
+    mapRef.current?.fitPlot(r);
+  }, []);
+
+  // Restore a shared link once the map is ready.
+  useEffect(() => {
+    if (ready && INITIAL.p) loadPlot(INITIAL.p);
+  }, [ready, loadPlot]);
+
+  // Keep the URL in sync (debounced).
+  useEffect(() => {
+    const t = setTimeout(() => {
+      const g: Partial<Toggles> = {};
+      (Object.keys(toggles) as (keyof Toggles)[]).forEach((k) => {
+        if (toggles[k] !== DEFAULT_TOGGLES[k]) (g as Record<string, unknown>)[k] = toggles[k];
+      });
+      writeUrlState({ p: ring ?? undefined, t: type, o: overrides, g, d: selDesign });
+    }, 300);
+    return () => clearTimeout(t);
+  }, [ring, type, overrides, toggles, selDesign]);
+
   const jumpTo = (id: string) => {
     const s = EXAMPLE_SITES.find((x) => x.id === id)!;
-    mapRef.current?.clearPlot();
-    mapRef.current?.flyTo(s.center, s.zoom);
+    setOverrides({});
+    if (s.plot) loadPlot(s.plot);
+    else {
+      mapRef.current?.clearPlot();
+      mapRef.current?.flyTo(s.center, s.zoom);
+    }
   };
 
   const stationText = station ? `${station.name} ${fmt(station.distance)} m (${station.basis})` : stations ? 'none within 3 km' : 'loading…';
@@ -291,7 +344,19 @@ export function App() {
           <div className="card-title">
             <span className="step">1</span> Site
           </div>
-          {!plot && !drawing && <p className="muted">Draw your plot boundary on the map. Click each corner, then click the first point to close it.</p>}
+          {!plot && !drawing && (
+            <>
+              <p className="muted">Draw your plot boundary on the map: click each corner, then click the first point to close it.</p>
+              <div className="examples">
+                <span>Or open an example:</span>
+                {EXAMPLE_SITES.map((x) => (
+                  <button key={x.id} className="btn small" disabled={!ready} onClick={() => jumpTo(x.id)}>
+                    {x.short}
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
           {drawing && <p className="hint">Click to add corners · click the first point to finish · Esc to cancel</p>}
           {plot && (
             <div className="kpis">
