@@ -3,7 +3,7 @@ import { analyseSite } from './analysis';
 import { buildEnvelope } from './envelope';
 import { generateDesigns, type Design } from './designs';
 import { DEFAULT_TOGGLES, type BuildingType, type EdgeSpec, type SiteInput } from './types';
-import type { XY } from '../geo/local';
+import { signedArea, type XY } from '../geo/local';
 
 const road = (W: number): EdgeSpec => ({ kind: 'road', roadWidth: W, isPublic: true, roadName: 'Rd', roadKey: 'r' });
 const priv: EdgeSpec = { kind: 'private' };
@@ -158,5 +158,185 @@ describe('review regressions', () => {
     for (const d of designs.filter((x) => x.feasible)) expect(d.checks.find((c) => c.id === 'access')?.status).toBe('fail');
     const ok = run(rect(40, 50), [road(12), priv, priv, priv], 'condo', null).designs;
     for (const d of ok) expect(d.checks.find((c) => c.id === 'access')).toBeUndefined();
+  });
+});
+
+// ------------------------------------------------------------------------------------- typologies
+
+/** Plot area, signed (holes subtract). */
+const ringsArea = (rs: XY[][] | undefined) => (rs ?? []).reduce((s, r) => s + signedArea(r), 0);
+/** Front face (smallest distance into the plot from a road on y = 0) of a floor plate. */
+const front = (rs: XY[][]) => Math.min(...rs.flat().map((p) => p[1]));
+
+describe('courtyard mid-rise', () => {
+  it('a deep plot gets a U-shaped court: one ring per floor, no holes, solid ground floor', () => {
+    const { designs } = run(rect(60, 80), [road(30), priv, priv, priv], 'condo', 300);
+    const mid = designs.find((d) => d.id === 'midrise')!;
+    expect(mid.feasible).toBe(true);
+    expect(mid.tagline).toMatch(/courtyard/);
+    expect(mid.notes[0]).toMatch(/U-shaped courtyard open to the street/);
+    reconcile(mid);
+    expect(mid.totals!.deck).toBeLessThan(23);
+    expect(mid.totals!.grossAll).toBeLessThan(10000);
+    const [ground, ...upper] = mid.floors;
+    expect(upper.length).toBeGreaterThan(0);
+    for (const f of mid.floors) {
+      expect(f.rings.length, `level ${f.level}`).toBe(1); // a single simple outer ring, never a hole
+      expect(signedArea(f.rings[0])).toBeGreaterThan(0);
+      expect(Math.abs(signedArea(f.rings[0]) - f.area)).toBeLessThan(0.5);
+    }
+    // the court is carved out above the ground floor, and open toward the road (y = 0)
+    const court = ground.area - upper[0].area;
+    expect(court).toBeGreaterThan(300);
+    const mx = (Math.min(...ground.rings[0].map((p) => p[0])) + Math.max(...ground.rings[0].map((p) => p[0]))) / 2;
+    const inside = (pt: XY, r: XY[]) => {
+      let c = false;
+      for (let i = 0, j = r.length - 1; i < r.length; j = i++)
+        if (r[i][1] > pt[1] !== r[j][1] > pt[1] && pt[0] < ((r[j][0] - r[i][0]) * (pt[1] - r[i][1])) / (r[j][1] - r[i][1]) + r[i][0])
+          c = !c;
+      return c;
+    };
+    const frontY = front(ground.rings) + 1;
+    expect(inside([mx, frontY], ground.rings[0])).toBe(true);
+    expect(inside([mx, frontY], upper[0].rings[0])).toBe(false); // the court's mouth on the street side
+    // wings stay daylight-deep: the plate's back wing is still there
+    expect(inside([mx, Math.max(...ground.rings[0].map((p) => p[1])) - 5], upper[0].rings[0])).toBe(true);
+  });
+  it('the court never costs more than 20% of the solid block and keeps every check', () => {
+    for (const [plot, edges, type, st] of [
+      [rect(60, 80), [road(30), priv, priv, priv], 'condo', 300],
+      [rect(60, 60), [road(20), priv, priv, priv], 'hotel', 800],
+      [rect(50, 50), [road(30), priv, priv, priv], 'condo', null],
+      [rect(80, 50), [road(6), road(8), priv, priv], 'office', 100],
+    ] as [XY[], EdgeSpec[], BuildingType, number | null][]) {
+      const mid = run(plot, edges, type, st).designs[0];
+      expect(mid.tagline, `${type} ${plot[2]}`).toMatch(/courtyard/);
+      expect(mid.feasible).toBe(true);
+      expect(mid.checks.filter((c) => c.status === 'fail')).toEqual([]);
+      reconcile(mid);
+      // parking stays in the solid base under the court
+      const firstCourt = mid.floors.findIndex((f, i) => i > 0 && f.area < mid.floors[0].area - 100);
+      for (const f of mid.floors.slice(firstCourt)) expect(f.parkingArea).toBeLessThan(0.5);
+    }
+  });
+  it('small or narrow plots keep the stepped block', () => {
+    for (const plot of [rect(40, 50), rect(30, 40), rect(20, 80)]) {
+      const mid = run(plot, [road(12), priv, priv, priv], 'condo', null).designs[0];
+      expect(mid.tagline).toMatch(/^Stepped block/);
+      expect(mid.feasible).toBe(true);
+    }
+  });
+});
+
+describe('tower crown', () => {
+  it('≥ 16 tower floors: the top 3 step back ~3 m from the street and keep the roof pad', () => {
+    const { designs } = run(rect(60, 80), [road(30), priv, priv, priv], 'condo', 300);
+    const tower = designs.find((d) => d.id === 'tower')!;
+    expect(tower.feasible).toBe(true);
+    expect(tower.tagline).toMatch(/sky-terrace crown/);
+    expect(tower.notes.some((n) => /Crown: the top 3 floors step back 3\.0 m/.test(n))).toBe(true);
+    reconcile(tower);
+    const tf = tower.floors.filter((f) => f.part === 'tower');
+    expect(tf.length).toBeGreaterThanOrEqual(16);
+    const typical = tf[0];
+    const crown = tf.slice(-3);
+    for (const f of tf.slice(0, -3)) expect(Math.abs(front(f.rings) - front(typical.rings))).toBeLessThan(0.01);
+    for (const f of crown) {
+      expect(front(f.rings) - front(typical.rings)).toBeGreaterThan(2.49);
+      expect(front(f.rings) - front(typical.rings)).toBeLessThan(3.51);
+      expect(f.area).toBeLessThan(typical.area);
+      expect(f.rings.length).toBe(1);
+    }
+    expect(tower.checks.find((c) => c.id === 'roofpad')?.status).toBe('pass');
+    expect(tower.checks.find((c) => c.id === 'plane')?.status).toBe('pass');
+  });
+  it('10–15 tower floors: the top 2 step back', () => {
+    const tower = run(rect(40, 50), [road(12), priv, priv, priv], 'condo', null).designs.find((d) => d.id === 'tower')!;
+    const tf = tower.floors.filter((f) => f.part === 'tower');
+    expect(tf.length).toBeGreaterThanOrEqual(10);
+    expect(tf.length).toBeLessThan(16);
+    expect(tower.notes.some((n) => /Crown: the top 2 floors/.test(n))).toBe(true);
+    expect(front(tf[tf.length - 3].rings)).toBeCloseTo(front(tf[0].rings), 2);
+    expect(front(tf[tf.length - 2].rings) - front(tf[0].rings)).toBeGreaterThan(2.49);
+    expect(tower.feasible).toBe(true);
+    reconcile(tower);
+  });
+  it('short towers keep a plain top', () => {
+    const tower = run(rect(40, 50), [road(12), priv, priv, priv], 'hotel', null).designs.find((d) => d.id === 'tower')!;
+    const tf = tower.floors.filter((f) => f.part === 'tower');
+    expect(tf.length).toBeLessThan(10);
+    expect(tower.tagline).not.toMatch(/crown/);
+    expect(tower.notes.some((n) => n.startsWith('Crown'))).toBe(false);
+  });
+});
+
+describe('EIA-light terraces', () => {
+  it('≥ 4 main floors: the top two step back 3 m and 6 m from the street, still under both EIA triggers', () => {
+    const e = run(rect(30, 40), [road(12), priv, priv, priv], 'condo', null).designs.find((d) => d.id === 'eialight')!;
+    expect(e.feasible).toBe(true);
+    expect(e.tagline).toMatch(/terraced/);
+    reconcile(e);
+    expect(e.totals!.units).toBeLessThan(80);
+    expect(e.totals!.usable).toBeLessThan(4000);
+    const main = e.floors.filter((f) => f.level > 1);
+    expect(main.length).toBeGreaterThanOrEqual(4);
+    const [below, second, top] = main.slice(-3);
+    expect(front(second.rings) - front(below.rings)).toBeCloseTo(3, 1);
+    expect(front(top.rings) - front(below.rings)).toBeGreaterThan(5.9);
+    for (const f of e.floors) expect(f.rings.length).toBe(1);
+  });
+  it('3 main floors: only the top floor steps back', () => {
+    const e = run(rect(40, 50), [road(12), priv, priv, priv], 'condo', null).designs.find((d) => d.id === 'eialight')!;
+    expect(e.notes.at(-1)).toMatch(/The top floor steps back 3 m/);
+    expect(e.totals!.units).toBeLessThan(80);
+    expect(e.totals!.usable).toBeLessThan(4000);
+    reconcile(e);
+  });
+  it('2 main floors: no terraces', () => {
+    const e = run(rect(60, 80), [road(30), priv, priv, priv], 'condo', 300).designs.find((d) => d.id === 'eialight')!;
+    expect(e.tagline).not.toMatch(/terraced/);
+  });
+});
+
+describe('site rings', () => {
+  it('high-rise, paved fire road: ground + fire road + planted tile the plot, and planted matches the check', () => {
+    for (const [plot, W, type, st] of [
+      [rect(40, 50), 12, 'condo', null],
+      [rect(60, 80), 30, 'condo', 300],
+    ] as const) {
+      const tower = run(plot as XY[], [road(W), priv, priv, priv], type, st).designs.find((d) => d.id === 'tower')!;
+      const site = tower.site!;
+      expect(site.fireRoadRings?.length).toBeGreaterThan(0);
+      const fire = ringsArea(site.fireRoadRings);
+      const planted = ringsArea(site.plantedRings);
+      const plotA = (plot[2][0] as number) * (plot[2][1] as number);
+      expect(Math.abs(tower.totals!.footprint + fire + planted - plotA)).toBeLessThan(1);
+      // the fire road is ~6 m wide around the whole footprint, and holes are kept as clockwise rings
+      expect(site.fireRoadRings!.some((r) => signedArea(r) < 0)).toBe(true);
+      expect(site.plantedRings!.some((r) => signedArea(r) < 0)).toBe(true);
+      const required = 0.06 * tower.totals!.gfa * 0.5;
+      expect(planted + 0.5).toBeGreaterThanOrEqual(required);
+      const value = Number(
+        tower.checks
+          .find((c) => c.id === 'planted')!
+          .value.replace(/,/g, '')
+          .match(/[\d.]+/)![0],
+      );
+      expect(Math.abs(value - planted)).toBeLessThan(1);
+    }
+  });
+  it('mid-rise and grass-block fire road: everything but the footprint is planted', () => {
+    const plot = rect(60, 80);
+    const edges = [road(30), priv, priv, priv];
+    const mid = run(plot, edges, 'condo', 300).designs[0];
+    expect(mid.site!.fireRoadRings).toBeUndefined();
+    expect(Math.abs(ringsArea(mid.site!.plantedRings) - mid.totals!.openSpace)).toBeLessThan(0.5);
+    const grass = run(plot, edges, 'condo', 300, { ...DEFAULT_TOGGLES, fireRoadPlanted: true }).designs.find((d) => d.id === 'tower')!;
+    expect(grass.site!.fireRoadRings).toBeUndefined();
+    expect(Math.abs(ringsArea(grass.site!.plantedRings) - grass.totals!.openSpace)).toBeLessThan(0.5);
+  });
+  it('infeasible-before-checks designs carry no site rings', () => {
+    const { designs } = run(rect(30, 40), [road(8), priv, priv, priv], 'condo', null);
+    expect(designs[1].site).toBeUndefined();
   });
 });
