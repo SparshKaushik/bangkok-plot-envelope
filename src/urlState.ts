@@ -11,7 +11,10 @@ export interface UrlState {
 }
 
 function b64e(s: string) {
-  return btoa(unescape(encodeURIComponent(s))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return btoa(unescape(encodeURIComponent(s)))
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
 }
 function b64d(s: string) {
   return decodeURIComponent(escape(atob(s.replace(/-/g, '+').replace(/_/g, '/'))));
@@ -24,7 +27,14 @@ export function readUrlState(): UrlState {
     if (!s) return {};
     const st = JSON.parse(b64d(s)) as UrlState;
     // validate
-    if (st.p && (!Array.isArray(st.p) || st.p.length < 3 || st.p.length > 200 || st.p.some((c) => !Array.isArray(c) || c.length !== 2 || !c.every(Number.isFinite)))) delete st.p;
+    if (
+      st.p &&
+      (!Array.isArray(st.p) ||
+        st.p.length < 3 ||
+        st.p.length > 200 ||
+        st.p.some((c) => !Array.isArray(c) || c.length !== 2 || !c.every(Number.isFinite)))
+    )
+      delete st.p;
     if (st.t && !['condo', 'hotel', 'office'].includes(st.t)) delete st.t;
     return st;
   } catch {

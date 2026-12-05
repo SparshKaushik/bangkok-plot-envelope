@@ -119,7 +119,9 @@ function clipHalf(ps: PathsD, a: number, b: number, c: number): PathsD {
 }
 
 export function ringCentroid(ring: XY[]): XY {
-  let a = 0, cx = 0, cy = 0;
+  let a = 0,
+    cx = 0,
+    cy = 0;
   for (let i = 0; i < ring.length; i++) {
     const [x1, y1] = ring[i];
     const [x2, y2] = ring[(i + 1) % ring.length];

@@ -4,7 +4,7 @@ import type { Map as MLMap } from 'maplibre-gl';
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import { Protocol } from 'pmtiles';
 import 'maplibre-gl/dist/maplibre-gl.css';
-import { addOvertureBuildings } from './buildings';
+import { addOvertureBuildings, heightInfo } from './buildings';
 import { createPlotDraw, type PlotDraw } from './draw';
 import { ThreeLayer } from './threeLayer';
 import { EdgeOverlay } from './edgeOverlay';
@@ -13,6 +13,8 @@ import type { LngLat } from '../geo/local';
 maplibregl.setWorkerUrl(workerUrl);
 const protocol = new Protocol();
 maplibregl.addProtocol('pmtiles', protocol.tile);
+
+const escapeHtml = (t: string) => t.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
 const STYLE_URL = 'https://tiles.openfreemap.org/styles/positron';
 
@@ -42,6 +44,7 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
   const drawRef = useRef<PlotDraw | null>(null);
   const threeRef = useRef<ThreeLayer | null>(null);
   const edgesRef = useRef<EdgeOverlay | null>(null);
+  const drawingRef = useRef(false);
   const cb = useRef(props);
   cb.current = props;
 
@@ -55,13 +58,20 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
       if (!map) return;
       const xs = ring.map((p) => p[0]);
       const ys = ring.map((p) => p[1]);
-      const wide = map.getContainer().clientWidth > 1100;
+      const { clientWidth: w, clientHeight: h } = map.getContainer();
+      // keep the plot clear of the panels (layout breakpoints match styles.css)
+      const padding =
+        w >= 1180
+          ? { left: 420, right: 440, top: 140, bottom: 140 }
+          : w > 720
+            ? { left: 420, right: 70, top: 120, bottom: 120 }
+            : { left: 40, right: 40, top: 70, bottom: Math.round(h * 0.58) + 40 };
       map.fitBounds(
         [
           [Math.min(...xs), Math.min(...ys)],
           [Math.max(...xs), Math.max(...ys)],
         ],
-        { padding: wide ? { left: 420, right: 440, top: 140, bottom: 140 } : 60, pitch: 58, bearing: map.getBearing(), maxZoom: 17.6, duration: 1400 },
+        { padding, pitch: 58, bearing: map.getBearing(), maxZoom: 17.6, duration: 1400 },
       );
     },
     getMap: () => mapRef.current,
@@ -80,7 +90,7 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
       maxPitch: 80,
       canvasContextAttributes: { antialias: true },
       attributionControl: {
-        compact: false,
+        compact: window.innerWidth <= 720,
         customAttribution: [
           'Zoning: <a href="https://cpudgiapp.bangkok.go.th" target="_blank">BMA CPUD</a> (2013 Comprehensive Plan)',
           'Building heights partly estimated',
@@ -91,13 +101,22 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
     map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'bottom-right');
     map.addControl(new maplibregl.ScaleControl({ unit: 'metric' }), 'bottom-left');
 
+    // Compact attribution (phones) starts expanded over the map; start it collapsed.
+    map.once('load', () => map.getContainer().querySelector('.maplibregl-compact-show')?.classList.remove('maplibregl-compact-show'));
     map.on('style.load', () => {
       // Hide the basemap's flat OSM buildings; Overture replaces them.
       if (map.getLayer('building')) map.setLayoutProperty('building', 'visibility', 'none');
       // Basemap fonts have no Thai glyphs (labels render as boxes), so show Latin names only.
       for (const l of map.getStyle().layers) {
         if (l.type === 'symbol' && map.getLayoutProperty(l.id, 'text-field') != null) {
-          map.setLayoutProperty(l.id, 'text-field', ['coalesce', ['get', 'name:en'], ['get', 'name_en'], ['get', 'name:latin'], ['get', 'name_int'], '']);
+          map.setLayoutProperty(l.id, 'text-field', [
+            'coalesce',
+            ['get', 'name:en'],
+            ['get', 'name_en'],
+            ['get', 'name:latin'],
+            ['get', 'name_int'],
+            '',
+          ]);
         }
       }
       const firstSymbol = map.getStyle().layers.find((l: { type: string }) => l.type === 'symbol')?.id;
@@ -109,8 +128,38 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
       drawRef.current = createPlotDraw(
         map,
         (ring) => cb.current.onPlotChange(ring),
-        (d) => cb.current.onDrawingChange(d),
+        (d) => {
+          drawingRef.current = d;
+          if (d) hover.remove();
+          cb.current.onDrawingChange(d);
+        },
       );
+      // Hover a context building to see where its height comes from.
+      const hover = new maplibregl.Popup({ closeButton: false, closeOnClick: false, className: 'bldg-pop', offset: 12, maxWidth: '260px' });
+      let hoverId: unknown = null;
+      for (const layer of ['bldg-measured', 'bldg-estimated']) {
+        map.on('mousemove', layer, (e) => {
+          if (drawingRef.current || map.isMoving()) return;
+          const f = e.features?.[0];
+          if (!f) return;
+          if (f.properties.id !== hoverId) {
+            hoverId = f.properties.id;
+            const h = heightInfo(f.properties);
+            const name = f.properties['@name'] ? `<b>${escapeHtml(String(f.properties['@name']))}</b><br>` : '';
+            hover.setHTML(
+              `${name}<span class="hp-h">${h.estimated ? '≈ ' : ''}${h.height.toFixed(0)} m</span> ` +
+                `<span class="hp-tag ${h.estimated ? 'est' : 'map'}">${h.estimated ? 'estimated' : 'mapped'}</span>` +
+                `<div class="hp-b">${escapeHtml(h.basis)} · ${h.estimated ? 'footprint' : 'data'}: ${escapeHtml(h.source)}</div>`,
+            );
+          }
+          hover.setLngLat(e.lngLat).addTo(map);
+        });
+        map.on('mouseleave', layer, () => {
+          hoverId = null;
+          hover.remove();
+        });
+      }
+      map.on('movestart', () => hover.remove());
       cb.current.onReady?.();
     });
 

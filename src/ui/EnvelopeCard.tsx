@@ -15,7 +15,12 @@ export function EnvelopeCard(props: {
     return (
       <div className={`env ${k} ${e.available ? '' : 'na'}`}>
         <label className="env-head">
-          <input type="checkbox" checked={show[k] && e.available} disabled={!e.available} onChange={(ev) => props.onShow({ ...show, [k]: ev.target.checked })} />
+          <input
+            type="checkbox"
+            checked={show[k] && e.available}
+            disabled={!e.available}
+            onChange={(ev) => props.onShow({ ...show, [k]: ev.target.checked })}
+          />
           <span className={`env-sw ${k}`} />
           <span className="env-title">{title}</span>
           <span className="env-sub">{sub}</span>

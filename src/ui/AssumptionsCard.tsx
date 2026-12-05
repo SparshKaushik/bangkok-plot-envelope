@@ -3,7 +3,9 @@ import type { Toggles } from '../engine/types';
 export function AssumptionsCard({ t, onChange, stationText }: { t: Toggles; onChange(p: Partial<Toggles>): void; stationText: string }) {
   return (
     <div className="assume">
-      <p className="muted small">Where the law is unclear the tool uses the conservative reading. Each toggle names the clause it relaxes.</p>
+      <p className="muted small">
+        Where the law is unclear the tool uses the conservative reading. Each toggle names the clause it relaxes.
+      </p>
       <label className="field">
         <span>
           FAR bonus <em>ข้อ ๕๒ / ๕๕ / ๕๖ (cap ข้อ ๕๗)</em>

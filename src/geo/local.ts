@@ -79,7 +79,9 @@ export function pointInRing(pt: XY, ring: XY[]): boolean {
 
 /** Area centroid, or (for concave rings where it falls outside) a point guaranteed inside. */
 export function interiorPoint(ring: XY[]): XY {
-  let a = 0, cx = 0, cy = 0;
+  let a = 0,
+    cx = 0,
+    cy = 0;
   for (let i = 0; i < ring.length; i++) {
     const [x1, y1] = ring[i];
     const [x2, y2] = ring[(i + 1) % ring.length];

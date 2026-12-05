@@ -56,3 +56,11 @@ One line per technical decision, with the reason. Raw material for the write-up.
 - **OSM fragments of one road are matched as one line:** vector tiles clip roads at tile seams, and a 50 m edge at a seam saw 2–4 vertex pieces none of which covered 2 of 3 samples (Sukhumvit at Bearing went undetected at zoom 17.6). Fragments are grouped by name + class.
 - **Shareable URL state:** plot, type, toggles, edge overrides and selected design go into `#s=` (base64url JSON, validated on load). Hash rather than query so static hosting needs no rewrites.
 - **Examples carry a real plot**, so one click shows a full result instead of an empty map.
+
+## Block 5: polish (2026-12-05)
+
+- **Road refresh no longer waits for `idle`:** in a software-GL browser the map rendered 4 frames in 7 s and never went idle, so Sukhumvit was never picked up after a fly-in. Candidates now refresh on basemap `sourcedata` (tile loaded) and `moveend`, throttled to 400 ms; a "Detecting roads…" note shows until the basemap source reports loaded.
+- **One layout breakpoint at 1180 px:** wide screens get two side panels; narrower screens get a single panel with "Site & inputs" / "Envelope & designs" tabs; ≤ 720 px it becomes a bottom sheet (58% height) with the legend on top and compact attribution. `fitPlot` padding follows the same breakpoints.
+- **Floating map legend** for everything drawn: mapped vs estimated context heights, envelope B/C (only those shown), and massing colours by use.
+- **Building hover tooltip** shows the height, whether it is mapped or estimated, the basis ("default for class …") and the data source. The class-default table is defined once and drives both the style expression and the tooltip, so they can't drift.
+- **Prettier added** (print width 140, single quotes) and run over all TS/TSX in one formatting-only commit.

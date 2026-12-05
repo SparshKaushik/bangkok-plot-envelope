@@ -157,7 +157,8 @@ function program(p: Params, mainGross: number, lobby: number, height: number) {
 /** Max main-use gross allowed by caps (rooms, EIA-light). */
 function mainLimit(p: Params): number {
   let lim = p.mainCap;
-  if (p.type === 'hotel' && Number.isFinite(p.roomCap)) lim = Math.min(lim, ((p.roomCap + 0.999) * DESIGN.hotel.avgKey) / DESIGN.hotel.netToGross);
+  if (p.type === 'hotel' && Number.isFinite(p.roomCap))
+    lim = Math.min(lim, ((p.roomCap + 0.999) * DESIGN.hotel.avgKey) / DESIGN.hotel.netToGross);
   return lim;
 }
 
@@ -173,11 +174,12 @@ export function cutToArea(ps: PathsD, target: number, dir: XY): PathsD {
   if (target <= 0) return [];
   let vMin = Infinity;
   let vMax = -Infinity;
-  for (const path of ps) for (const q of path) {
-    const v = dir[0] * q.x + dir[1] * q.y;
-    vMin = Math.min(vMin, v);
-    vMax = Math.max(vMax, v);
-  }
+  for (const path of ps)
+    for (const q of path) {
+      const v = dir[0] * q.x + dir[1] * q.y;
+      vMin = Math.min(vMin, v);
+      vMax = Math.max(vMax, v);
+    }
   const n: XY = [dir[1], -dir[0]];
   let lo = vMin;
   let hi = vMax;
@@ -402,14 +404,25 @@ export function midRiseDesign(input: SiteInput, a: SiteAnalysis, env: Envelope, 
   if (!chosen.floors.length) return failed(variant, name, tagline, 'B', 'No floor fits under the envelope');
   void ok;
   const t = totalsOf(p, chosen.floors);
-  if (t.mainGross <= 0) return { ...failed(variant, name, tagline, 'B', 'Parking demand fills every floor; no room for the main use'), floors: chosen.floors, totals: t };
+  if (t.mainGross <= 0)
+    return {
+      ...failed(variant, name, tagline, 'B', 'Parking demand fills every floor; no room for the main use'),
+      floors: chosen.floors,
+      totals: t,
+    };
   const pkFloors = chosen.floors.filter((f) => f.use === 'parking').length;
   const notes = [
     `Ground floor: lobby + ${fmt(Math.floor(chosen.floors[0].parkingArea / CAR_AREA))} parking bays; ${pkFloors} parking floor${pkFloors === 1 ? '' : 's'} above. No basement, so the planted open space stays on natural ground.`,
     `Upper floors step back where the 2 : 1 plane cuts in (parapet ${PARAPET} m included).`,
   ];
   if (isEia) notes.unshift('Sized to stay under both EIA triggers; a developer trading size for a faster permit.');
-  return finish({ id: variant, name, tagline, regime: 'B', feasible: true, floors: chosen.floors, totals: t, checks: [], notes }, input, a, env, p);
+  return finish(
+    { id: variant, name, tagline, regime: 'B', feasible: true, floors: chosen.floors, totals: t, checks: [], notes },
+    input,
+    a,
+    env,
+    p,
+  );
 }
 
 export function towerDesign(input: SiteInput, a: SiteAnalysis, env: Envelope): Design {
@@ -436,11 +449,12 @@ export function towerDesign(input: SiteInput, a: SiteAnalysis, env: Envelope): D
     if (!strip.length) return [];
     let vMin = Infinity;
     let vMax = -Infinity;
-    for (const path of strip) for (const q of path) {
-      const v = t[0] * q.x + t[1] * q.y;
-      vMin = Math.min(vMin, v);
-      vMax = Math.max(vMax, v);
-    }
+    for (const path of strip)
+      for (const q of path) {
+        const v = t[0] * q.x + t[1] * q.y;
+        vMin = Math.min(vMin, v);
+        vMax = Math.max(vMax, v);
+      }
     const vc = (vMin + vMax) / 2;
     const half = Math.min(maxLen, vMax - vMin) / 2;
     return intersectD(strip, [rectUV(n, uMax - depth, uMax + 1, vc - half, vc + half)], FillRule.NonZero, PREC);
@@ -507,14 +521,22 @@ export function towerDesign(input: SiteInput, a: SiteAnalysis, env: Envelope): D
   const towerFloors = chosen.floors.filter((f) => f.part === 'tower');
   const lowNote =
     tt.deck < HIGH_RISE_H && tt.grossAll < EXTRA_LARGE_GFA
-      ? ['This scheme stays below 23 m and 10,000 m² because a cap binds first, so it pays the 6 m setbacks without needing them; the mid-rise block is the better fit here.']
+      ? [
+          'This scheme stays below 23 m and 10,000 m² because a cap binds first, so it pays the 6 m setbacks without needing them; the mid-rise block is the better fit here.',
+        ]
       : [];
   const notes = [
     ...lowNote,
     `Podium: ground lobby + ${chosen.pk} floor${chosen.pk === 1 ? '' : 's'} (parking first, the rest ${input.type === 'condo' ? 'units' : input.type === 'hotel' ? 'rooms' : 'offices'}); tower ${towerFloors.length} floors × ${fmt(towerFloors[0]?.area ?? 0)} m², ${depth} m deep, set at the back of the plot where the 2 : 1 plane is highest.`,
     'The 6 m clear band around the building doubles as the fire-engine road (must be paved and uncovered).',
   ];
-  return finish({ id: 'tower', name, tagline, regime: 'C', feasible: true, floors: chosen.floors, totals: tt, checks: [], notes }, input, a, env, p);
+  return finish(
+    { id: 'tower', name, tagline, regime: 'C', feasible: true, floors: chosen.floors, totals: tt, checks: [], notes },
+    input,
+    a,
+    env,
+    p,
+  );
 }
 
 // ------------------------------------------------------------------------------------------- checks
@@ -524,24 +546,73 @@ function finish(d: Design, input: SiteInput, a: SiteAnalysis, env: Envelope, p: 
   const checks: Check[] = [];
   const st = (ok: boolean): CheckStatus => (ok ? 'pass' : 'fail');
   const farMax = a.far;
-  checks.push({ id: 'far', label: 'Floor area ratio', value: `FAR ${fmt(t.far, 2)} (${fmt(t.gfa)} m²)`, limit: `≤ ${fmt(farMax, 2)} (${fmt(a.gfaFar)} m²)`, clause: 'ข้อ ๑๔(๑)', status: st(t.gfa <= a.gfaFar + 0.5) });
+  checks.push({
+    id: 'far',
+    label: 'Floor area ratio',
+    value: `FAR ${fmt(t.far, 2)} (${fmt(t.gfa)} m²)`,
+    limit: `≤ ${fmt(farMax, 2)} (${fmt(a.gfaFar)} m²)`,
+    clause: 'ข้อ ๑๔(๑)',
+    status: st(t.gfa <= a.gfaFar + 0.5),
+  });
 
   // use gating
   if (input.type === 'hotel') {
-    checks.push({ id: 'use', label: 'Hotel rooms (use gating)', value: `${t.units} rooms`, limit: Number.isFinite(a.use.roomCap) ? `≤ ${a.use.roomCap}` : 'no cap (eligible)', clause: 'ข้อ ๑๔ (๘), ๓๖, ๓๗', status: st(t.units <= a.use.roomCap) });
+    checks.push({
+      id: 'use',
+      label: 'Hotel rooms (use gating)',
+      value: `${t.units} rooms`,
+      limit: Number.isFinite(a.use.roomCap) ? `≤ ${a.use.roomCap}` : 'no cap (eligible)',
+      clause: 'ข้อ ๑๔ (๘), ๓๖, ๓๗',
+      status: st(t.units <= a.use.roomCap),
+    });
   } else {
-    checks.push({ id: 'use', label: input.type === 'condo' ? 'Condo size (use gating)' : 'Office size (use gating)', value: `${fmt(t.gfa)} m²`, limit: Number.isFinite(a.use.gfaCap) ? `≤ ${fmt(a.use.gfaCap)} m²` : 'no cap (eligible)', clause: input.type === 'condo' ? 'ข้อ ๑๔ (๑๑), ๓๖, ๓๗' : 'ข้อ ๑๔ (๑๓)', status: st(t.gfa <= a.use.gfaCap + 0.5) });
+    checks.push({
+      id: 'use',
+      label: input.type === 'condo' ? 'Condo size (use gating)' : 'Office size (use gating)',
+      value: `${fmt(t.gfa)} m²`,
+      limit: Number.isFinite(a.use.gfaCap) ? `≤ ${fmt(a.use.gfaCap)} m²` : 'no cap (eligible)',
+      clause: input.type === 'condo' ? 'ข้อ ๑๔ (๑๑), ๓๖, ๓๗' : 'ข้อ ๑๔ (๑๓)',
+      status: st(t.gfa <= a.use.gfaCap + 0.5),
+    });
   }
 
   // open space
   const osr = (ZONE_Y7.osrPct / 100) * t.gfa;
-  checks.push({ id: 'osr', label: 'Open space ratio (6% of GFA)', value: `${fmt(t.openSpace)} m² open`, limit: `≥ ${fmt(osr)} m²`, clause: 'ข้อ ๑๔(๒)', status: st(t.openSpace + 0.5 >= osr) });
-  checks.push({ id: 'planted', label: 'Planted, permeable half of OSR', value: `${fmt(osr / 2)} m² on natural ground`, limit: 'no basement below it', clause: 'ข้อ ๑๔(๒)', status: st(t.openSpace + 0.5 >= osr) });
+  checks.push({
+    id: 'osr',
+    label: 'Open space ratio (6% of GFA)',
+    value: `${fmt(t.openSpace)} m² open`,
+    limit: `≥ ${fmt(osr)} m²`,
+    clause: 'ข้อ ๑๔(๒)',
+    status: st(t.openSpace + 0.5 >= osr),
+  });
+  checks.push({
+    id: 'planted',
+    label: 'Planted, permeable half of OSR',
+    value: `${fmt(osr / 2)} m² on natural ground`,
+    limit: 'no basement below it',
+    clause: 'ข้อ ๑๔(๒)',
+    status: st(t.openSpace + 0.5 >= osr),
+  });
   const landShare = input.type === 'condo' ? 0.3 : 0.1;
-  checks.push({ id: 'land', label: `Open space ≥ ${landShare * 100}% of land`, value: `${fmt((t.openSpace / p.site) * 100, 1)}%`, limit: `≥ ${landShare * 100}% (${fmt(landShare * p.site)} m²)`, clause: 'BMA52 / MR33 ข้อ6 (R12)', status: st(t.openSpace + 0.5 >= landShare * p.site) });
+  checks.push({
+    id: 'land',
+    label: `Open space ≥ ${landShare * 100}% of land`,
+    value: `${fmt((t.openSpace / p.site) * 100, 1)}%`,
+    limit: `≥ ${landShare * 100}% (${fmt(landShare * p.site)} m²)`,
+    clause: 'BMA52 / MR33 ข้อ6 (R12)',
+    status: st(t.openSpace + 0.5 >= landShare * p.site),
+  });
   const largest = d.floors.reduce((m, f) => Math.max(m, f.area), 0);
   const floorShare = input.type === 'condo' ? 0.3 : 0.1;
-  checks.push({ id: 'floor-open', label: `Open space ≥ ${floorShare * 100}% of largest floor`, value: `${fmt(t.openSpace)} m²`, limit: `≥ ${fmt(floorShare * largest)} m²`, clause: 'MR55 ข้อ33 (R13)', status: st(t.openSpace + 0.5 >= floorShare * largest) });
+  checks.push({
+    id: 'floor-open',
+    label: `Open space ≥ ${floorShare * 100}% of largest floor`,
+    value: `${fmt(t.openSpace)} m²`,
+    limit: `≥ ${fmt(floorShare * largest)} m²`,
+    clause: 'MR55 ข้อ33 (R13)',
+    status: st(t.openSpace + 0.5 >= floorShare * largest),
+  });
 
   // setbacks: every floor inside the envelope footprint (independent check)
   const fp = ringsToPaths(env.footprint);
@@ -563,46 +634,141 @@ function finish(d: Design, input: SiteInput, a: SiteAnalysis, env: Envelope, p: 
   let worst = Infinity;
   for (const f of d.floors) for (const r of f.rings) for (const v of r) worst = Math.min(worst, heightAt(planes21, v) - (f.z1 + PARAPET));
   if (planes21.length) {
-    checks.push({ id: 'plane', label: '2 : 1 height plane', value: worst >= -0.01 ? `${fmt(worst, 1)} m clearance at the tightest point` : `${fmt(-worst, 1)} m above the plane`, limit: 'highest point (incl. parapet) under the plane', clause: 'BMA49 / MR55 ข้อ44 (R1)', status: st(worst >= -0.01) });
+    checks.push({
+      id: 'plane',
+      label: '2 : 1 height plane',
+      value: worst >= -0.01 ? `${fmt(worst, 1)} m clearance at the tightest point` : `${fmt(-worst, 1)} m above the plane`,
+      limit: 'highest point (incl. parapet) under the plane',
+      clause: 'BMA49 / MR55 ข้อ44 (R1)',
+      status: st(worst >= -0.01),
+    });
   }
 
   // regime thresholds
   if (d.regime === 'B') {
-    checks.push({ id: 'regime', label: 'Stays mid-rise', value: `deck ${fmt(t.deck, 2)} m · GFA ${fmt(t.grossAll)} m²`, limit: '< 23.00 m and < 10,000 m²', clause: 'MR33; BMA def. 102, 110', status: st(t.deck < HIGH_RISE_H && t.grossAll < EXTRA_LARGE_GFA) });
+    checks.push({
+      id: 'regime',
+      label: 'Stays mid-rise',
+      value: `deck ${fmt(t.deck, 2)} m · GFA ${fmt(t.grossAll)} m²`,
+      limit: '< 23.00 m and < 10,000 m²',
+      clause: 'MR33; BMA def. 102, 110',
+      status: st(t.deck < HIGH_RISE_H && t.grossAll < EXTRA_LARGE_GFA),
+    });
   } else {
-    checks.push({ id: 'r10', label: 'Frontage for high-rise', value: a.regimeC.reason, limit: '≥ 12 m on a public road ≥ 10 m (≥ 18 m road if > 30,000 m²)', clause: 'MR33 ข้อ2 (R10)', status: st(a.regimeC.available && (t.grossAll <= 30000 || a.regimeC.gfaCap === Infinity)) });
-    checks.push({ id: 'fireroad', label: '6 m fire road around the building', value: 'inside the 6 m clear band', limit: '≥ 6 m paved, uncovered', clause: 'MR33 ข้อ3 (R9)', status: st(sbMin >= 6) });
-    checks.push({ id: 'r11', label: 'High-rise FAR cap', value: `FAR ${fmt(t.far, 2)}`, limit: '≤ 10', clause: 'MR33 ข้อ5 (R11)', status: st(t.far <= 10) });
+    checks.push({
+      id: 'r10',
+      label: 'Frontage for high-rise',
+      value: a.regimeC.reason,
+      limit: '≥ 12 m on a public road ≥ 10 m (≥ 18 m road if > 30,000 m²)',
+      clause: 'MR33 ข้อ2 (R10)',
+      status: st(a.regimeC.available && (t.grossAll <= 30000 || a.regimeC.gfaCap === Infinity)),
+    });
+    checks.push({
+      id: 'fireroad',
+      label: '6 m fire road around the building',
+      value: 'inside the 6 m clear band',
+      limit: '≥ 6 m paved, uncovered',
+      clause: 'MR33 ข้อ3 (R9)',
+      status: st(sbMin >= 6),
+    });
+    checks.push({
+      id: 'r11',
+      label: 'High-rise FAR cap',
+      value: `FAR ${fmt(t.far, 2)}`,
+      limit: '≤ 10',
+      clause: 'MR33 ข้อ5 (R11)',
+      status: st(t.far <= 10),
+    });
     if (t.deck >= HIGH_RISE_H) {
       const top = d.floors[d.floors.length - 1];
       const r = inradius(ringsToPaths(top.rings));
-      checks.push({ id: 'roofpad', label: 'Roof clear area 10 × 10 m', value: `top plate ≈ ${fmt(2 * r, 1)} m clear width`, limit: '10 × 10 m', clause: 'MR33 ข้อ29 (R22)', status: st(r >= 5) });
+      checks.push({
+        id: 'roofpad',
+        label: 'Roof clear area 10 × 10 m',
+        value: `top plate ≈ ${fmt(2 * r, 1)} m clear width`,
+        limit: '10 × 10 m',
+        clause: 'MR33 ข้อ29 (R22)',
+        status: st(r >= 5),
+      });
     }
   }
 
   // parking
-  checks.push({ id: 'parking', label: 'Parking supplied', value: `${t.parkingSupplied} spaces`, limit: `≥ ${t.parkingRequired} (${t.parkingBasis})`, clause: 'BMA84–85 (R27)', status: st(t.parkingSupplied >= t.parkingRequired) });
+  checks.push({
+    id: 'parking',
+    label: 'Parking supplied',
+    value: `${t.parkingSupplied} spaces`,
+    limit: `≥ ${t.parkingRequired} (${t.parkingBasis})`,
+    clause: 'BMA84–85 (R27)',
+    status: st(t.parkingSupplied >= t.parkingRequired),
+  });
   const parkFloors = d.floors.filter((f) => f.use === 'parking');
   if (parkFloors.length) {
     const w = 2 * inradius(ringsToPaths(parkFloors[0].rings));
-    checks.push({ id: 'module', label: 'Parking floor fits a two-sided bay module', value: `≈ ${fmt(w, 1)} m clear width`, limit: `≥ ${PARKING_MODULE_WIDTH} m (5 + 6 + 5)`, clause: 'BMA86, 88 (R28–R29)', status: w >= PARKING_MODULE_WIDTH ? 'pass' : 'warn' });
+    checks.push({
+      id: 'module',
+      label: 'Parking floor fits a two-sided bay module',
+      value: `≈ ${fmt(w, 1)} m clear width`,
+      limit: `≥ ${PARKING_MODULE_WIDTH} m (5 + 6 + 5)`,
+      clause: 'BMA86, 88 (R28–R29)',
+      status: w >= PARKING_MODULE_WIDTH ? 'pass' : 'warn',
+    });
   }
   if (input.type === 'condo') {
-    checks.push({ id: 'unit', label: 'Unit size', value: `${DESIGN.condo.avgUnit} m² average`, limit: '≥ 20 m²', clause: 'MR55 ข้อ19 (R20)', status: 'pass' });
+    checks.push({
+      id: 'unit',
+      label: 'Unit size',
+      value: `${DESIGN.condo.avgUnit} m² average`,
+      limit: '≥ 20 m²',
+      clause: 'MR55 ข้อ19 (R20)',
+      status: 'pass',
+    });
   }
 
   // flags
   if (input.type !== 'office') {
     const eia = t.units >= EIA.units || t.usable >= EIA.usableArea;
     const near = !eia && (t.units >= EIA.units * 0.9 || t.usable >= EIA.usableArea * 0.9);
-    checks.push({ id: 'eia', label: 'EIA required?', value: `${t.units} ${input.type === 'hotel' ? 'rooms' : 'units'} · ${fmt(t.usable)} m² usable`, limit: `EIA if ≥ ${EIA.units} or ≥ ${fmt(EIA.usableArea)} m²`, clause: 'MNRE 2561 items 30–31 (R33)', status: eia ? 'warn' : near ? 'warn' : 'info' });
+    checks.push({
+      id: 'eia',
+      label: 'EIA required?',
+      value: `${t.units} ${input.type === 'hotel' ? 'rooms' : 'units'} · ${fmt(t.usable)} m² usable`,
+      limit: `EIA if ≥ ${EIA.units} or ≥ ${fmt(EIA.usableArea)} m²`,
+      clause: 'MNRE 2561 items 30–31 (R33)',
+      status: eia ? 'warn' : near ? 'warn' : 'info',
+    });
   } else if (t.deck >= HIGH_RISE_H || t.grossAll >= EXTRA_LARGE_GFA) {
-    checks.push({ id: 'eia', label: 'EIA (2025 notice)', value: 'high-rise or ≥ 10,000 m² office', limit: 'thresholds unverified', clause: 'MNRE (ฉบับที่ 2) 2568', status: 'warn' });
+    checks.push({
+      id: 'eia',
+      label: 'EIA (2025 notice)',
+      value: 'high-rise or ≥ 10,000 m² office',
+      limit: 'thresholds unverified',
+      clause: 'MNRE (ฉบับที่ 2) 2568',
+      status: 'warn',
+    });
   }
-  if (t.grossAll >= 2000) checks.push({ id: 'energy', label: 'Building Energy Code', value: `${fmt(t.grossAll)} m²`, limit: 'applies ≥ 2,000 m²', clause: 'Energy Conservation Act', status: 'info' });
+  if (t.grossAll >= 2000)
+    checks.push({
+      id: 'energy',
+      label: 'Building Energy Code',
+      value: `${fmt(t.grossAll)} m²`,
+      limit: 'applies ≥ 2,000 m²',
+      clause: 'Energy Conservation Act',
+      status: 'info',
+    });
 
   const feasible = checks.every((c) => c.status !== 'fail');
-  return { ...d, checks, feasible, reason: feasible ? undefined : checks.filter((c) => c.status === 'fail').map((c) => c.label).join(', ') };
+  return {
+    ...d,
+    checks,
+    feasible,
+    reason: feasible
+      ? undefined
+      : checks
+          .filter((c) => c.status === 'fail')
+          .map((c) => c.label)
+          .join(', '),
+  };
 }
 
 export function generateDesigns(input: SiteInput, a: SiteAnalysis, envB: Envelope, envC: Envelope): Design[] {

@@ -54,7 +54,10 @@ export const CLASS_DEFAULT_W: Record<string, number> = {
 const PUBLIC_BY_CLASS = new Set(['motorway', 'trunk', 'primary', 'secondary', 'tertiary']);
 
 /** Sanitise a BMA register width. Returns null when unusable. */
-export function sanitiseBmaWidth(w: number | null | undefined, surface: number | null | undefined): { width: number | null; suspect: boolean } {
+export function sanitiseBmaWidth(
+  w: number | null | undefined,
+  surface: number | null | undefined,
+): { width: number | null; suspect: boolean } {
   if (w == null || !Number.isFinite(w) || w < 3 || w > 80) return { width: null, suspect: false };
   if (surface != null && surface > 0 && w < surface) return { width: null, suspect: false }; // ROW narrower than carriageway: inconsistent
   return { width: w, suspect: false };
@@ -149,9 +152,10 @@ export function matchEdge(a: XY, b: XY, outward: XY, roads: RoadLine[]): EdgeRoa
   const best = cands[0];
   // Prefer a BMA width: if the best match is OSM, look for a parallel BMA line within tolerance.
   let widthRoad = best.road.source === 'bma' && best.road.width != null ? best.road : null;
-  if (!widthRoad) widthRoad = cands.find((c) => c.road.source === 'bma' && c.road.width != null && Math.abs(c.offset - best.offset) < 12)?.road ?? null;
+  if (!widthRoad)
+    widthRoad = cands.find((c) => c.road.source === 'bma' && c.road.width != null && Math.abs(c.offset - best.offset) < 12)?.road ?? null;
   const isBma = cands.some((c) => c.road.source === 'bma' && Math.abs(c.offset - best.offset) < 12);
-  const cls = best.road.source === 'osm' ? best.road.cls ?? 'minor' : (cands.find((c) => c.road.source === 'osm')?.road.cls ?? 'bma');
+  const cls = best.road.source === 'osm' ? (best.road.cls ?? 'minor') : (cands.find((c) => c.road.source === 'osm')?.road.cls ?? 'bma');
   const width = widthRoad?.width ?? CLASS_DEFAULT_W[cls] ?? 8;
   const near = (c: Candidate) => Math.abs(c.offset - best.offset) < 15;
   const osmName = cands.find((c) => c.road.source === 'osm' && c.road.name && near(c))?.road.name;

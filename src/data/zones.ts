@@ -61,8 +61,8 @@ export const EXAMPLE_SITES: { id: string; label: string; short: string; center: 
     zoom: 17,
     // ~44 m frontage on Pridi Banomyong (W 29.3 m), ~59 m deep
     plot: [
-      [100.596012, 13.7250],
-      [100.596562, 13.7250],
+      [100.596012, 13.725],
+      [100.596562, 13.725],
       [100.596572, 13.7254],
       [100.596022, 13.7254],
     ],
@@ -117,13 +117,17 @@ export function loadZones(): Promise<ZoneFeature[]> {
       fc.features.map((f) => {
         const g = f.geometry as GeoJSON.Polygon | GeoJSON.MultiPolygon;
         const polys = (g.type === 'Polygon' ? [g.coordinates] : g.coordinates) as Ring[][];
-        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-        for (const p of polys) for (const [x, y] of p[0]) {
-          if (x < minX) minX = x;
-          if (y < minY) minY = y;
-          if (x > maxX) maxX = x;
-          if (y > maxY) maxY = y;
-        }
+        let minX = Infinity,
+          minY = Infinity,
+          maxX = -Infinity,
+          maxY = -Infinity;
+        for (const p of polys)
+          for (const [x, y] of p[0]) {
+            if (x < minX) minX = x;
+            if (y < minY) minY = y;
+            if (x > maxX) maxX = x;
+            if (y > maxY) maxY = y;
+          }
         const props = f.properties as { zone: string; subzone: string };
         return { zone: props.zone, subzone: props.subzone, polys, bbox: [minX, minY, maxX, maxY] as [number, number, number, number] };
       }),
@@ -177,7 +181,7 @@ export function lookupPlotZone(zones: ZoneFeature[], ref: LngLat, ring: LngLat[]
     const key = g?.subzone ?? '(none)';
     if (key !== (f?.subzone ?? '(none)')) others.add(g ? g.subzone : 'no zone (road/river reserve)');
   }
-  const info = f ? ZONES_2013[f.zone] ?? null : null;
+  const info = f ? (ZONES_2013[f.zone] ?? null) : null;
   return {
     zone: f?.zone ?? null,
     subzone: f?.subzone ?? null,

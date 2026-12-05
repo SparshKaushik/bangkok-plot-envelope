@@ -31,8 +31,8 @@ export function ZoneCard({ zone, onJump }: { zone: ZoneLookup; onJump(id: string
 
       {!zone.supported && (
         <div className="notice">
-          <strong>Outside the supported zone.</strong> This tool models zone {SUPPORTED_ZONE} only, so no envelope or designs are
-          computed here.
+          <strong>Outside the supported zone.</strong> This tool models zone {SUPPORTED_ZONE} only, so no envelope or designs are computed
+          here.
           {info && info.far != null && (
             <div className="info-row">
               Informational, from the 2013 statute: FAR {info.far} · OSR {info.osr}%
@@ -51,8 +51,8 @@ export function ZoneCard({ zone, onJump }: { zone: ZoneLookup; onJump(id: string
 
       {zone.straddles.length > 0 && (
         <div className="warn">
-          The plot appears to cross a zone boundary ({zone.straddles.join(', ')}). Results use the zone at the plot's centre; check
-          the boundary with BMA.
+          The plot appears to cross a zone boundary ({zone.straddles.join(', ')}). Results use the zone at the plot's centre; check the
+          boundary with BMA.
         </div>
       )}
     </div>

@@ -11,39 +11,76 @@ export const FLOOR_HEIGHT = 3.3;
 const hasMeasured: ExpressionSpecification = ['any', ['has', 'height'], ['has', 'num_floors']];
 
 /** Class / subtype defaults for buildings with no height data (Bangkok-tuned, see build log). */
-const estimatedHeight: ExpressionSpecification = [
+const CLASS_DEFAULTS: [string[], number][] = [
+  [['house', 'detached', 'semidetached_house', 'bungalow', 'hut', 'shed', 'garage', 'garages', 'roof', 'carport'], 7],
+  [['terrace', 'shophouse'], 13],
+  [['apartments', 'residential', 'dormitory'], 26],
+  [['commercial', 'office', 'retail', 'hotel'], 20],
+  [['industrial', 'warehouse', 'factory'], 10],
+  [['school', 'university', 'college', 'hospital', 'civic', 'government', 'public'], 16],
+  [['temple', 'religious', 'monastery', 'church', 'mosque'], 12],
+];
+const SUBTYPE_DEFAULTS: [string, number][] = [
+  ['residential', 10],
+  ['commercial', 16],
+  ['industrial', 10],
+  ['education', 14],
+  ['medical', 18],
+];
+const UNKNOWN_DEFAULT = 8;
+
+const estimatedHeight = [
   'match',
   ['coalesce', ['get', 'class'], ''],
-  ['house', 'detached', 'semidetached_house', 'bungalow', 'hut', 'shed', 'garage', 'garages', 'roof', 'carport'], 7,
-  ['terrace', 'shophouse'], 13,
-  ['apartments', 'residential', 'dormitory'], 26,
-  ['commercial', 'office', 'retail', 'hotel'], 20,
-  ['industrial', 'warehouse', 'factory'], 10,
-  ['school', 'university', 'college', 'hospital', 'civic', 'government', 'public'], 16,
-  ['temple', 'religious', 'monastery', 'church', 'mosque'], 12,
-  [
-    'match',
-    ['coalesce', ['get', 'subtype'], ''],
-    'residential', 10,
-    'commercial', 16,
-    'industrial', 10,
-    'education', 14,
-    'medical', 18,
-    8,
-  ],
-];
+  ...CLASS_DEFAULTS.flatMap(([k, v]) => [k, v]),
+  ['match', ['coalesce', ['get', 'subtype'], ''], ...SUBTYPE_DEFAULTS.flatMap(([k, v]) => [k, v]), UNKNOWN_DEFAULT],
+] as unknown as ExpressionSpecification;
+
+export interface HeightInfo {
+  height: number;
+  estimated: boolean;
+  basis: string;
+  source: string;
+}
+
+/** Same chain as the style expression, for the hover tooltip. */
+export function heightInfo(p: Record<string, unknown>): HeightInfo {
+  let source = String(p['@geometry_source'] ?? 'unknown source');
+  try {
+    const srcs = JSON.parse(String(p.sources ?? '[]')) as { property?: string; dataset?: string }[];
+    const h = srcs.find((s) => /height|floors/.test(s.property ?? ''));
+    if (h?.dataset) source = h.dataset;
+  } catch {
+    /* keep geometry source */
+  }
+  if (p.height != null && Number.isFinite(Number(p.height)))
+    return { height: Number(p.height), estimated: false, basis: 'mapped height', source };
+  if (p.num_floors != null && Number.isFinite(Number(p.num_floors)))
+    return { height: Number(p.num_floors) * FLOOR_HEIGHT, estimated: false, basis: `${p.num_floors} floors × ${FLOOR_HEIGHT} m`, source };
+  const cls = String(p.class ?? '');
+  const sub = String(p.subtype ?? '');
+  const c = CLASS_DEFAULTS.find(([k]) => k.includes(cls));
+  if (c) return { height: c[1], estimated: true, basis: `default for class “${cls}”`, source };
+  const st = SUBTYPE_DEFAULTS.find(([k]) => k === sub);
+  if (st) return { height: st[1], estimated: true, basis: `default for “${sub}” buildings`, source };
+  return { height: UNKNOWN_DEFAULT, estimated: true, basis: 'no height data; generic default', source };
+}
 
 export const buildingHeight: ExpressionSpecification = [
   'case',
-  ['has', 'height'], ['to-number', ['get', 'height']],
-  ['has', 'num_floors'], ['*', ['to-number', ['get', 'num_floors']], FLOOR_HEIGHT],
+  ['has', 'height'],
+  ['to-number', ['get', 'height']],
+  ['has', 'num_floors'],
+  ['*', ['to-number', ['get', 'num_floors']], FLOOR_HEIGHT],
   estimatedHeight,
 ];
 
 const buildingBase: ExpressionSpecification = [
   'case',
-  ['has', 'min_height'], ['to-number', ['get', 'min_height']],
-  ['has', 'min_floor'], ['*', ['to-number', ['get', 'min_floor']], FLOOR_HEIGHT],
+  ['has', 'min_height'],
+  ['to-number', ['get', 'min_height']],
+  ['has', 'min_floor'],
+  ['*', ['to-number', ['get', 'min_floor']], FLOOR_HEIGHT],
   0,
 ];
 

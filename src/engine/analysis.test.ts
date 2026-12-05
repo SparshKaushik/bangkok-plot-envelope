@@ -10,7 +10,14 @@ const rect: XY[] = [
   [40, 50],
   [0, 50],
 ];
-const road = (W: number, extra: Partial<EdgeSpec> = {}): EdgeSpec => ({ kind: 'road', roadWidth: W, isPublic: true, roadName: 'Test Rd', roadKey: 'r1', ...extra });
+const road = (W: number, extra: Partial<EdgeSpec> = {}): EdgeSpec => ({
+  kind: 'road',
+  roadWidth: W,
+  isPublic: true,
+  roadName: 'Test Rd',
+  roadKey: 'r1',
+  ...extra,
+});
 const priv: EdgeSpec = { kind: 'private' };
 const site = (over: Partial<SiteInput> = {}): SiteInput => ({
   plot: rect,
@@ -58,10 +65,17 @@ describe('site analysis', () => {
     // ≥ 30 m road but frontage only 40 m ≥ 30 → eligible
     expect(analyseSite(site({ edges: [road(30), priv, priv, priv] })).use.eligible).toBe(true);
     // ≥ 30 m road with 20 m frontage → not eligible
-    const narrow: XY[] = [[0, 0], [20, 0], [20, 50], [0, 50]];
+    const narrow: XY[] = [
+      [0, 0],
+      [20, 0],
+      [20, 50],
+      [0, 50],
+    ];
     expect(analyseSite(site({ plot: narrow, edges: [road(30), priv, priv, priv] })).use.eligible).toBe(false);
     // continuity toggle off → road branch fails
-    expect(analyseSite(site({ edges: [road(30), priv, priv, priv], toggles: { ...DEFAULT_TOGGLES, roadConnects: false } })).use.eligible).toBe(false);
+    expect(
+      analyseSite(site({ edges: [road(30), priv, priv, priv], toggles: { ...DEFAULT_TOGGLES, roadConnects: false } })).use.eligible,
+    ).toBe(false);
     // private road never qualifies
     expect(analyseSite(site({ edges: [road(30, { isPublic: false }), priv, priv, priv] })).use.eligible).toBe(false);
     // station override
@@ -81,11 +95,21 @@ describe('site analysis', () => {
     const a = analyseSite(site({ edges: [road(12), priv, priv, priv] }));
     expect(a.regimeC.gfaCap).toBe(30000);
     expect(analyseSite(site({ edges: [road(18), priv, priv, priv] })).regimeC.gfaCap).toBe(Infinity);
-    const narrow: XY[] = [[0, 0], [10, 0], [10, 50], [0, 50]];
+    const narrow: XY[] = [
+      [0, 0],
+      [10, 0],
+      [10, 50],
+      [0, 50],
+    ];
     expect(analyseSite(site({ plot: narrow, edges: [road(20), priv, priv, priv] })).regimeC.available).toBe(false);
   });
   it('regime B cap stays strictly below 10,000 m²', () => {
-    const big: XY[] = [[0, 0], [100, 0], [100, 100], [0, 100]];
+    const big: XY[] = [
+      [0, 0],
+      [100, 0],
+      [100, 100],
+      [0, 100],
+    ];
     const a = analyseSite(site({ plot: big, stationDistance: 100 }));
     expect(a.gfaCap.B).toBeLessThan(10000);
     expect(a.gfaCap.C).toBeCloseTo(30000); // 12 m road → ≤ 30,000; FAR allows 50,000

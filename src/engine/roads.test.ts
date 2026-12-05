@@ -7,7 +7,17 @@ import type { XY } from '../geo/local';
 const a: XY = [0, 0];
 const b: XY = [40, 0];
 const out: XY = [0, -1];
-const line = (y: number, extra: Partial<RoadLine> = {}): RoadLine => ({ id: 'r', name: 'Road', source: 'bma', width: 12, coords: [[-50, y], [100, y]], ...extra });
+const line = (y: number, extra: Partial<RoadLine> = {}): RoadLine => ({
+  id: 'r',
+  name: 'Road',
+  source: 'bma',
+  width: 12,
+  coords: [
+    [-50, y],
+    [100, y],
+  ],
+  ...extra,
+});
 
 describe('frontage detection', () => {
   it('matches a parallel centreline at W/2 outside the edge', () => {
@@ -22,7 +32,20 @@ describe('frontage detection', () => {
   });
   it('rejects roads beyond tolerance, non-parallel roads, and roads on the inner side', () => {
     expect(matchEdge(a, b, out, [line(-30)])).toBeNull();
-    expect(matchEdge(a, b, out, [{ id: 'x', name: '', source: 'bma', width: 12, coords: [[20, -40], [20, 40]] }])).toBeNull();
+    expect(
+      matchEdge(a, b, out, [
+        {
+          id: 'x',
+          name: '',
+          source: 'bma',
+          width: 12,
+          coords: [
+            [20, -40],
+            [20, 40],
+          ],
+        },
+      ]),
+    ).toBeNull();
     expect(matchEdge(a, b, out, [line(8)])).toBeNull();
   });
   it('OSM-only match uses a class default and is not public for minor roads', () => {
@@ -34,7 +57,10 @@ describe('frontage detection', () => {
     expect(p!.isPublic).toBe(true);
   });
   it('takes the BMA width when an OSM line is the closer geometric match', () => {
-    const m = matchEdge(a, b, out, [line(-5, { source: 'osm', width: undefined, cls: 'secondary', name: '' }), line(-9, { id: 'bma', width: 18, name: 'BMA Rd' })]);
+    const m = matchEdge(a, b, out, [
+      line(-5, { source: 'osm', width: undefined, cls: 'secondary', name: '' }),
+      line(-9, { id: 'bma', width: 18, name: 'BMA Rd' }),
+    ]);
     expect(m!.width).toBe(18);
     expect(m!.widthSource).toBe('bma');
     expect(m!.name).toBe('BMA Rd');
@@ -48,18 +74,52 @@ describe('frontage detection', () => {
 });
 
 describe('station distance', () => {
-  const ring: XY[] = [[0, 0], [10, 0], [10, 10], [0, 10]];
+  const ring: XY[] = [
+    [0, 0],
+    [10, 0],
+    [10, 10],
+    [0, 10],
+  ];
   it('point and polygon distances', () => {
     expect(ringToPointDistance(ring, [5, 5])).toBe(0);
     expect(ringToPointDistance(ring, [13, 14])).toBeCloseTo(5);
-    expect(ringToLineDistance(ring, [[20, 0], [20, 10], [30, 10], [30, 0]], true)).toBeCloseTo(10);
-    expect(ringToLineDistance(ring, [[5, -5], [5, 15]], false)).toBe(0);
+    expect(
+      ringToLineDistance(
+        ring,
+        [
+          [20, 0],
+          [20, 10],
+          [30, 10],
+          [30, 0],
+        ],
+        true,
+      ),
+    ).toBeCloseTo(10);
+    expect(
+      ringToLineDistance(
+        ring,
+        [
+          [5, -5],
+          [5, 15],
+        ],
+        false,
+      ),
+    ).toBe(0);
   });
 });
 
 describe('tile-clipped OSM fragments', () => {
   it('matches an edge whose road is split at a tile seam', () => {
-    const frag = (x0: number, x1: number, id: string): RoadLine => ({ id, name: 'Sukhumvit Road', source: 'osm', cls: 'trunk', coords: [[x0, -15], [x1, -15]] });
+    const frag = (x0: number, x1: number, id: string): RoadLine => ({
+      id,
+      name: 'Sukhumvit Road',
+      source: 'osm',
+      cls: 'trunk',
+      coords: [
+        [x0, -15],
+        [x1, -15],
+      ],
+    });
     // seam at x = 12: neither fragment covers 2 of the 3 samples (10, 20, 30) on its own
     const m = matchEdge(a, b, out, [frag(-50, 12, 'f1'), frag(12, 25, 'f2'), frag(25, 100, 'f3')]);
     expect(m).not.toBeNull();

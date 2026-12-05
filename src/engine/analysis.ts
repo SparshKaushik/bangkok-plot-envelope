@@ -1,14 +1,7 @@
 // Site analysis: everything that follows from the plot, its edges, the zone and the building type,
 // before any geometry is generated. Pure and deterministic; unit-tested.
 import { signedArea, type XY } from '../geo/local';
-import {
-  EXTRA_LARGE_GFA,
-  FLOOR_OPEN_SPACE,
-  HR_SETBACK,
-  LAND_OPEN_SPACE,
-  ZONE_Y7,
-  EIA,
-} from './constants';
+import { EXTRA_LARGE_GFA, FLOOR_OPEN_SPACE, HR_SETBACK, LAND_OPEN_SPACE, ZONE_Y7, EIA } from './constants';
 import type { BuildingType, EdgeSpec, Regime, RuleLine, SiteInput } from './types';
 
 export interface RoadFrontage {
@@ -162,7 +155,14 @@ export function analyseSite(input: SiteInput): SiteAnalysis {
       g.width = Math.min(g.width, e.roadWidth ?? 6);
       g.isPublic = g.isPublic && !!e.isPublic;
     } else {
-      groups.set(key, { key, name: e.roadName || 'Unnamed road', width: e.roadWidth ?? 6, isPublic: !!e.isPublic, frontage: len, edges: [i] });
+      groups.set(key, {
+        key,
+        name: e.roadName || 'Unnamed road',
+        width: e.roadWidth ?? 6,
+        isPublic: !!e.isPublic,
+        frontage: len,
+        edges: [i],
+      });
     }
   });
   const roads = [...groups.values()].sort((p, q) => q.width - p.width);
@@ -170,11 +170,12 @@ export function analyseSite(input: SiteInput): SiteAnalysis {
 
   // --- station
   const stationKnown = toggles.station !== 'auto' || input.stationDistance != null;
-  const stationWithin500 = toggles.station === 'yes' || (toggles.station === 'auto' && input.stationDistance != null && input.stationDistance <= 500);
+  const stationWithin500 =
+    toggles.station === 'yes' || (toggles.station === 'auto' && input.stationDistance != null && input.stationDistance <= 500);
 
   // --- ข้อ ๓๖ road branch: road class ≥ minW, frontage ≥ minFront, continuous to another qualifying road
   const roadBranch = (minW: number, minFront: number) =>
-    toggles.roadConnects ? publicRoads.find((r) => r.width >= minW && r.frontage >= minFront) ?? null : null;
+    toggles.roadConnects ? (publicRoads.find((r) => r.width >= minW && r.frontage >= minFront) ?? null) : null;
 
   // --- use gating (ข้อ ๑๔)
   let use: UseGate;
@@ -277,7 +278,10 @@ export function analyseSite(input: SiteInput): SiteAnalysis {
     group: 'intensity',
     title: 'Floor area ratio',
     value: `FAR ≤ ${fmt(far, 2)} → GFA ≤ ${fmt(gfaFar)} m²`,
-    detail: bonus > 0 ? `Base 5.0 + ${fmt(bonus * 100)}% bonus (ข้อ ๕๒/๕๕/๕๖, needs commitments)` : 'Bonuses off (up to +20% via affordable housing, rainwater retention, green certification)',
+    detail:
+      bonus > 0
+        ? `Base 5.0 + ${fmt(bonus * 100)}% bonus (ข้อ ๕๒/๕๕/๕๖, needs commitments)`
+        : 'Bonuses off (up to +20% via affordable housing, rainwater retention, green certification)',
     clause: 'ผังเมืองรวม กทม. 2556 ข้อ ๑๔(๑); bonus cap ข้อ ๕๗',
     status: use.gfaCap < gfaFar ? 'applies' : 'binding',
   });
@@ -339,7 +343,12 @@ export function analyseSite(input: SiteInput): SiteAnalysis {
       group: 'setback',
       title: `Edge ${i + 1}: ${label}`,
       value: `B ${fmt(setbacks.B[i], 1)} m · C ${fmt(setbacks.C[i], 1)} m`,
-      clause: e.kind === 'road' ? 'BMA50 / MR55 ข้อ41 (R3); MR33 ข้อ4 (R8)' : e.kind === 'water' ? 'MR55 ข้อ42 (R5); MR33 ข้อ4' : 'BMA54 / MR55 ข้อ50 (R6); MR33 ข้อ4',
+      clause:
+        e.kind === 'road'
+          ? 'BMA50 / MR55 ข้อ41 (R3); MR33 ข้อ4 (R8)'
+          : e.kind === 'water'
+            ? 'MR55 ข้อ42 (R5); MR33 ข้อ4'
+            : 'BMA54 / MR55 ข้อ50 (R6); MR33 ข้อ4',
       status: 'applies',
     });
   });
@@ -350,7 +359,9 @@ export function analyseSite(input: SiteInput): SiteAnalysis {
     value: governing
       ? `From far side of ${governing.name} (W ${fmt(governing.width, 1)} m): H ≤ 2 × (W + x) → ${fmt(2 * (governing.width + roadSetbackR3(governing.width)), 1)} m at the B building line`
       : 'No public-road frontage on this plot: measured from a more distant public road; not limiting here',
-    detail: governing ? 'Includes parapet and rooftop plant (D10).' + (toggles.cornerRelaxation ? ' Corner relaxation on (R1c).' : '') : 'Front open space rules (R14/R15) apply to plots without public frontage.',
+    detail: governing
+      ? 'Includes parapet and rooftop plant (D10).' + (toggles.cornerRelaxation ? ' Corner relaxation on (R1c).' : '')
+      : 'Front open space rules (R14/R15) apply to plots without public frontage.',
     clause: 'BMA49 / MR55 ข้อ44 (R1)' + (toggles.cornerRelaxation ? '; ข้อ46 (R1c)' : ''),
     status: governing ? 'applies' : 'warn',
   });

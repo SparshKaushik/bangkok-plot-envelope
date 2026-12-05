@@ -7,7 +7,12 @@ import type { XY } from '../geo/local';
 
 const road = (W: number): EdgeSpec => ({ kind: 'road', roadWidth: W, isPublic: true, roadName: 'Rd', roadKey: 'r' });
 const priv: EdgeSpec = { kind: 'private' };
-const rect = (w: number, d: number): XY[] => [[0, 0], [w, 0], [w, d], [0, d]];
+const rect = (w: number, d: number): XY[] => [
+  [0, 0],
+  [w, 0],
+  [w, d],
+  [0, d],
+];
 
 function run(plot: XY[], edges: EdgeSpec[], type: BuildingType, station: number | null, toggles = DEFAULT_TOGGLES) {
   const input: SiteInput = { plot, edges, zone: 'ย.7', stationDistance: station, type, toggles: { ...toggles } };
@@ -88,7 +93,8 @@ describe('concept designs', () => {
   });
   it('excluding parking from GFA lets more main-use area in', () => {
     const base = run(rect(40, 50), [road(12), priv, priv, priv], 'condo', null).designs[1];
-    const ex = run(rect(40, 50), [road(12), priv, priv, priv], 'condo', null, { ...DEFAULT_TOGGLES, excludeParkingFromGfa: true }).designs[1];
+    const ex = run(rect(40, 50), [road(12), priv, priv, priv], 'condo', null, { ...DEFAULT_TOGGLES, excludeParkingFromGfa: true })
+      .designs[1];
     expect(ex.totals!.mainGross).toBeGreaterThan(base.totals!.mainGross);
   });
 });

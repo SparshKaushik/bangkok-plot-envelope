@@ -4,7 +4,12 @@ import { buildEnvelope, envelopePlate, heightAt, pathsArea, setbackFootprint } f
 import { DEFAULT_TOGGLES, type EdgeSpec, type SiteInput } from './types';
 import type { XY } from '../geo/local';
 
-const rect: XY[] = [[0, 0], [40, 0], [40, 50], [0, 50]];
+const rect: XY[] = [
+  [0, 0],
+  [40, 0],
+  [40, 50],
+  [0, 50],
+];
 const road = (W: number): EdgeSpec => ({ kind: 'road', roadWidth: W, isPublic: true, roadName: 'Rd', roadKey: 'r' });
 const priv: EdgeSpec = { kind: 'private' };
 const mk = (over: Partial<SiteInput> = {}): SiteInput => ({
@@ -53,14 +58,26 @@ describe('envelope kernel', () => {
     expect(pathsArea(envelopePlate(env, 20))).toBeCloseTo(34 * (47 - 4), 0);
   });
   it('concave L-shaped plot: reflex corner handled by true distance', () => {
-    const L: XY[] = [[0, 0], [40, 0], [40, 20], [20, 20], [20, 40], [0, 40]];
+    const L: XY[] = [
+      [0, 0],
+      [40, 0],
+      [40, 20],
+      [20, 20],
+      [20, 40],
+      [0, 40],
+    ];
     const fp = setbackFootprint(L, [6, 2, 2, 2, 2, 2]);
     const area = pathsArea(fp);
     // bottom arm 36 × 12 + vertical arm 16 × 20 (a 90° reflex corner is unaffected by rounding)
     expect(Math.abs(area - 752)).toBeLessThan(1.5); // arc approximation tolerance
   });
   it('setbacks that consume the plot give an unavailable envelope', () => {
-    const sliver: XY[] = [[0, 0], [40, 0], [40, 5], [0, 5]];
+    const sliver: XY[] = [
+      [0, 0],
+      [40, 0],
+      [40, 5],
+      [0, 5],
+    ];
     const input = mk({ plot: sliver });
     const env = buildEnvelope(input, analyseSite(input), 'B');
     expect(env.available).toBe(false);

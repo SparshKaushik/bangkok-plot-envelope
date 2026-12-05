@@ -8,7 +8,17 @@ const NET_LABEL: Record<BuildingType, string> = { condo: 'Saleable area (NSA)', 
 const UNIT_LABEL: Record<BuildingType, string> = { condo: 'units', hotel: 'keys', office: '' };
 const STATUS = { pass: '✓', fail: '✕', warn: '!', info: 'i' } as const;
 
-export function DesignsCard({ designs, type, selected, onSelect }: { designs: Design[]; type: BuildingType; selected: number; onSelect(i: number): void }) {
+export function DesignsCard({
+  designs,
+  type,
+  selected,
+  onSelect,
+}: {
+  designs: Design[];
+  type: BuildingType;
+  selected: number;
+  onSelect(i: number): void;
+}) {
   const [showFloors, setShowFloors] = useState(false);
   const d = designs[selected] ?? designs[0];
   if (!d) return null;
@@ -122,7 +132,9 @@ export function DesignsCard({ designs, type, selected, onSelect }: { designs: De
                       {fmt(f.z0, 1)}–{fmt(f.z1, 1)}
                     </td>
                     <td>
-                      {[f.mainArea > 1 && MAIN_LABEL[type].toLowerCase(), f.parkingArea > 1 && 'parking', f.lobbyArea > 1 && 'lobby'].filter(Boolean).join(' + ')}
+                      {[f.mainArea > 1 && MAIN_LABEL[type].toLowerCase(), f.parkingArea > 1 && 'parking', f.lobbyArea > 1 && 'lobby']
+                        .filter(Boolean)
+                        .join(' + ')}
                       {f.part === 'tower' ? ' · tower' : f.part === 'podium' ? ' · podium' : ''}
                     </td>
                     <td>{fmt(f.area)}</td>

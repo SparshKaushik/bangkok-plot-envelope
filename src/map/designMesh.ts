@@ -61,7 +61,10 @@ export function designObject(d: Design, type: BuildingType): THREE.Group {
   const mesh = new THREE.Mesh(g, new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide }));
   mesh.renderOrder = 1;
   group.add(mesh);
-  const lines = new THREE.LineSegments(new THREE.EdgesGeometry(g, 30), new THREE.LineBasicMaterial({ color: 0x5c5f66, transparent: true, opacity: 0.55 }));
+  const lines = new THREE.LineSegments(
+    new THREE.EdgesGeometry(g, 30),
+    new THREE.LineBasicMaterial({ color: 0x5c5f66, transparent: true, opacity: 0.55 }),
+  );
   group.add(lines);
   return group;
 }

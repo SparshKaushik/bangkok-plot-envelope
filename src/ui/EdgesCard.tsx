@@ -109,7 +109,11 @@ export function EdgesCard(props: {
                       />
                     </label>
                     <label className="check">
-                      <input type="checkbox" checked={!!s.largeWater} onChange={(ev) => props.onChange(i, { largeWater: ev.target.checked })} />
+                      <input
+                        type="checkbox"
+                        checked={!!s.largeWater}
+                        onChange={(ev) => props.onChange(i, { largeWater: ev.target.checked })}
+                      />
                       Lake, large pond or sea (12 m setback)
                     </label>
                   </>

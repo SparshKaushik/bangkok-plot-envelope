@@ -15,7 +15,10 @@ const COLORS = { road: '#e8590c', private: '#868e96', water: '#1c7ed6' };
 
 export class EdgeOverlay {
   private markers: Marker[] = [];
-  constructor(private map: MLMap, private onSelect: (i: number) => void) {
+  constructor(
+    private map: MLMap,
+    private onSelect: (i: number) => void,
+  ) {
     map.addSource('plot-edges', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
     map.addLayer({
       id: 'plot-edges-line',

@@ -5,7 +5,7 @@ import { sanitiseBmaWidth, type RoadLine } from '../engine/roads';
 import { ringToLineDistance, ringToPointDistance } from '../engine/geom';
 
 const base = import.meta.env.BASE_URL;
-const getJson = <T,>(p: string): Promise<T> =>
+const getJson = <T>(p: string): Promise<T> =>
   fetch(`${base}${p}`).then((r) => {
     if (!r.ok) throw new Error(`${p}: ${r.status}`);
     return r.json() as Promise<T>;
@@ -28,7 +28,8 @@ export async function loadBmaRoads(center: LngLat, radiusDeg = 0.004): Promise<B
   const have = new Set(idx.cells);
   const keys = new Set<string>();
   for (const dx of [-radiusDeg, 0, radiusDeg])
-    for (const dy of [-radiusDeg, 0, radiusDeg]) keys.add(`${Math.floor((center[0] + dx) / idx.cell)}_${Math.floor((center[1] + dy) / idx.cell)}`);
+    for (const dy of [-radiusDeg, 0, radiusDeg])
+      keys.add(`${Math.floor((center[0] + dx) / idx.cell)}_${Math.floor((center[1] + dy) / idx.cell)}`);
   const lists = await Promise.all(
     [...keys]
       .filter((k) => have.has(k))
@@ -39,10 +40,12 @@ export async function loadBmaRoads(center: LngLat, radiusDeg = 0.004): Promise<B
   );
   const seen = new Set<string>();
   const out: BmaRoad[] = [];
-  for (const l of lists) for (const r of l) if (!seen.has(r.id + r.c[0].join())) {
-    seen.add(r.id + r.c[0].join());
-    out.push(r);
-  }
+  for (const l of lists)
+    for (const r of l)
+      if (!seen.has(r.id + r.c[0].join())) {
+        seen.add(r.id + r.c[0].join());
+        out.push(r);
+      }
   return out;
 }
 
@@ -70,7 +73,19 @@ function nearOrigin(c: XY[], r: number): boolean {
   return false;
 }
 
-const VEHICULAR = new Set(['motorway', 'trunk', 'primary', 'secondary', 'tertiary', 'minor', 'service', 'residential', 'unclassified', 'track', 'busway']);
+const VEHICULAR = new Set([
+  'motorway',
+  'trunk',
+  'primary',
+  'secondary',
+  'tertiary',
+  'minor',
+  'service',
+  'residential',
+  'unclassified',
+  'track',
+  'busway',
+]);
 
 export type RoadLineLL = Omit<RoadLine, 'coords'> & { ll: LngLat[] };
 
@@ -153,7 +168,8 @@ export function wideningHits(frame: LocalFrame, ringXY: XY[], fc: WideningFC) {
   for (const f of fc.features) {
     const c = f.geometry.coordinates.map(frame.toXY);
     if (!c.some(([x, y]) => Math.abs(x) < 1500 && Math.abs(y) < 1500)) continue;
-    if (ringToLineDistance(ringXY, c, false) < Math.max(1, (f.properties.w ?? 0) / 2)) hits.push({ name: f.properties.name, width: f.properties.w });
+    if (ringToLineDistance(ringXY, c, false) < Math.max(1, (f.properties.w ?? 0) / 2))
+      hits.push({ name: f.properties.name, width: f.properties.w });
   }
   return hits;
 }

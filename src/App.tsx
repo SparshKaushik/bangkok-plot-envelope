@@ -32,6 +32,8 @@ import { generateDesigns, type Design } from './engine/designs';
 import { designObject } from './map/designMesh';
 import { DEFAULT_TOGGLES, type BuildingType, type EdgeSpec, type Toggles } from './engine/types';
 import { readUrlState, writeUrlState } from './urlState';
+import { useMedia } from './ui/useMedia';
+import { MapLegend } from './ui/MapLegend';
 
 const INITIAL = readUrlState();
 
@@ -68,6 +70,12 @@ export function App() {
   const [show, setShow] = useState<{ B: boolean; C: boolean }>({ B: true, C: true });
   const [selDesign, setSelDesign] = useState(INITIAL.d ?? 0);
   const [showMassing, setShowMassing] = useState(true);
+  const narrow = useMedia('(max-width: 1179px)');
+  const [view, setView] = useState<'setup' | 'results'>('setup');
+  const sheetRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (sheetRef.current) sheetRef.current.scrollTop = 0;
+  }, [view]);
 
   useEffect(() => {
     loadZones().then(setZones, (e) => setZonesError(String(e)));
@@ -76,10 +84,7 @@ export function App() {
   }, []);
 
   const plot: PlotGeom | null = useMemo(() => (ring && ring.length >= 3 ? buildPlot(ring) : null), [ring]);
-  const zone: ZoneLookup | null = useMemo(
-    () => (plot && zones ? lookupPlotZone(zones, plot.ref, plot.ringLngLat) : null),
-    [plot, zones],
-  );
+  const zone: ZoneLookup | null = useMemo(() => (plot && zones ? lookupPlotZone(zones, plot.ref, plot.ringLngLat) : null), [plot, zones]);
 
   // Reset per-edge overrides when the number of edges changes (indices no longer line up).
   const edgeCount = plot?.edges.length ?? 0;
@@ -92,15 +97,26 @@ export function App() {
   }, [edgeCount]);
 
   // Road candidates (BMA register cells + OSM lines from loaded basemap tiles). Refreshed when the plot
-  // moves and whenever the map goes idle (tiles may finish loading after the plot is drawn).
+  // moves and whenever basemap tiles arrive (they may load after the plot is drawn). Not tied to 'idle':
+  // on a slow GPU the map can take seconds to go idle.
   const [tilesTick, setTilesTick] = useState(0);
+  const [roadsPending, setRoadsPending] = useState(true);
   useEffect(() => {
     const map = mapRef.current?.getMap();
     if (!map || !ready) return;
-    const onIdle = () => setTilesTick((t) => t + 1);
-    map.on('idle', onIdle);
+    let timer = 0;
+    const bump = () => {
+      if (!timer) timer = window.setTimeout(() => ((timer = 0), setTilesTick((t) => t + 1)), 400);
+    };
+    const onData = (e: { sourceId?: string; tile?: unknown; isSourceLoaded?: boolean }) => {
+      if (e.sourceId === 'openmaptiles' && (e.tile || e.isSourceLoaded)) bump();
+    };
+    map.on('sourcedata', onData);
+    map.on('moveend', bump);
     return () => {
-      map.off('idle', onIdle);
+      clearTimeout(timer);
+      map.off('sourcedata', onData);
+      map.off('moveend', bump);
     };
   }, [ready]);
   const plotRef = useRef<PlotGeom | null>(null);
@@ -120,8 +136,13 @@ export function App() {
       }
       if (cancelled) return;
       const next = roadCandidates(pl.frame, bma, map);
+      setRoadsPending(!!map && !map.isSourceLoaded('openmaptiles'));
       setRoadLL((prev) => {
-        const key = (rs: RoadLineLL[]) => rs.map((r) => `${r.source}:${r.ll[0][0].toFixed(6)},${r.ll[0][1].toFixed(6)}:${r.ll.length}`).sort().join('|');
+        const key = (rs: RoadLineLL[]) =>
+          rs
+            .map((r) => `${r.source}:${r.ll[0][0].toFixed(6)},${r.ll[0][1].toFixed(6)}:${r.ll.length}`)
+            .sort()
+            .join('|');
         return key(prev) === key(next) ? prev : next;
       });
     }, 150);
@@ -139,7 +160,14 @@ export function App() {
       const m = matchEdge(e.a, e.b, e.normal, roads);
       if (!m) return { spec: { kind: 'private' } as EdgeSpec, widthSource: null, suspect: false };
       return {
-        spec: { kind: 'road', roadWidth: m.width, roadName: m.name || undefined, isPublic: m.isPublic, roadKey: m.key, roadNameTh: m.nameTh } as EdgeSpec,
+        spec: {
+          kind: 'road',
+          roadWidth: m.width,
+          roadName: m.name || undefined,
+          isPublic: m.isPublic,
+          roadKey: m.key,
+          roadNameTh: m.nameTh,
+        } as EdgeSpec,
         widthSource: m.widthSource,
         suspect: m.suspect,
       };
@@ -158,12 +186,20 @@ export function App() {
           spec.roadKey = spec.roadName || spec.roadKey || `edge-${i}`;
         }
         if (spec.kind === 'water') spec.waterWidth ??= 5;
-        return { spec, widthSource: o.roadWidth != null ? 'user' : spec.kind === 'road' ? a.widthSource ?? 'user' : null, suspect: a.suspect, auto: false };
+        return {
+          spec,
+          widthSource: o.roadWidth != null ? 'user' : spec.kind === 'road' ? (a.widthSource ?? 'user') : null,
+          suspect: a.suspect,
+          auto: false,
+        };
       }),
     [auto, overrides],
   );
 
-  const station: StationHit | null = useMemo(() => (plot && stations ? nearestStation(plot.frame, plot.xy, stations) : null), [plot, stations]);
+  const station: StationHit | null = useMemo(
+    () => (plot && stations ? nearestStation(plot.frame, plot.xy, stations) : null),
+    [plot, stations],
+  );
   const wHits = useMemo(() => (plot && widening ? wideningHits(plot.frame, plot.xy, widening) : []), [plot, widening]);
 
   const analysis = useMemo(() => {
@@ -227,7 +263,11 @@ export function App() {
       plot.edges.map((_e, i) => {
         const s = rows[i]?.spec ?? { kind: 'private' };
         const text =
-          s.kind === 'road' ? `${i + 1} · ${s.isPublic ? '' : 'private '}road ${fmt(s.roadWidth ?? 0, 1)} m` : s.kind === 'water' ? `${i + 1} · water` : `${i + 1}`;
+          s.kind === 'road'
+            ? `${i + 1} · ${s.isPublic ? '' : 'private '}road ${fmt(s.roadWidth ?? 0, 1)} m`
+            : s.kind === 'water'
+              ? `${i + 1} · water`
+              : `${i + 1}`;
         return {
           index: i,
           a: plot.ringLngLat[i],
@@ -315,10 +355,187 @@ export function App() {
     }
   };
 
-  const stationText = station ? `${station.name} ${fmt(station.distance)} m (${station.basis})` : stations ? 'none within 3 km' : 'loading…';
+  const stationText = station
+    ? `${station.name} ${fmt(station.distance)} m (${station.basis})`
+    : stations
+      ? 'none within 3 km'
+      : 'loading…';
+
+  const hasResults = !!(analysis && envelopes);
+  const header = (
+    <header className="panel-head">
+      <div className="brand">
+        <span className="brand-mark" />
+        <div>
+          <h1>Plot Envelope</h1>
+          <p>Bangkok · 2013 Comprehensive Plan · zone ย.7</p>
+        </div>
+      </div>
+    </header>
+  );
+  const setupPane = (
+    <>
+      <section className="card">
+        <div className="card-title">
+          <span className="step">1</span> Site
+        </div>
+        {!plot && !drawing && (
+          <>
+            <p className="muted">Draw your plot boundary on the map: click each corner, then click the first point to close it.</p>
+            <div className="examples">
+              <span>Or open an example:</span>
+              {EXAMPLE_SITES.map((x) => (
+                <button key={x.id} className="btn small" disabled={!ready} onClick={() => jumpTo(x.id)}>
+                  {x.short}
+                </button>
+              ))}
+            </div>
+          </>
+        )}
+        {drawing && <p className="hint">Click to add corners · click the first point to finish · Esc to cancel</p>}
+        {plot && (
+          <div className="kpis">
+            <div className="kpi">
+              <span className="kpi-v">{fmt(plot.area)} m²</span>
+              <span className="kpi-l">site area · {fmt(plot.area / 1600, 2)} rai</span>
+            </div>
+            <div className="kpi">
+              <span className="kpi-v">{fmt(plot.perimeter)} m</span>
+              <span className="kpi-l">perimeter · {plot.edges.length} edges</span>
+            </div>
+          </div>
+        )}
+        <div className="row">
+          <button className="btn primary" disabled={!ready} onClick={() => mapRef.current?.startDrawing()}>
+            {plot ? 'Redraw plot' : 'Draw plot'}
+          </button>
+          {plot && (
+            <button className="btn" onClick={() => mapRef.current?.clearPlot()}>
+              Clear
+            </button>
+          )}
+        </div>
+        {plot && <p className="muted small">Drag corners to edit · drag a midpoint to add a corner · right-click a corner to delete it.</p>}
+      </section>
+
+      <section className="card">
+        <div className="card-title">
+          <span className="step">2</span> Zone & location
+        </div>
+        {zonesError && <p className="error">Could not load zoning data ({zonesError}).</p>}
+        {!plot && <p className="muted">The zone is looked up from the BMA land-use map once a plot is drawn.</p>}
+        {plot && !zones && !zonesError && <p className="muted">Loading zoning map…</p>}
+        {plot && zone && <ZoneCard zone={zone} onJump={jumpTo} />}
+        {plot && zone?.supported && (
+          <div className="facts">
+            <div>
+              <span>Nearest station</span>
+              <b>{station ? `${station.name} · ${fmt(station.distance)} m` : stations ? 'none within 3 km' : '…'}</b>
+            </div>
+            {wHits.length > 0 && (
+              <div className="warn">
+                A planned road-widening line ({wHits.map((h) => `${h.name}, ${h.width} m`).join('; ')}) touches this plot. Land inside it
+                may be taken; set the effective road width on the edge if needed.
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
+      {plot && zone?.supported && (
+        <section className="card">
+          <div className="card-title">
+            <span className="step">3</span> Plot edges & roads
+          </div>
+          <p className="muted small">
+            {roadsPending ? <span className="pending">Detecting roads from map tiles… </span> : null}
+            Roads are detected from the BMA road register and OSM. Click an edge to correct it.
+          </p>
+          <EdgesCard
+            edges={plot.edges}
+            rows={rows}
+            selected={selectedEdge}
+            onSelect={setSelectedEdge}
+            onChange={(i, p) => setOverrides((o) => ({ ...o, [i]: { ...o[i], ...p } }))}
+            onReset={(i) =>
+              setOverrides((o) => {
+                const n = { ...o };
+                delete n[i];
+                return n;
+              })
+            }
+          />
+        </section>
+      )}
+
+      <section className="card">
+        <div className="card-title">
+          <span className="step">{plot && zone?.supported ? 4 : 3}</span> Building type
+        </div>
+        <div className="seg">
+          {TYPES.map((t) => (
+            <button key={t.id} className={type === t.id ? 'on' : ''} onClick={() => setType(t.id)}>
+              <span>{t.label}</span>
+              <small lang="th">{t.th}</small>
+            </button>
+          ))}
+        </div>
+      </section>
+
+      {narrow && hasResults && (
+        <div className="card">
+          <button className="btn primary wide" onClick={() => setView('results')}>
+            See envelope & designs →
+          </button>
+        </div>
+      )}
+      <footer className="panel-foot">
+        <p className="muted small">
+          Not legal advice. Zone from BMA GIS; confirm with an official zone certificate (หนังสือรับรองการใช้ประโยชน์ที่ดิน). FAR/OSR from
+          the 2013 statute.
+        </p>
+      </footer>
+    </>
+  );
+  const resultsPane = hasResults ? (
+    <>
+      <section className="card">
+        <div className="card-title">
+          <span className="step">A</span> Allowed envelope
+        </div>
+        <EnvelopeCard envelopes={envelopes} analysis={analysis} show={show} onShow={setShow} />
+      </section>
+      <section className="card">
+        <div className="card-title row-between">
+          <span>
+            <span className="step">B</span> Concept designs
+          </span>
+          <label className="check inline">
+            <input type="checkbox" checked={showMassing} onChange={(e) => setShowMassing(e.target.checked)} /> show in 3D
+          </label>
+        </div>
+        <DesignsCard designs={designs} type={type} selected={Math.min(selDesign, designs.length - 1)} onSelect={setSelDesign} />
+      </section>
+      <section className="card">
+        <div className="tabs">
+          <button className={tab === 'rules' ? 'on' : ''} onClick={() => setTab('rules')}>
+            Rules that apply
+          </button>
+          <button className={tab === 'assume' ? 'on' : ''} onClick={() => setTab('assume')}>
+            Assumptions
+          </button>
+        </div>
+        {tab === 'rules' ? (
+          <RulesCard rules={analysis.rules} />
+        ) : (
+          <AssumptionsCard t={toggles} onChange={(p) => setToggles((t) => ({ ...t, ...p }))} stationText={stationText} />
+        )}
+      </section>
+    </>
+  ) : null;
 
   return (
-    <div className="app">
+    <div className={`app${narrow ? ' narrow' : ''}`}>
       <MapView
         ref={mapRef}
         initialCenter={EXAMPLE_SITES[0].center}
@@ -329,168 +546,31 @@ export function App() {
         onEdgeSelect={(i) => setSelectedEdge(i)}
       />
 
-      <aside className="panel">
-        <header className="panel-head">
-          <div className="brand">
-            <span className="brand-mark" />
-            <div>
-              <h1>Plot Envelope</h1>
-              <p>Bangkok · 2013 Comprehensive Plan · zone ย.7</p>
-            </div>
-          </div>
-        </header>
+      <MapLegend show={show} envelopes={envelopes} massing={showMassing && designs.length > 0} type={type} hasPlot={!!plot} />
 
-        <section className="card">
-          <div className="card-title">
-            <span className="step">1</span> Site
-          </div>
-          {!plot && !drawing && (
-            <>
-              <p className="muted">Draw your plot boundary on the map: click each corner, then click the first point to close it.</p>
-              <div className="examples">
-                <span>Or open an example:</span>
-                {EXAMPLE_SITES.map((x) => (
-                  <button key={x.id} className="btn small" disabled={!ready} onClick={() => jumpTo(x.id)}>
-                    {x.short}
-                  </button>
-                ))}
-              </div>
-            </>
-          )}
-          {drawing && <p className="hint">Click to add corners · click the first point to finish · Esc to cancel</p>}
-          {plot && (
-            <div className="kpis">
-              <div className="kpi">
-                <span className="kpi-v">{fmt(plot.area)} m²</span>
-                <span className="kpi-l">site area · {fmt(plot.area / 1600, 2)} rai</span>
-              </div>
-              <div className="kpi">
-                <span className="kpi-v">{fmt(plot.perimeter)} m</span>
-                <span className="kpi-l">perimeter · {plot.edges.length} edges</span>
-              </div>
-            </div>
-          )}
-          <div className="row">
-            <button className="btn primary" disabled={!ready} onClick={() => mapRef.current?.startDrawing()}>
-              {plot ? 'Redraw plot' : 'Draw plot'}
-            </button>
-            {plot && (
-              <button className="btn" onClick={() => mapRef.current?.clearPlot()}>
-                Clear
+      {narrow ? (
+        <aside className="panel sheet" ref={sheetRef}>
+          <div className="sheet-head">
+            {header}
+            <div className="tabs view-tabs">
+              <button className={view === 'setup' ? 'on' : ''} onClick={() => setView('setup')}>
+                Site & inputs
               </button>
-            )}
-          </div>
-          {plot && <p className="muted small">Drag corners to edit · drag a midpoint to add a corner · right-click a corner to delete it.</p>}
-        </section>
-
-        <section className="card">
-          <div className="card-title">
-            <span className="step">2</span> Zone & location
-          </div>
-          {zonesError && <p className="error">Could not load zoning data ({zonesError}).</p>}
-          {!plot && <p className="muted">The zone is looked up from the BMA land-use map once a plot is drawn.</p>}
-          {plot && !zones && !zonesError && <p className="muted">Loading zoning map…</p>}
-          {plot && zone && <ZoneCard zone={zone} onJump={jumpTo} />}
-          {plot && zone?.supported && (
-            <div className="facts">
-              <div>
-                <span>Nearest station</span>
-                <b>{station ? `${station.name} · ${fmt(station.distance)} m` : stations ? 'none within 3 km' : '…'}</b>
-              </div>
-              {wHits.length > 0 && (
-                <div className="warn">
-                  A planned road-widening line ({wHits.map((h) => `${h.name}, ${h.width} m`).join('; ')}) touches this plot. Land inside
-                  it may be taken; set the effective road width on the edge if needed.
-                </div>
-              )}
-            </div>
-          )}
-        </section>
-
-        {plot && zone?.supported && (
-          <section className="card">
-            <div className="card-title">
-              <span className="step">3</span> Plot edges & roads
-            </div>
-            <p className="muted small">Roads are detected from the BMA road register and OSM. Click an edge to correct it.</p>
-            <EdgesCard
-              edges={plot.edges}
-              rows={rows}
-              selected={selectedEdge}
-              onSelect={setSelectedEdge}
-              onChange={(i, p) => setOverrides((o) => ({ ...o, [i]: { ...o[i], ...p } }))}
-              onReset={(i) =>
-                setOverrides((o) => {
-                  const n = { ...o };
-                  delete n[i];
-                  return n;
-                })
-              }
-            />
-          </section>
-        )}
-
-        <section className="card">
-          <div className="card-title">
-            <span className="step">{plot && zone?.supported ? 4 : 3}</span> Building type
-          </div>
-          <div className="seg">
-            {TYPES.map((t) => (
-              <button key={t.id} className={type === t.id ? 'on' : ''} onClick={() => setType(t.id)}>
-                <span>{t.label}</span>
-                <small lang="th">{t.th}</small>
-              </button>
-            ))}
-          </div>
-        </section>
-
-        <footer className="panel-foot">
-          <div className="legend">
-            <span className="sw measured" /> Height mapped (OSM)
-            <span className="sw estimated" /> Height estimated
-          </div>
-          <p className="muted small">
-            Not legal advice. Zone from BMA GIS; confirm with an official zone certificate (หนังสือรับรองการใช้ประโยชน์ที่ดิน). FAR/OSR from the
-            2013 statute.
-          </p>
-        </footer>
-      </aside>
-
-      {analysis && envelopes && (
-        <aside className="panel right">
-          <section className="card">
-            <div className="card-title">
-              <span className="step">A</span> Allowed envelope
-            </div>
-            <EnvelopeCard envelopes={envelopes} analysis={analysis} show={show} onShow={setShow} />
-          </section>
-          <section className="card">
-            <div className="card-title row-between">
-              <span>
-                <span className="step">B</span> Concept designs
-              </span>
-              <label className="check inline">
-                <input type="checkbox" checked={showMassing} onChange={(e) => setShowMassing(e.target.checked)} /> show in 3D
-              </label>
-            </div>
-            <DesignsCard designs={designs} type={type} selected={Math.min(selDesign, designs.length - 1)} onSelect={setSelDesign} />
-          </section>
-          <section className="card">
-            <div className="tabs">
-              <button className={tab === 'rules' ? 'on' : ''} onClick={() => setTab('rules')}>
-                Rules that apply
-              </button>
-              <button className={tab === 'assume' ? 'on' : ''} onClick={() => setTab('assume')}>
-                Assumptions
+              <button className={view === 'results' ? 'on' : ''} disabled={!hasResults} onClick={() => setView('results')}>
+                Envelope & designs
               </button>
             </div>
-            {tab === 'rules' ? (
-              <RulesCard rules={analysis.rules} />
-            ) : (
-              <AssumptionsCard t={toggles} onChange={(p) => setToggles((t) => ({ ...t, ...p }))} stationText={stationText} />
-            )}
-          </section>
+          </div>
+          {view === 'results' && resultsPane ? resultsPane : setupPane}
         </aside>
+      ) : (
+        <>
+          <aside className="panel">
+            {header}
+            {setupPane}
+          </aside>
+          {resultsPane && <aside className="panel right">{resultsPane}</aside>}
+        </>
       )}
     </div>
   );

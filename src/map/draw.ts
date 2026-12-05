@@ -94,7 +94,10 @@ export function createPlotDraw(map: MLMap, onChange: (ring: LngLat[] | null) => 
   draw.on('finish', (id, ctx) => {
     if (ctx.mode === 'polygon' && ctx.action === 'draw') {
       // keep only the new polygon
-      const others = draw.getSnapshot().filter((f) => f.id !== id).map((f) => f.id!);
+      const others = draw
+        .getSnapshot()
+        .filter((f) => f.id !== id)
+        .map((f) => f.id!);
       if (others.length) draw.removeFeatures(others);
       draw.setMode('select');
       draw.selectFeature(id);
