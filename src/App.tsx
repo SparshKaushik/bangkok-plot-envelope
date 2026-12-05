@@ -27,6 +27,9 @@ import { analyseSite } from './engine/analysis';
 import { buildEnvelope, type Envelope } from './engine/envelope';
 import { envelopeObject } from './map/envelopeMesh';
 import { EnvelopeCard } from './ui/EnvelopeCard';
+import { DesignsCard } from './ui/DesignsCard';
+import { generateDesigns, type Design } from './engine/designs';
+import { designObject } from './map/designMesh';
 import { DEFAULT_TOGGLES, type BuildingType, type EdgeSpec, type Toggles } from './engine/types';
 
 const TYPES: { id: BuildingType; label: string; th: string }[] = [
@@ -59,6 +62,8 @@ export function App() {
   const [widening, setWidening] = useState<WideningFC | null>(null);
   const [tab, setTab] = useState<'rules' | 'assume'>('rules');
   const [show, setShow] = useState<{ B: boolean; C: boolean }>({ B: true, C: true });
+  const [selDesign, setSelDesign] = useState(0);
+  const [showMassing, setShowMassing] = useState(true);
 
   useEffect(() => {
     loadZones().then(setZones, (e) => setZonesError(String(e)));
@@ -169,6 +174,23 @@ export function App() {
     return r;
   }, [analysis, siteInput]);
 
+  // Designs are heavier (tens of clipper ops per floor count): envelopes update every frame while
+  // dragging, designs follow ~90 ms after the plot settles.
+  const [designs, setDesigns] = useState<Design[]>([]);
+  useEffect(() => {
+    if (!analysis || !siteInput || !envelopes) {
+      setDesigns([]);
+      return;
+    }
+    const t = setTimeout(() => {
+      const t0 = performance.now();
+      setDesigns(generateDesigns(siteInput, analysis, envelopes.B, envelopes.C));
+      if (import.meta.env.DEV) console.debug(`designs ${(performance.now() - t0).toFixed(1)} ms`);
+    }, 90);
+    return () => clearTimeout(t);
+  }, [analysis, siteInput, envelopes]);
+  const design = designs[selDesign] ?? null;
+
   // Edge overlay on the map.
   useEffect(() => {
     const ov = mapRef.current?.edges();
@@ -200,8 +222,11 @@ export function App() {
       three.setOrigin(plot.frame.origin);
       group.add(outline(plot.xy, 0.3, 0x1f6feb));
       if (envelopes && !drawing) {
-        if (show.B && envelopes.B.available) group.add(envelopeObject(envelopes.B, ENV_STYLE.B));
-        if (show.C && envelopes.C.available) group.add(envelopeObject(envelopes.C, ENV_STYLE.C));
+        if (showMassing && design?.floors.length) group.add(designObject(design, type));
+        const massing = showMassing && !!design?.floors.length;
+        const fade = (st: typeof ENV_STYLE.B, k: 'B' | 'C') => (massing ? { ...st, opacity: design!.regime === k ? 0.1 : 0.05 } : st);
+        if (show.B && envelopes.B.available) group.add(envelopeObject(envelopes.B, fade(ENV_STYLE.B, 'B')));
+        if (show.C && envelopes.C.available) group.add(envelopeObject(envelopes.C, fade(ENV_STYLE.C, 'C')));
       }
       if (SPIKE) {
         group.add(
@@ -219,7 +244,7 @@ export function App() {
       disposeGroup(group);
       three.repaint();
     };
-  }, [plot, ready, envelopes, show, drawing]);
+  }, [plot, ready, envelopes, show, drawing, design, showMassing, type]);
 
   useEffect(() => {
     if (!import.meta.env.DEV) return;
@@ -354,16 +379,37 @@ export function App() {
           </div>
         </section>
 
-        {analysis && envelopes && (
+        <footer className="panel-foot">
+          <div className="legend">
+            <span className="sw measured" /> Height mapped (OSM)
+            <span className="sw estimated" /> Height estimated
+          </div>
+          <p className="muted small">
+            Not legal advice. Zone from BMA GIS; confirm with an official zone certificate (หนังสือรับรองการใช้ประโยชน์ที่ดิน). FAR/OSR from the
+            2013 statute.
+          </p>
+        </footer>
+      </aside>
+
+      {analysis && envelopes && (
+        <aside className="panel right">
           <section className="card">
             <div className="card-title">
-              <span className="step">5</span> Allowed envelope
+              <span className="step">A</span> Allowed envelope
             </div>
             <EnvelopeCard envelopes={envelopes} analysis={analysis} show={show} onShow={setShow} />
           </section>
-        )}
-
-        {analysis && (
+          <section className="card">
+            <div className="card-title row-between">
+              <span>
+                <span className="step">B</span> Concept designs
+              </span>
+              <label className="check inline">
+                <input type="checkbox" checked={showMassing} onChange={(e) => setShowMassing(e.target.checked)} /> show in 3D
+              </label>
+            </div>
+            <DesignsCard designs={designs} type={type} selected={Math.min(selDesign, designs.length - 1)} onSelect={setSelDesign} />
+          </section>
           <section className="card">
             <div className="tabs">
               <button className={tab === 'rules' ? 'on' : ''} onClick={() => setTab('rules')}>
@@ -379,19 +425,8 @@ export function App() {
               <AssumptionsCard t={toggles} onChange={(p) => setToggles((t) => ({ ...t, ...p }))} stationText={stationText} />
             )}
           </section>
-        )}
-
-        <footer className="panel-foot">
-          <div className="legend">
-            <span className="sw measured" /> Height mapped (OSM)
-            <span className="sw estimated" /> Height estimated
-          </div>
-          <p className="muted small">
-            Not legal advice. Zone from BMA GIS; confirm with an official zone certificate (หนังสือรับรองการใช้ประโยชน์ที่ดิน). FAR/OSR from the
-            2013 statute.
-          </p>
-        </footer>
-      </aside>
+        </aside>
+      )}
     </div>
   );
 }
