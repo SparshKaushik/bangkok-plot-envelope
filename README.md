@@ -1,5 +1,75 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+# Plot Envelope · Bangkok
 
-# lkdn-generalisteng
+Draw a plot on a 3D map of Bangkok, choose a building type, and see:
 
-Created in [T3 Code](https://t3.codes).
+- **the rules that apply**, with the clause each comes from,
+- **the allowed 3D envelope** that follows the plot outline (mid-rise and high-rise regimes),
+- **concept designs** whose floor areas reconcile line by line, each with a pass/fail checklist,
+
+all among real buildings and roads, updating live as you drag corners.
+
+Scope: zone **ย.7** (medium-density residential) of the **2013 Bangkok Comprehensive Plan**, for **condominium, hotel and office**. Plots in other zones show the statutory FAR/OSR for information and say they aren't supported.
+
+> Not legal advice. Zoning comes from BMA GIS; confirm with an official zone certificate (หนังสือรับรองการใช้ประโยชน์ที่ดิน).
+
+## Run it
+
+```sh
+npm ci
+npm run dev        # http://localhost:5173
+npm test           # engine unit tests (vitest)
+npm run build      # type-check + production build into dist/
+```
+
+Needs Node 20.19+ or 22.12+ (Vite 8). The site is static: `dist/` can be served by any static host.
+
+## How it works
+
+```
+src/
+  engine/      pure TypeScript, no DOM: the rules and geometry (unit-tested)
+    analysis.ts    site analysis: FAR, use gating, setbacks, regime B/C, governing road, rule lines
+    envelope.ts    the geometry kernel: setback footprint, 2:1 planes, plate(z), exact volume
+    designs.ts     concept designs: floor stacks, parking fixed point, area accounting, checklists
+    roads.ts       matching plot edges to road centrelines
+  geo/         local metric frame (equirectangular at the plot centroid), plot edges
+  data/        loaders for the baked data, zone lookup, example sites
+  map/         MapLibre map, Overture buildings, three.js custom layer, terra-draw plot editing
+  ui/          React panels
+scripts/       build-time data bakes (BMA zoning, BMA road register, OSM stations)
+public/data/   baked data, served as static files
+```
+
+- **One geometry kernel.** The buildable footprint is the plot minus a round buffer of each edge by its setback (clipper2). Height is the lower envelope of linear planes (the 2:1 road planes, plus the 23 m cap in the mid-rise regime), so the floor plate at any height is the footprint clipped by half-planes. The 3D envelope, the design generator and the checks all read this same geometry.
+- **Live updates.** The envelope recomputes on every drag frame (typically < 5 ms). Designs are debounced (90 ms) and take 15–50 ms on typical plots.
+- **Roads.** Each plot edge is matched to the BMA road register (right-of-way widths) and to OSM roads read from the basemap tiles already on screen. Widths are labelled by source: *BMA register*, *class default · estimate*, or *your input*. Every edge can be corrected by hand.
+- **Unclear law → conservative default + a visible toggle.** See the *Assumptions* tab: FAR bonus, parking excluded from GFA, corner-plot relaxation, station proximity, road continuity.
+
+The reasoning behind each technical decision is in [`docs/build-log.md`](docs/build-log.md). The legal research and the build spec are in [`docs/research/`](docs/research/).
+
+## Data
+
+| Data | Source | How it is used |
+| --- | --- | --- |
+| Land-use zones (2013 plan) | BMA CPUD GI Platform | baked to `public/data/bkk-landuse-2556.geojson` (`scripts/bake-zones.mjs`) |
+| Road register (right-of-way widths) | BMA GI Platform `ROAD_BMA` | baked into 0.05° cells under `public/data/roads/` (`scripts/bake-roads.mjs`) |
+| Planned road widening | BMA GI Platform | baked to `public/data/widening-lines.geojson` |
+| Mass-transit stations and platforms | OpenStreetMap via Overpass | baked to `public/data/stations.json` (`scripts/bake-stations.mjs`) |
+| Buildings and heights | Overture Maps (PMTiles release `2026-11-18.0`) | streamed; heights are mapped where the source has them, otherwise **estimated** from the building class and drawn paler |
+| Basemap and road geometry | OpenFreeMap (OpenMapTiles schema, © OpenStreetMap contributors) | streamed |
+
+FAR and OSR come from the statutory table in the 2013 regulation, not from GIS attributes. Re-run the bakes with `npm run bake` (zones), `node scripts/bake-roads.mjs` and `node scripts/bake-stations.mjs`.
+
+Overture keeps each release's PMTiles for about 60 days, so the streamed `2026-11-18.0` archive expires around 2027-01-18.
+
+## Known limits
+
+- Zone ย.7 only. Condominium, hotel and office only.
+- Most Bangkok buildings have no mapped height in the open data. Those heights are estimates and are marked as such (legend and hover).
+- Road continuity to a wider road (ข้อ ๓๖) can't be checked from data; it is an assumption toggle, on by default and flagged on the rule.
+- Under-construction transit stations are not counted.
+- Concept designs are massing studies: simple floor stacks and area splits, not architectural layouts.
+
+## Licences
+
+Data: BMA (Bangkok Metropolitan Administration), © OpenStreetMap contributors (ODbL), Overture Maps Foundation (ODbL / CDLA-Permissive per source), OpenFreeMap / OpenMapTiles.
