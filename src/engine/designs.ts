@@ -731,7 +731,7 @@ function finish(d: Design, input: SiteInput, a: SiteAnalysis, env: Envelope, p: 
     const near = !eia && (t.units >= EIA.units * 0.9 || t.usable >= EIA.usableArea * 0.9);
     checks.push({
       id: 'eia',
-      label: 'EIA required?',
+      label: eia ? 'EIA required' : near ? 'Close to the EIA threshold' : 'No EIA needed',
       value: `${t.units} ${input.type === 'hotel' ? 'rooms' : 'units'} · ${fmt(t.usable)} m² usable`,
       limit: `EIA if ≥ ${EIA.units} or ≥ ${fmt(EIA.usableArea)} m²`,
       clause: 'MNRE 2561 items 30–31 (R33)',

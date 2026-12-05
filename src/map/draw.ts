@@ -16,6 +16,8 @@ const PLOT = '#1f6feb';
 
 export interface PlotDraw {
   startDrawing(): void;
+  /** Leave drawing mode, restoring the plot that was there before (if any). */
+  cancelDrawing(): void;
   setPlot(ring: LngLat[]): void;
   clear(): void;
   destroy(): void;
@@ -106,12 +108,26 @@ export function createPlotDraw(map: MLMap, onChange: (ring: LngLat[] | null) => 
     }
   });
 
-  return {
+  let before: LngLat[] | null = null;
+  const onKey = (e: KeyboardEvent) => {
+    if (e.key === 'Escape' && draw.getMode() === 'polygon') api.cancelDrawing();
+  };
+  window.addEventListener('keydown', onKey);
+
+  const api: PlotDraw = {
     startDrawing() {
+      const f = currentPlot();
+      before = f ? openRing((f.geometry as GeoJSON.Polygon).coordinates[0] as LngLat[]) : null;
       draw.clear();
       draw.setMode('polygon');
       onModeChange?.(true);
       onChange(null);
+    },
+    cancelDrawing() {
+      if (draw.getMode() !== 'polygon') return;
+      if (before && before.length >= 3) api.setPlot(before);
+      else api.clear();
+      before = null;
     },
     setPlot(ring) {
       draw.clear();
@@ -133,7 +149,9 @@ export function createPlotDraw(map: MLMap, onChange: (ring: LngLat[] | null) => 
       onChange(null);
     },
     destroy() {
+      window.removeEventListener('keydown', onKey);
       draw.stop();
     },
   };
+  return api;
 }

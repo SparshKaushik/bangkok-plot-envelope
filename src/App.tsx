@@ -410,9 +410,15 @@ export function App() {
           </div>
         )}
         <div className="row">
-          <button className="btn primary" disabled={!ready} onClick={() => mapRef.current?.startDrawing()}>
-            {plot ? 'Redraw plot' : 'Draw plot'}
-          </button>
+          {drawing ? (
+            <button className="btn" onClick={() => mapRef.current?.cancelDrawing()}>
+              Cancel drawing
+            </button>
+          ) : (
+            <button className="btn primary" disabled={!ready} onClick={() => mapRef.current?.startDrawing()}>
+              {plot ? 'Redraw plot' : 'Draw plot'}
+            </button>
+          )}
           {plot && (
             <button className="btn" onClick={() => mapRef.current?.clearPlot()}>
               Clear

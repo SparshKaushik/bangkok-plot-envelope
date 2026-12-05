@@ -29,6 +29,7 @@ const STYLE_URL = 'https://tiles.openfreemap.org/styles/positron';
 
 export interface MapHandle {
   startDrawing(): void;
+  cancelDrawing(): void;
   setPlot(ring: LngLat[]): void;
   clearPlot(): void;
   flyTo(center: LngLat, zoom?: number): void;
@@ -59,6 +60,7 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
 
   useImperativeHandle(ref, () => ({
     startDrawing: () => drawRef.current?.startDrawing(),
+    cancelDrawing: () => drawRef.current?.cancelDrawing(),
     setPlot: (ring) => drawRef.current?.setPlot(ring),
     clearPlot: () => drawRef.current?.clear(),
     flyTo: (center, zoom) => mapRef.current?.flyTo({ center, zoom: zoom ?? mapRef.current.getZoom(), pitch: 55, duration: 1600 }),
