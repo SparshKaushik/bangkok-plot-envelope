@@ -1,11 +1,34 @@
 // Concept designs (spec §6). Each design is a parametric massing inside one envelope, with floor-by-floor
 // area accounting and a checklist that re-verifies the geometry against the envelope (not just the
 // construction), so a bug in a generator shows up as a failed check rather than a wrong number.
-import { differenceD, EndType, FillRule, inflatePathsD, intersectD, JoinType, simplifyPathsD, type PathD, type PathsD } from 'clipper2-ts';
+import {
+  areaD,
+  differenceD,
+  EndType,
+  FillRule,
+  inflatePathsD,
+  intersectD,
+  JoinType,
+  simplifyPathsD,
+  unionD,
+  type PathD,
+  type PathsD,
+} from 'clipper2-ts';
 import type { XY } from '../geo/local';
 import { openSpaceRequired, requiredParking, type SiteAnalysis } from './analysis';
 import { CAR_AREA, DESIGN, EIA, EXTRA_LARGE_GFA, FLOOR, HIGH_RISE_H, PARAPET, PARKING_MODULE_WIDTH, ZONE_Y7 } from './constants';
-import { clipAbove, fromPath, heightAt, pathsArea, pathsToRings, ringsToPaths, toPath, type Envelope, type Plane } from './envelope';
+import {
+  clipAbove,
+  fromPath,
+  heightAt,
+  openPaths,
+  pathsArea,
+  pathsToRings,
+  ringsToPaths,
+  toPath,
+  type Envelope,
+  type Plane,
+} from './envelope';
 import type { BuildingType, Regime, SiteInput } from './types';
 
 const PREC = 3;
@@ -59,6 +82,17 @@ export interface Totals {
   usable: number; // GFA excl. parking (EIA usable-area proxy)
 }
 
+/**
+ * Ground-level site geometry for drawing the legal open space. Rings keep their orientation so holes
+ * survive: outer boundaries are counter-clockwise, holes (the building, or the fire road around it) clockwise.
+ */
+export interface SiteRings {
+  /** High-rise with a paved fire road: the 6 m ring around the ground footprint, clipped to the plot. */
+  fireRoadRings?: XY[][];
+  /** Open space on natural ground that can be planted: plot − ground footprint (− the paved fire road). */
+  plantedRings?: XY[][];
+}
+
 export interface Design {
   id: 'midrise' | 'tower' | 'eialight';
   name: string;
@@ -70,6 +104,7 @@ export interface Design {
   totals: Totals | null;
   checks: Check[];
   notes: string[];
+  site?: SiteRings;
 }
 
 const fmt = (n: number, d = 0) => n.toLocaleString('en-US', { maximumFractionDigits: d, minimumFractionDigits: d });
@@ -210,6 +245,94 @@ export function cutToArea(ps: PathsD, target: number, dir: XY): PathsD {
 }
 
 type Plate = { rings: PathsD; z0: number; z1: number; part: Floor['part'] };
+
+/** Extent of `ps` in the (u, v) frame: u along `n` (into the plot from the road), v along the road. */
+function uvBounds(ps: PathsD, n: XY) {
+  let uMin = Infinity,
+    uMax = -Infinity,
+    vMin = Infinity,
+    vMax = -Infinity;
+  for (const path of ps)
+    for (const q of path) {
+      const u = n[0] * q.x + n[1] * q.y;
+      const v = -n[1] * q.x + n[0] * q.y;
+      uMin = Math.min(uMin, u);
+      uMax = Math.max(uMax, u);
+      vMin = Math.min(vMin, v);
+      vMax = Math.max(vMax, v);
+    }
+  return { uMin, uMax, vMin, vMax };
+}
+
+/** Clipper output with a negative-area path has a hole. */
+const hasHole = (ps: PathsD) => ps.some((q) => areaD(q) < 0);
+
+/** Rings with their orientation kept (outer CCW, holes CW) so a renderer can tell holes apart. */
+function signedRings(ps: PathsD): XY[][] {
+  const rings = ps.map(fromPath).filter((r) => r.length >= 3);
+  const total = ps.reduce((s, q) => s + areaD(q), 0);
+  return total < 0 ? rings.map((r) => r.reverse()) : rings;
+}
+
+/**
+ * Remove a strip of depth `d` from the road-facing (low-u) side of a plate, measured from `uFront`
+ * (default: the plate's own front face). Returns null when that would split or gut the plate.
+ */
+function stepBack(ps: PathsD, n: XY, d: number, uFront?: number, minKeep = 0.5): PathsD | null {
+  const b = uvBounds(ps, n);
+  const u0 = (uFront ?? b.uMin) + d;
+  if (u0 <= b.uMin) return ps;
+  const out = intersectD(ps, [rectUV(n, u0, b.uMax + 1, b.vMin - 1, b.vMax + 1)], FillRule.NonZero, PREC);
+  if (!out.length || out.length !== ps.length || hasHole(out)) return null;
+  const a = area(out);
+  if (a < 30 || a < minKeep * area(ps)) return null;
+  return out;
+}
+
+/** Re-cut a finished floor to new rings, scaling its use split so the area accounting still reconciles. */
+function reshapeFloor(f: Floor, rings: PathsD): Floor {
+  const a = area(rings);
+  const k = f.area > 0 ? a / f.area : 0;
+  return {
+    ...f,
+    rings: pathsToRings(rings),
+    area: a,
+    mainArea: f.mainArea * k,
+    parkingArea: f.parkingArea * k,
+    lobbyArea: f.lobbyArea * k,
+  };
+}
+
+const COURT = { wing: [15, 14, 16], minWidth: 9, minFootprint: 700, sliver: 6 } as const;
+
+/**
+ * U-shaped daylight court for a mid-rise footprint: everything deeper than `wing` from the outline (the
+ * core), opened to the road through a slot as wide as the core, so the plate stays one simple ring with
+ * no hole. Wings follow the outline at ~15 m depth (single-aspect units either side of a corridor get
+ * daylight from the court or the street). Null when the footprint is too small or the result would split.
+ */
+export function courtyardFootprint(fp: PathsD, n: XY): { rings: PathsD; wing: number; court: number } | null {
+  if (!fp.length || area(fp) < COURT.minFootprint) return null;
+  const simple = simplifyPathsD(fp, 0.05); // the core only shapes the notch; the result is cut from `fp` itself
+  for (const wing of COURT.wing) {
+    const core = insetPaths(simple, wing);
+    if (area(core) < COURT.minWidth * COURT.minWidth) continue;
+    const c = uvBounds(core, n);
+    if (c.vMax - c.vMin < COURT.minWidth || c.uMax - c.uMin < COURT.minWidth) continue;
+    const f = uvBounds(fp, n);
+    const slot = rectUV(n, f.uMin - 1, (c.uMin + c.uMax) / 2, c.vMin, c.vMax);
+    const notch = unionD([...core, slot], FillRule.NonZero, PREC);
+    const rings = openPaths(differenceD(fp, notch, FillRule.NonZero, PREC), COURT.sliver, 30);
+    if (rings.length !== fp.length || hasHole(rings)) continue;
+    const kept = area(rings);
+    if (kept < 0.35 * area(fp)) continue; // the GFA comparison in midRiseDesign decides whether it is worth it
+    return { rings, wing, court: area(fp) - kept };
+  }
+  return null;
+}
+
+/** Road-facing normal for a design: the governing plane's, else perpendicular to the cut direction. */
+const frontNormal = (p: Params): XY => [p.cutDir[1], -p.cutDir[0]];
 
 /**
  * Allocate uses bottom-up for a given parking demand (spaces): ground floor = lobby + parking + main;
@@ -498,49 +621,125 @@ export function midRiseDesign(input: SiteInput, a: SiteAnalysis, env: Envelope, 
   const p = paramsFor(input, a, 'B', mainCap, usableCap);
   const planes21 = env.planes.filter((pl) => pl.kind === 'plane');
   const base = ringsToPaths(env.footprint);
-  /** Candidate plates bottom-up: ground, then typical floors; roof deck < 23 m; each under the 2:1 plane incl. parapet. */
-  const platesFor = (fp: PathsD): Plate[] => {
+  const n = frontNormal(p);
+  /**
+   * Candidate plates bottom-up: ground, then typical floors; roof deck < 23 m; each under the 2:1 plane
+   * incl. parapet. With `courtFrom`, floors from that index up wrap a U-shaped court (null if it won't fit).
+   */
+  const courts = new Map<PathsD, ReturnType<typeof courtyardFootprint>>();
+  const courtFor = (fp: PathsD) => {
+    if (!courts.has(fp)) courts.set(fp, courtyardFootprint(fp, n));
+    return courts.get(fp)!;
+  };
+  const platesFor = (fp: PathsD, courtFrom = 0): Plate[] | null => {
+    const court = courtFrom > 0 ? courtFor(fp) : null;
+    if (courtFrom > 0 && !court) return null;
     const out: Plate[] = [];
     let z = 0;
     for (let i = 0; i < 40; i++) {
       const h = i === 0 ? F.ground : F.typical;
       const z1 = z + h;
       if (z1 > DECK_MAX + 1e-9) break;
-      const rings = clipAbove(fp, planes21, z1 + PARAPET);
+      const notched = court && i >= courtFrom;
+      const rings = clipAbove(notched ? court.rings : fp, planes21, z1 + PARAPET);
       if (area(rings) < 30) break;
+      if (notched && hasHole(rings)) return null;
       out.push({ rings, z0: z, z1, part: 'block' });
       z = z1;
     }
     return out;
   };
-  let ok = false;
-  const chosen = coverageLimited(p, base, (fp) => {
-    const s = solveStack(p, platesFor(fp));
-    ok = s.ok;
-    return s.floors;
-  });
-  if (!chosen.floors.length) return failed(variant, name, tagline, 'B', 'No floor fits under the envelope');
-  void ok;
-  const t = totalsOf(p, chosen.floors);
+  const solve = (courtFrom: number) => {
+    let valid = true;
+    const r = coverageLimited(p, base, (fp) => {
+      const plates = platesFor(fp, courtFrom);
+      if (!plates) {
+        valid = false;
+        return [];
+      }
+      return solveStack(p, plates).floors;
+    });
+    return valid && r.floors.length ? r : null;
+  };
+  const solid = solve(0);
+  if (!solid) return failed(variant, name, tagline, 'B', 'No floor fits under the envelope');
+  const t = totalsOf(p, solid.floors);
   if (t.mainGross <= 0)
     return {
       ...failed(variant, name, tagline, 'B', 'Parking demand fills every floor; no room for the main use'),
-      floors: chosen.floors,
+      floors: solid.floors,
       totals: t,
     };
-  const pkFloors = chosen.floors.filter((f) => f.use === 'parking').length;
-  const notes = [
-    `Ground floor: lobby + ${fmt(Math.floor(chosen.floors[0].parkingArea / CAR_AREA))} parking bays; ${pkFloors} parking floor${pkFloors === 1 ? '' : 's'} above. No basement, so the planted open space stays on natural ground.`,
-    `Upper floors step back where the 2 : 1 plane cuts in (parapet ${PARAPET} m included).`,
-  ];
-  if (isEia) notes.unshift('Sized to stay under both EIA triggers; a developer trading size for a faster permit.');
-  return finish(
-    { id: variant, name, tagline, regime: 'B', feasible: true, floors: chosen.floors, totals: t, checks: [], notes },
-    input,
-    a,
-    env,
-    p,
-  );
+  const pkFloors = solid.floors.filter((f) => f.use === 'parking').length;
+  const groundNote = (floors: Floor[], k: number) =>
+    `Ground floor: lobby + ${fmt(Math.floor(floors[0].parkingArea / CAR_AREA))} parking bays; ${k} parking floor${k === 1 ? '' : 's'} above. No basement, so the planted open space stays on natural ground.`;
+  const planeNote = `Upper floors step back where the 2 : 1 plane cuts in (parapet ${PARAPET} m included).`;
+  const make = (floors: Floor[], tag: string, notes: string[]) =>
+    finish(
+      { id: variant, name, tagline: tag, regime: 'B', feasible: true, floors, totals: totalsOf(p, floors), checks: [], notes },
+      input,
+      a,
+      env,
+      p,
+    );
+
+  if (isEia) {
+    const terraced = eiaTerraces(solid.floors, n);
+    const floors = terraced?.floors ?? solid.floors;
+    const notes = [
+      'Sized to stay under both EIA triggers; a developer trading size for a faster permit.',
+      groundNote(floors, pkFloors),
+      planeNote,
+    ];
+    if (terraced)
+      notes.push(
+        `The top ${terraced.count === 1 ? 'floor steps' : `${terraced.count} floors step`} back ${terraced.count === 1 ? `${TERRACE} m` : `${TERRACE} m and ${2 * TERRACE} m`} from the street face, giving ${fmt(terraced.deck)} m² of open terrace decks.`,
+      );
+    return make(floors, terraced ? `${tagline}; terraced top floors` : tagline, notes);
+  }
+
+  const solidDesign = make(solid.floors, tagline, [groundNote(solid.floors, pkFloors), planeNote]);
+  // Courtyard variant: floors above the parking keep a U-shaped daylight court open to the road.
+  const courtFrom = Math.max(1, solid.floors.filter((f) => f.parkingArea > 0.5).length);
+  const cr = courtFrom < solid.floors.length ? solve(courtFrom) : null;
+  if (!cr) return solidDesign;
+  const court = courtFor(cr.fp)!;
+  const courtFloors = cr.floors.filter((f) => f.level > courtFrom);
+  const parksInCourt = courtFloors.some((f) => f.parkingArea > 0.5);
+  if (!courtFloors.length || parksInCourt) return solidDesign;
+  const courtPk = cr.floors.filter((f) => f.use === 'parking').length;
+  const levels =
+    courtFrom + 1 === cr.floors.length ? `Floor ${cr.floors.length} wraps` : `Floors ${courtFrom + 1}–${cr.floors.length} wrap`;
+  const who = input.type === 'office' ? 'every desk is near a window' : `every ${input.type === 'hotel' ? 'room' : 'unit'} faces daylight`;
+  const deck = courtFrom === 1 ? 'the ground floor' : `the ${courtFrom}-storey base that holds the parking`;
+  const courtDesign = make(cr.floors, 'U-shaped courtyard block below 23 m, ~15 m deep daylit wings', [
+    `${levels} a U-shaped courtyard open to the street: wings ≈ ${court.wing} m deep so ${who}, around a ${fmt(court.court)} m² court on the roof of ${deck}.`,
+    groundNote(cr.floors, courtPk),
+    planeNote,
+  ]);
+  // keep the court only if it passes every check and costs at most 20% of the solid block's GFA
+  return courtDesign.feasible && courtDesign.totals!.gfa >= 0.8 * solidDesign.totals!.gfa ? courtDesign : solidDesign;
+}
+
+const TERRACE = 3; // m, EIA-light step-back per terrace
+/** EIA-light: step the top 1–2 main floors back from the street (3 m, then 6 m) to make open terrace decks. */
+function eiaTerraces(floors: Floor[], n: XY): { floors: Floor[]; count: number; deck: number } | null {
+  const main = floors.filter((f) => f.level > 1 && f.use === 'main');
+  if (main.length < 3) return null;
+  const count = main.length >= 4 ? 2 : 1;
+  const top = floors.length - 1;
+  if (floors[top].use !== 'main') return null;
+  const out = floors.slice();
+  let deck = 0;
+  for (let j = 0; j < count; j++) {
+    const f = floors[top - j];
+    if (f.use !== 'main') return null;
+    const cut = stepBack(ringsToPaths(f.rings), n, TERRACE * (count - j), undefined, 0.6);
+    if (!cut) return null;
+    out[top - j] = reshapeFloor(f, cut);
+    deck += f.area - out[top - j].area;
+  }
+  return { floors: out, count, deck };
 }
 
 export function towerDesign(input: SiteInput, a: SiteAnalysis, env: Envelope): Design {
@@ -636,8 +835,10 @@ export function towerDesign(input: SiteInput, a: SiteAnalysis, env: Envelope): D
         : 'The 6 m insets and the 2 : 1 plane leave no room for a tower floor plate',
     );
   }
-  const tt = totalsOf(p, chosen.floors);
-  const towerFloors = chosen.floors.filter((f) => f.part === 'tower');
+  const crown = towerCrown(chosen.floors, n);
+  const floors = crown?.floors ?? chosen.floors;
+  const tt = totalsOf(p, floors);
+  const towerFloors = floors.filter((f) => f.part === 'tower');
   const lowNote =
     tt.deck < HIGH_RISE_H && tt.grossAll < EXTRA_LARGE_GFA
       ? [
@@ -651,8 +852,24 @@ export function towerDesign(input: SiteInput, a: SiteAnalysis, env: Envelope): D
       ? 'The 6 m clear band around the building doubles as the fire-engine road, in grass-block counted as planted (Assumptions).'
       : 'The 6 m clear band around the building doubles as the fire-engine road (paved, uncovered); the planted open space lies beyond it, so the podium is pulled in where needed.',
   ];
+  if (crown)
+    notes.splice(
+      notes.length - 1,
+      0,
+      `Crown: the top ${crown.count} floors step back ${fmt(crown.inset, 1)} m from the street face, giving a ${crown.count}-storey-high ${fmt(crown.terrace)} m² sky terrace; the roof still clears a 10 × 10 m pad.`,
+    );
   return finish(
-    { id: 'tower', name, tagline, regime: 'C', feasible: true, floors: chosen.floors, totals: tt, checks: [], notes },
+    {
+      id: 'tower',
+      name,
+      tagline: crown ? 'Parking podium + slender tower with a stepped sky-terrace crown, envelope C' : tagline,
+      regime: 'C',
+      feasible: true,
+      floors,
+      totals: tt,
+      checks: [],
+      notes,
+    },
     input,
     a,
     env,
@@ -660,7 +877,50 @@ export function towerDesign(input: SiteInput, a: SiteAnalysis, env: Envelope): D
   );
 }
 
+/**
+ * Tower crown: with ≥ 10 tower floors, the top 2 (3 from 16 floors) step back ~3 m from the street face
+ * of the typical plate, as sky terraces. Skipped if the top plate would lose its 10 × 10 m roof pad.
+ */
+function towerCrown(floors: Floor[], n: XY): { floors: Floor[]; count: number; inset: number; terrace: number } | null {
+  const idx = floors.flatMap((f, i) => (f.part === 'tower' ? [i] : []));
+  if (idx.length < 10 || idx[idx.length - 1] !== floors.length - 1) return null;
+  const count = idx.length >= 16 ? 3 : 2;
+  const crown = idx.slice(-count);
+  const uFront = uvBounds(ringsToPaths(floors[idx[idx.length - count - 1]].rings), n).uMin;
+  for (const inset of [3, 2.5]) {
+    const out = floors.slice();
+    let terrace = 0;
+    let ok = true;
+    for (const i of crown) {
+      const cut = stepBack(ringsToPaths(floors[i].rings), n, inset, uFront, 0.6);
+      if (!cut) {
+        ok = false;
+        break;
+      }
+      out[i] = reshapeFloor(floors[i], cut);
+    }
+    // one terrace at the crown's base (the floors above step back by the same amount, so it is open to the sky)
+    if (ok) terrace = floors[crown[0]].area - out[crown[0]].area;
+    if (!ok || terrace < 1) continue;
+    if (inradius(ringsToPaths(out[out.length - 1].rings)) < 5.05) continue;
+    return { floors: out, count, inset, terrace };
+  }
+  return null;
+}
+
 // ------------------------------------------------------------------------------------------- checks
+
+/** Exact ground-level geometry of the paved fire road and the plantable open space (matches the 'planted' check). */
+function siteRings(input: SiteInput, regime: Regime, ground: PathsD): SiteRings {
+  const plot = [toPath(input.plot)];
+  const open = ground.length ? differenceD(plot, ground, FillRule.NonZero, PREC) : plot;
+  if (!fireRoadPaved(input, regime) || !ground.length) return { plantedRings: signedRings(open) };
+  const ring = inflatePathsD(ground, FIRE_ROAD - 0.02, JoinType.Round, EndType.Polygon, 2, PREC, 0.05);
+  return {
+    fireRoadRings: signedRings(intersectD(ring, open, FillRule.NonZero, PREC)),
+    plantedRings: signedRings(differenceD(open, ring, FillRule.NonZero, PREC)),
+  };
+}
 
 function finish(d: Design, input: SiteInput, a: SiteAnalysis, env: Envelope, p: Params): Design {
   const t = d.totals!;
@@ -894,6 +1154,7 @@ function finish(d: Design, input: SiteInput, a: SiteAnalysis, env: Envelope, p: 
   return {
     ...d,
     checks,
+    site: siteRings(input, d.regime, ground),
     feasible,
     reason: feasible
       ? undefined

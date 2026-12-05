@@ -98,41 +98,105 @@ export const EXAMPLE_SITES: { id: string; label: string; short: string; center: 
 ];
 
 type Ring = LngLat[];
-interface ZoneFeature {
+export interface ZoneFeature {
   zone: string;
   subzone: string;
   polys: Ring[][]; // polygons -> rings (first = outer)
   bbox: [number, number, number, number];
 }
 
-let zonesPromise: Promise<ZoneFeature[]> | null = null;
+const FAST_URL = `${import.meta.env.BASE_URL}data/bkk-y7-fast.geojson`; // ย.7 only, ~75 KB (scripts/split-y7.mjs)
+const FULL_URL = `${import.meta.env.BASE_URL}data/bkk-landuse-2556.geojson`; // every zone, ~1.7 MB
 
-export function loadZones(): Promise<ZoneFeature[]> {
-  zonesPromise ??= fetch(`${import.meta.env.BASE_URL}data/bkk-landuse-2556.geojson`)
+/** Lists that hold only the ย.7 subset: a point outside them is "not ย.7", not "outside the land-use map". */
+const partialLists = new WeakSet<ZoneFeature[]>();
+export const isPartialZones = (zones: ZoneFeature[]) => partialLists.has(zones);
+
+function parseZones(fc: GeoJSON.FeatureCollection): ZoneFeature[] {
+  return fc.features.map((f) => {
+    const g = f.geometry as GeoJSON.Polygon | GeoJSON.MultiPolygon;
+    const polys = (g.type === 'Polygon' ? [g.coordinates] : g.coordinates) as Ring[][];
+    let minX = Infinity,
+      minY = Infinity,
+      maxX = -Infinity,
+      maxY = -Infinity;
+    for (const p of polys)
+      for (const [x, y] of p[0]) {
+        if (x < minX) minX = x;
+        if (y < minY) minY = y;
+        if (x > maxX) maxX = x;
+        if (y > maxY) maxY = y;
+      }
+    const props = f.properties as { zone: string; subzone: string };
+    return { zone: props.zone, subzone: props.subzone, polys, bbox: [minX, minY, maxX, maxY] as [number, number, number, number] };
+  });
+}
+
+const fetchZones = (url: string, what: string): Promise<ZoneFeature[]> =>
+  fetch(url)
     .then((r) => {
-      if (!r.ok) throw new Error(`zones ${r.status}`);
+      if (!r.ok) throw new Error(`${what} ${r.status}`);
       return r.json();
     })
-    .then((fc: GeoJSON.FeatureCollection) =>
-      fc.features.map((f) => {
-        const g = f.geometry as GeoJSON.Polygon | GeoJSON.MultiPolygon;
-        const polys = (g.type === 'Polygon' ? [g.coordinates] : g.coordinates) as Ring[][];
-        let minX = Infinity,
-          minY = Infinity,
-          maxX = -Infinity,
-          maxY = -Infinity;
-        for (const p of polys)
-          for (const [x, y] of p[0]) {
-            if (x < minX) minX = x;
-            if (y < minY) minY = y;
-            if (x > maxX) maxX = x;
-            if (y > maxY) maxY = y;
-          }
-        const props = f.properties as { zone: string; subzone: string };
-        return { zone: props.zone, subzone: props.subzone, polys, bbox: [minX, minY, maxX, maxY] as [number, number, number, number] };
-      }),
+    .then(parseZones);
+
+let fastPromise: Promise<ZoneFeature[]> | null = null;
+let fullPromise: Promise<ZoneFeature[]> | null = null;
+let fullZones: ZoneFeature[] | null = null;
+const fullListeners = new Set<(zones: ZoneFeature[]) => void>();
+
+/** The full Bangkok land-use layer (every zone). Cached; a failed download is retried on the next call. */
+export function loadAllZones(): Promise<ZoneFeature[]> {
+  fullPromise ??= fetchZones(FULL_URL, 'zones').then(
+    (z) => {
+      fullZones = z;
+      for (const cb of fullListeners) cb(z);
+      fullListeners.clear();
+      return z;
+    },
+    (e) => {
+      fullPromise = null;
+      throw e;
+    },
+  );
+  return fullPromise;
+}
+
+/** Alias of {@link loadAllZones}. */
+export const loadFullZones = loadAllZones;
+
+/** The full layer if it has already arrived, else null. */
+export const fullZonesIfReady = (): ZoneFeature[] | null => fullZones;
+
+/** Run `cb` once the full layer is loaded (immediately if it already is). Returns an unsubscribe function. */
+export function onFullZonesReady(cb: (zones: ZoneFeature[]) => void): () => void {
+  if (fullZones) {
+    cb(fullZones);
+    return () => {};
+  }
+  fullListeners.add(cb);
+  return () => fullListeners.delete(cb);
+}
+
+/**
+ * Fast path: resolves with the small ย.7-only layer and starts the full layer in the background.
+ * {@link lookupPlotZone} switches to the full layer by itself once it has arrived; callers that looked a
+ * plot up before then can re-run the lookup from {@link onFullZonesReady}. If the fast file is missing,
+ * this falls back to the full layer.
+ */
+export function loadZones(): Promise<ZoneFeature[]> {
+  fastPromise ??= (() => {
+    const full = loadAllZones();
+    full.catch(() => {}); // background: surfaced only if the fast file fails too
+    return fetchZones(FAST_URL, 'zones (ย.7)').then(
+      (z) => {
+        partialLists.add(z);
+        return z;
+      },
+      () => full,
     );
-  return zonesPromise;
+  })();
+  return fastPromise;
 }
 
 function inRing(pt: LngLat, ring: Ring): boolean {
@@ -162,10 +226,17 @@ export interface ZoneLookup {
   info: ZoneInfo | null;
   supported: boolean;
   straddles: string[]; // other zone codes touched by plot sample points
+  /** True when only the ย.7 subset was available and the plot is not in ย.7: its actual zone is not known yet. */
+  pending?: boolean;
 }
 
-/** Zone of the plot = zone at its interior reference point; samples vertices + edge midpoints for straddling. */
+/**
+ * Zone of the plot = zone at its interior reference point; samples vertices + edge midpoints for straddling.
+ * Works with the full layer or the ย.7-only fast layer (and upgrades to the full layer once it is loaded).
+ */
 export function lookupPlotZone(zones: ZoneFeature[], ref: LngLat, ring: LngLat[]): ZoneLookup {
+  if (fullZones && isPartialZones(zones)) zones = fullZones;
+  const partial = isPartialZones(zones);
   const f = zoneAt(zones, ref);
   const samples: LngLat[] = [];
   for (let i = 0; i < ring.length; i++) {
@@ -179,14 +250,19 @@ export function lookupPlotZone(zones: ZoneFeature[], ref: LngLat, ring: LngLat[]
   for (const s of samples) {
     const g = zoneAt(zones, s);
     const key = g?.subzone ?? '(none)';
-    if (key !== (f?.subzone ?? '(none)')) others.add(g ? g.subzone : 'no zone (road/river reserve)');
+    if (key !== (f?.subzone ?? '(none)'))
+      others.add(
+        g ? g.subzone : partial ? `outside ${SUPPORTED_ZONE} (another zone or a road/river reserve)` : 'no zone (road/river reserve)',
+      );
   }
   const info = f ? (ZONES_2013[f.zone] ?? null) : null;
-  return {
+  const out: ZoneLookup = {
     zone: f?.zone ?? null,
     subzone: f?.subzone ?? null,
     info,
     supported: f?.zone === SUPPORTED_ZONE,
     straddles: [...others],
   };
+  if (partial && !f) out.pending = true;
+  return out;
 }
