@@ -1,0 +1,134 @@
+// Plot drawing and editing with terra-draw. Exactly one plot polygon at a time.
+import {
+  TerraDraw,
+  TerraDrawPolygonMode,
+  TerraDrawSelectMode,
+  TerraDrawRenderMode,
+  ValidateNotSelfIntersecting,
+  type GeoJSONStoreFeatures,
+} from 'terra-draw';
+import { TerraDrawMapLibreGLAdapter } from 'terra-draw-maplibre-gl-adapter';
+import type { Map as MLMap } from 'maplibre-gl';
+import type { LngLat } from '../geo/local';
+import { openRing } from '../geo/local';
+
+const PLOT = '#1f6feb';
+
+export interface PlotDraw {
+  startDrawing(): void;
+  setPlot(ring: LngLat[]): void;
+  clear(): void;
+  destroy(): void;
+}
+
+export function createPlotDraw(map: MLMap, onChange: (ring: LngLat[] | null) => void, onModeChange?: (drawing: boolean) => void): PlotDraw {
+  const validation = (f: GeoJSONStoreFeatures) => ValidateNotSelfIntersecting(f);
+  const draw = new TerraDraw({
+    adapter: new TerraDrawMapLibreGLAdapter({ map }),
+    modes: [
+      new TerraDrawPolygonMode({
+        validation,
+        pointerDistance: 30,
+        styles: {
+          fillColor: PLOT,
+          fillOpacity: 0.12,
+          outlineColor: PLOT,
+          outlineWidth: 2.5,
+          closingPointColor: '#ffffff',
+          closingPointOutlineColor: PLOT,
+          closingPointWidth: 6,
+          closingPointOutlineWidth: 2,
+        },
+      }),
+      new TerraDrawSelectMode({
+        allowManualDeselection: false,
+        flags: {
+          polygon: {
+            feature: {
+              draggable: true,
+              validation,
+              coordinates: { draggable: true, midpoints: true, deletable: true },
+            },
+          },
+        },
+        styles: {
+          selectedPolygonColor: PLOT,
+          selectedPolygonFillOpacity: 0.1,
+          selectedPolygonOutlineColor: PLOT,
+          selectedPolygonOutlineWidth: 2.5,
+          selectionPointColor: '#ffffff',
+          selectionPointOutlineColor: PLOT,
+          selectionPointWidth: 6,
+          selectionPointOutlineWidth: 2,
+          midPointColor: PLOT,
+          midPointOutlineColor: '#ffffff',
+          midPointWidth: 4,
+          midPointOutlineWidth: 1,
+        },
+      }),
+      new TerraDrawRenderMode({ modeName: 'static', styles: {} }),
+    ],
+  });
+  draw.start();
+  draw.setMode('static');
+
+  const currentPlot = () => draw.getSnapshot().find((f) => f.geometry.type === 'Polygon' && !f.properties?.currentlyDrawing);
+
+  const emit = () => {
+    const f = currentPlot();
+    if (!f) return onChange(null);
+    const ring = openRing((f.geometry as GeoJSON.Polygon).coordinates[0] as LngLat[]);
+    onChange(ring.length >= 3 ? ring : null);
+  };
+
+  let rafPending = false;
+  draw.on('change', () => {
+    if (draw.getMode() !== 'select' || rafPending) return;
+    rafPending = true;
+    requestAnimationFrame(() => {
+      rafPending = false;
+      emit();
+    });
+  });
+
+  draw.on('finish', (id, ctx) => {
+    if (ctx.mode === 'polygon' && ctx.action === 'draw') {
+      // keep only the new polygon
+      const others = draw.getSnapshot().filter((f) => f.id !== id).map((f) => f.id!);
+      if (others.length) draw.removeFeatures(others);
+      draw.setMode('select');
+      draw.selectFeature(id);
+      onModeChange?.(false);
+      emit();
+    }
+  });
+
+  return {
+    startDrawing() {
+      draw.clear();
+      draw.setMode('polygon');
+      onModeChange?.(true);
+      onChange(null);
+    },
+    setPlot(ring) {
+      draw.clear();
+      const closed = [...ring, ring[0]];
+      const [res] = draw.addFeatures([
+        { type: 'Feature', geometry: { type: 'Polygon', coordinates: [closed] }, properties: { mode: 'polygon' } },
+      ]);
+      draw.setMode('select');
+      if (res?.valid && res.id != null) draw.selectFeature(res.id);
+      onModeChange?.(false);
+      emit();
+    },
+    clear() {
+      draw.clear();
+      draw.setMode('static');
+      onModeChange?.(false);
+      onChange(null);
+    },
+    destroy() {
+      draw.stop();
+    },
+  };
+}
