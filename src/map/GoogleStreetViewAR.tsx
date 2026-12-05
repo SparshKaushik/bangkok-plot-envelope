@@ -3,12 +3,20 @@
 // The three.js scene uses the project-wide local frame (+X east, +Y north, +Z up), so
 // designObject() / envelopeObject() mount unchanged at the plot origin's offset from the
 // panorama. The overlay camera sits at the panorama (0, 0, eyeHeight) and copies the
-// panorama's heading / pitch / zoom every frame they change (see streetViewMath.ts).
-// The vertical FOV follows Google's long-axis law, so portrait phones match too.
+// panorama's heading / pitch / zoom with Google's measured projection (streetViewMath.ts).
 //
-// Viewpoints: "Near side" queries 8 m off the frontage (plot side of the road); "Across road"
-// queries 0.9 x road width out (22-44 m) to frame tall towers. Fine-tune nudges (heading,
-// ground, lateral, depth) correct urban-canyon GPS / compass drift of the panorama position.
+// Pixel lock depends on drawing in the SAME frame as Google: it fires pov_changed / zoom_changed
+// inside its own requestAnimationFrame callback, right before it draws. Our renders therefore run
+// in a microtask (same task, before paint) — a rAF of our own ran before Google's in that frame and
+// always showed the previous POV, so the model trailed the photo by a frame (24-80 px) while
+// spinning. Moving to another panorama, Google plays a fly-through (a translated camera no
+// rotation-only overlay can match), getPosition() still returns the OLD panorama for ~100 ms and the
+// old image stays on screen until the new panorama's first tile has loaded, so the overlay is hidden
+// for the move and fades back in, re-anchored, once Google shows the new panorama.
+//
+// Viewpoint: always the near side — the panorama nearest a point in the near half of the road off
+// the longest frontage. Fine-tune nudges (heading, ground, lateral, depth) correct urban-canyon
+// GPS / compass drift of the panorama position.
 //
 // API key privacy: a user-supplied key lives only in React state. It is never written to
 // localStorage / sessionStorage / cookies / IndexedDB / the URL; its only use is the Maps
@@ -24,21 +32,25 @@ import { designObject } from './designMesh';
 import { envelopeObject, type EnvelopeStyle } from './envelopeMesh';
 import { disposeGroup } from './meshes';
 import {
+  NAV_INTENT_MS,
   STREET_VIEW_EYE_HEIGHT,
   alignmentShift,
   applyStreetViewPov,
   bearingDeg,
   distanceToRings,
   latLngOffsetMeters,
-  pickStreetViewpoints,
+  panoramaSettled,
+  parseStreetViewTileUrl,
+  pickNearSideViewpoint,
   pointSegmentDistance,
+  streetViewFocalPx,
   streetViewUrl,
 } from './streetViewMath';
 
 export interface GoogleStreetViewARProps {
   plot: PlotGeom;
   roadEdgeIndices: number[];
-  /** Optional road width (m) per plot edge index; sizes the "Across road" viewpoint. */
+  /** Optional road width (m) per plot edge index; places the near-side panorama query in the near half of the road. */
   roadWidths?: Record<number, number>;
   designs: Design[];
   selectedDesign: number;
@@ -64,6 +76,8 @@ interface GPanorama {
   getPov(): { heading: number; pitch: number };
   getZoom(): number;
   getPosition(): GLatLng | null | undefined;
+  getPano(): string;
+  getLocation(): { latLng?: GLatLng | null; pano?: string } | null | undefined;
   setVisible(v: boolean): void;
   addListener(event: string, fn: () => void): GListener;
 }
@@ -92,6 +106,39 @@ const win = () => window as unknown as SvWindow;
 
 const BUILT_IN_KEY: string = ((import.meta.env.VITE_GOOGLE_MAPS_KEY as string | undefined) ?? '').trim();
 const SDK_TIMEOUT_MS = 20_000;
+
+// Street View imagery this page has loaded, from Resource Timing (tile URLs carry `panoid=` and
+// `zoom=`): panoramas with any tile, and the start of each panorama's latest detail (zoom >= 1)
+// request. Google prefetches only zoom-0 tiles of neighbours and asks for detail once a panorama is
+// on screen. Module-level so it survives re-opening the viewer (re-used tiles may not be re-reported).
+const tileSeenAt = new Map<string, number>();
+const detailStartAt = new Map<string, number>();
+let tileRequestsObservable = false;
+function remember(m: Map<string, number>, id: string, t: number) {
+  m.delete(id); // re-insert: keeps recency order for the size cap
+  m.set(id, t);
+  if (m.size > 256) {
+    const oldest = m.keys().next().value;
+    if (oldest !== undefined) m.delete(oldest);
+  }
+}
+function observeStreetViewTiles(): () => void {
+  try {
+    const obs = new PerformanceObserver((list) => {
+      for (const e of list.getEntries() as PerformanceResourceTiming[]) {
+        const tile = parseStreetViewTileUrl(e.name);
+        if (!tile) continue;
+        tileRequestsObservable = true;
+        remember(tileSeenAt, tile.pano, e.responseEnd || e.startTime);
+        if (tile.zoom >= 1) remember(detailStartAt, tile.pano, e.startTime);
+      }
+    });
+    obs.observe({ type: 'resource', buffered: true });
+    return () => obs.disconnect();
+  } catch {
+    return () => {};
+  }
+}
 
 let sdkPromise: Promise<GoogleNS> | null = null;
 let sdkKey: string | null = null;
@@ -285,7 +332,7 @@ const CSS = `
 .sv-sub-m{display:inline;color:#9aa4b5;font-weight:400;font-size:11px;font-variant-numeric:tabular-nums}
 .sv-btn{padding:4px 8px;border-radius:8px}
 .sv-btn.sv-x{width:28px;height:28px;font-size:16px}
-.sv-bottom{bottom:6px;padding:6px 8px;gap:5px;width:calc(100vw - 12px);max-height:42vh;overflow-y:auto;border-radius:10px}
+.sv-bottom{bottom:30px;padding:6px 8px;gap:5px;width:calc(100vw - 12px);max-height:42vh;overflow-y:auto;border-radius:10px}
 .sv-row{gap:6px}
 .sv-seg{padding:2px;gap:2px}
 .sv-seg button{padding:4px 7px;font-size:12px}
@@ -329,7 +376,6 @@ export function GoogleStreetViewAR(props: GoogleStreetViewARProps) {
   const [groundNudge, setGroundNudge] = useState(0);
   const [lateralNudge, setLateralNudge] = useState(0);
   const [depthNudge, setDepthNudge] = useState(0);
-  const [side, setSide] = useState<'near' | 'across'>('near');
 
   const { B: showB, C: showC } = props.showEnvelopes;
   useEffect(() => setEnvShow({ B: showB, C: showC }), [showB, showC]);
@@ -337,16 +383,15 @@ export function GoogleStreetViewAR(props: GoogleStreetViewARProps) {
   // Keyed by value so a parent passing a fresh array each render doesn't re-query the panorama.
   const roadKey = roadEdgeIndices.join(',');
   const widthKey = props.roadWidths ? JSON.stringify(props.roadWidths) : '';
-  const viewpoints = useMemo(
+  const start = useMemo(
     () =>
-      pickStreetViewpoints(
+      pickNearSideViewpoint(
         plot,
         roadKey ? roadKey.split(',').map(Number) : [],
         widthKey ? (JSON.parse(widthKey) as Record<number, number>) : undefined,
       ),
     [plot, roadKey, widthKey],
   );
-  const start = viewpoints[side];
   const design = designs[selectedDesign];
 
   // --- DOM + render refs ------------------------------------------------------------------------
@@ -370,10 +415,8 @@ export function GoogleStreetViewAR(props: GoogleStreetViewARProps) {
     width: number;
     height: number;
   } | null>(null);
-  const frame = useRef(0);
 
   const renderNow = useCallback(() => {
-    frame.current = 0;
     const t = three.current;
     if (!t) return;
     const p = panoramaRef.current;
@@ -387,14 +430,21 @@ export function GoogleStreetViewAR(props: GoogleStreetViewARProps) {
     const [sx, sy] = alignmentShift(dx, dy, L.lateralNudge, L.depthNudge);
     t.anchor.position.set(dx + sx, dy + sy, L.groundNudge);
     t.camera.position.set(0, 0, STREET_VIEW_EYE_HEIGHT);
+    // Read the POV at draw time: it is exactly what Google is drawing in this frame.
     const pov = p.getPov();
-    const zoom = p.getZoom();
-    applyStreetViewPov(t.camera, pov.heading, pov.pitch, Number.isFinite(zoom) ? zoom : 1, t.width / t.height, live.current.headingNudge);
+    applyStreetViewPov(t.camera, pov.heading, pov.pitch, p.getZoom(), t.width / t.height, L.headingNudge);
     t.renderer.render(t.scene, t.camera);
   }, []);
 
+  // Coalesce bursts of events into one render that still lands in the current frame (see header).
+  const queued = useRef(false);
   const requestRender = useCallback(() => {
-    if (!frame.current) frame.current = requestAnimationFrame(renderNow);
+    if (queued.current) return;
+    queued.current = true;
+    queueMicrotask(() => {
+      queued.current = false;
+      renderNow();
+    });
   }, [renderNow]);
 
   // --- three.js lifecycle ---------------------------------------------------------------------
@@ -425,17 +475,16 @@ export function GoogleStreetViewAR(props: GoogleStreetViewARProps) {
     const ro = new ResizeObserver(() => {
       const t = three.current;
       if (!t) return;
+      // Same CSS box as Google's canvas (both fill .sv-root); the aspect must match it exactly.
       const r = canvas.getBoundingClientRect();
-      t.width = Math.max(1, Math.round(r.width));
-      t.height = Math.max(1, Math.round(r.height));
-      t.renderer.setSize(t.width, t.height, false);
+      t.width = Math.max(1, r.width);
+      t.height = Math.max(1, r.height);
+      t.renderer.setSize(Math.round(t.width), Math.round(t.height), false);
       requestRender();
     });
     ro.observe(canvas);
     return () => {
       ro.disconnect();
-      if (frame.current) cancelAnimationFrame(frame.current);
-      frame.current = 0;
       disposeGroup(anchor);
       renderer.dispose();
       three.current = null;
@@ -522,8 +571,146 @@ export function GoogleStreetViewAR(props: GoogleStreetViewARProps) {
     const listeners: GListener[] = [];
     let host: HTMLDivElement | null = null;
     let panorama: GPanorama | null = null;
+    let stopTransitions = () => {};
     setStatus('loading');
     setMessage('');
+
+    /**
+     * Keeps the overlay locked while the user rotates / zooms (render in the same frame) and hides it
+     * while they walk to another panorama: hide on pano_changed, or on a repeated POV (a fly-through
+     * frame) soon after a click / key / move; show again, re-anchored at the new position, once
+     * panoramaSettled() says Google is showing the new panorama (measured sequence in
+     * streetViewMath.ts). Returns a cleanup function.
+     */
+    const trackPanoramaMoves = (P: GPanorama, el: HTMLElement, firstPano: string, out: GListener[]) => {
+      const canvas = canvasRef.current;
+      let settledPano = firstPano; // panorama whose position panoPosRef currently holds
+      let hidden = false;
+      let hiddenAt = 0;
+      let lastStep = -Infinity; // last fly-through frame / scene step (a repeated, unchanged POV)
+      let movedSinceHide = false; // a position_changed arrived since we hid
+      let intentAt = -Infinity; // last click on the photo / navigation key / panorama change
+      let lastView: { h: number; p: number; f: number } | null = null;
+      let timer = 0;
+      // Animation frames rendered since lastStep, counted while hidden: during a GPU stall timers
+      // keep firing but nothing is drawn, so time alone could return the overlay over a held frame.
+      let frames = 0;
+      let raf = 0;
+      const countFrame = () => {
+        frames++;
+        raf = hidden ? requestAnimationFrame(countFrame) : 0;
+      };
+      const stopTiles = observeStreetViewTiles();
+      const setHidden = (h: boolean) => {
+        if (hidden === h || !canvas) return;
+        hidden = h;
+        canvas.style.transition = h ? 'none' : 'opacity .18s ease-out';
+        canvas.style.opacity = h ? '0' : '';
+      };
+      // getPosition() keeps returning the previous panorama's position until the new panorama's
+      // metadata (and with it getLocation()) has arrived.
+      const locationSynced = () => {
+        const loc = P.getLocation();
+        return loc?.pano ? loc.pano === P.getPano() : movedSinceHide;
+      };
+      const syncPosition = () => {
+        const ll = P.getPosition();
+        if (!ll) return;
+        const next: LngLat = [ll.lng(), ll.lat()];
+        const prev = panoPosRef.current;
+        panoPosRef.current = next;
+        if (!prev || prev[0] !== next[0] || prev[1] !== next[1]) setPano((s) => (s ? { ...s, pos: next } : { pos: next }));
+      };
+      const settle = () => {
+        timer = 0;
+        const pano = P.getPano();
+        const settled = panoramaSettled({
+          now: performance.now(),
+          hiddenAt,
+          lastStep,
+          frames,
+          locationSynced: locationSynced(),
+          moved: pano !== settledPano,
+          tilesObservable: tileRequestsObservable,
+          imagery: tileSeenAt.has(pano),
+          detailStart: detailStartAt.get(pano),
+        });
+        if (settled) {
+          syncPosition();
+          settledPano = pano;
+          setHidden(false);
+          requestRender();
+        } else timer = window.setTimeout(settle, 50);
+      };
+      const beginTransition = () => {
+        const now = performance.now();
+        lastStep = now;
+        frames = 0;
+        if (!hidden) {
+          hiddenAt = now;
+          movedSinceHide = false;
+          setHidden(true);
+        }
+        if (!raf) raf = requestAnimationFrame(countFrame);
+        if (!timer) timer = window.setTimeout(settle, 50);
+      };
+      out.push(
+        P.addListener('pano_changed', () => {
+          if (P.getPano() === settledPano) return;
+          intentAt = performance.now();
+          beginTransition();
+        }),
+        P.addListener('position_changed', () => {
+          movedSinceHide = true;
+          if (!hidden && locationSynced()) {
+            syncPosition();
+            settledPano = P.getPano();
+          }
+          requestRender();
+        }),
+        P.addListener('pov_changed', () => {
+          const v = P.getPov();
+          const t = three.current;
+          // Compare what is rendered: Google re-sets zoom without changing the view (1 ->
+          // 1.0000000000000002 when click-to-go starts; 1 -> 2.1138 on a phone's first touch, where
+          // both are clamped to vFov 90°).
+          const view = { h: v.heading, p: v.pitch, f: t ? streetViewFocalPx(P.getZoom(), t.width, t.height) : P.getZoom() };
+          const last = lastView;
+          const same = !!last && Math.abs(view.h - last.h) < 1e-6 && Math.abs(view.p - last.p) < 1e-6 && Math.abs(view.f - last.f) < 1e-3;
+          lastView = view;
+          // Google re-emits an unchanged POV on every fly-through frame (it moves the camera, not the
+          // view direction). The end of a zoom animation does the same, hence the intent gate.
+          if (same && (hidden || performance.now() - intentAt < NAV_INTENT_MS)) beginTransition();
+          requestRender();
+        }),
+        P.addListener('zoom_changed', requestRender),
+      );
+      let down: { x: number; y: number; t: number } | null = null;
+      const onDown = (e: PointerEvent) => {
+        down = { x: e.clientX, y: e.clientY, t: performance.now() };
+      };
+      const onUp = (e: PointerEvent) => {
+        const d = down;
+        down = null;
+        if (!d || !(e.target instanceof HTMLCanvasElement)) return; // controls are DOM buttons
+        if (Math.hypot(e.clientX - d.x, e.clientY - d.y) < 8 && performance.now() - d.t < 800) intentAt = performance.now();
+      };
+      const onKey = (e: KeyboardEvent) => {
+        if (e.key === 'ArrowUp' || e.key === 'ArrowDown') intentAt = performance.now();
+      };
+      el.addEventListener('pointerdown', onDown, true);
+      el.addEventListener('pointerup', onUp, true);
+      el.addEventListener('keydown', onKey, true);
+      return () => {
+        window.clearTimeout(timer);
+        cancelAnimationFrame(raf);
+        stopTiles();
+        el.removeEventListener('pointerdown', onDown, true);
+        el.removeEventListener('pointerup', onUp, true);
+        el.removeEventListener('keydown', onKey, true);
+        setHidden(false);
+      };
+    };
 
     (async () => {
       try {
@@ -562,18 +749,7 @@ export function GoogleStreetViewAR(props: GoogleStreetViewARProps) {
         });
         panoramaRef.current = panorama;
         panoPosRef.current = pos;
-        const sync = () => {
-          const p = panorama?.getPosition();
-          if (p) {
-            const next: LngLat = [p.lng(), p.lat()];
-            const prev = panoPosRef.current;
-            panoPosRef.current = next;
-            if (!prev || prev[0] !== next[0] || prev[1] !== next[1]) setPano((s) => (s ? { ...s, pos: next } : { pos: next }));
-          }
-          requestRender();
-        };
-        for (const ev of ['pov_changed', 'zoom_changed', 'position_changed', 'pano_changed'])
-          listeners.push(panorama.addListener(ev, sync));
+        stopTransitions = trackPanoramaMoves(panorama, host, data.location.pano, listeners);
         setPano({ pos, date: data.imageDate, description: data.location.description });
         if (!authFailedKeys.has(activeKey)) setStatus('ready');
       } catch (e) {
@@ -586,6 +762,7 @@ export function GoogleStreetViewAR(props: GoogleStreetViewARProps) {
 
     return () => {
       cancelled = true;
+      stopTransitions();
       listeners.forEach((l) => l.remove());
       try {
         panorama?.setVisible(false);
@@ -829,25 +1006,6 @@ export function GoogleStreetViewAR(props: GoogleStreetViewARProps) {
             )}
           </div>
           <div className="sv-row">
-            <div className="sv-seg" role="radiogroup" aria-label="Viewpoint side of the road">
-              {(
-                [
-                  ['near', 'Near side', 'Panorama on the plot’s side of the road, just outside the frontage'],
-                  ['across', 'Across road', `Panorama across the ~${Math.round(viewpoints.roadWidth)} m road — frames tall towers in full`],
-                ] as const
-              ).map(([k, label, title]) => (
-                <button
-                  key={k}
-                  role="radio"
-                  aria-checked={side === k}
-                  className={side === k ? 'sv-on' : ''}
-                  title={title}
-                  onClick={() => setSide(k)}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
             <label className="sv-label">
               Opacity <b>{Math.round(opacity * 100)}%</b>
               <input

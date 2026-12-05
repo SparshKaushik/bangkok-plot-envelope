@@ -4,6 +4,22 @@
 //   +X = East, +Y = North, +Z = Up, in local metres.
 // The AR camera therefore uses camera.up = (0, 0, 1), and design/envelope groups mount with
 // zero axis swapping at the plot origin's offset from the panorama.
+//
+// Calibration — measured, not fitted by eye. Google's WebGL Street View draws the panorama sphere
+// with one model-view-projection uniform. Decomposing that live matrix in Chromium (Maps JS
+// "weekly", Dec 2026) for zoom 0–5 on 1440x900, 1280x720 and 800x1200 (DPR 1), 390x844 (DPR 1, and
+// DPR 3 with a phone user agent) and 844x390 (DPR 3, phone) gives, to < 0.01 px:
+//   • a centred pinhole projection with square pixels (no principal-point offset, no skew);
+//   • focal length f = (W / 2) · 2^(zoom − 1) CSS px, i.e. tan(hFov / 2) = 2^(1 − zoom), anchored to
+//     the viewport WIDTH, with zoom clamped to [0, 4] (setZoom(5) reads back and renders as 4);
+//   • the VERTICAL field of view clamped to [15°, 90°]. That clamp is what makes portrait phones
+//     look "long-axis anchored" at zoom 1 (390x844 renders vFov 90° for every zoom up to ≈ 2.1) and
+//     what stops landscape canvases widening past vFov 90° (1440x900: zoom 0 and 0.25 are identical);
+//   • camera rotation = yaw(heading) then pitch, zero roll, in a level ENU frame (Google levels the
+//     car's own tilt); the rendered heading / pitch / zoom always equal that frame's getPov() /
+//     getZoom(), including mid-drag, inertia and animated zoom.
+// So an overlay camera built from getPov() + getZoom() + the viewport size, rendered in the same
+// frame, is pixel-identical to Google's for any rotation or zoom.
 import * as THREE from 'three';
 import { makeFrame, type LngLat, type XY } from '../geo/local';
 import type { PlotEdge, PlotGeom } from '../geo/plot';
@@ -13,22 +29,19 @@ const R = 6371008.8; // mean Earth radius, m (same constant as geo/local.ts)
 
 /** Default Street View camera height above the road (the car's roof rig), metres. */
 export const STREET_VIEW_EYE_HEIGHT = 2.5;
-/** Near-curb panorama query offset: just outside the frontage, on the plot's own side of the road, metres. */
+/** Near-curb panorama query offset when the road width is unknown, metres (plot side of the road). */
 export const STREET_NEAR_OFFSET = 8;
-/** Default query offset for `pickInitialStreetPoint` (kept for backward compatibility; now the near-curb 8 m). */
+/** Default query offset for `pickInitialStreetPoint` (the near-curb offset). */
 export const STREET_QUERY_OFFSET = STREET_NEAR_OFFSET;
-/** Road width assumed when the road edge has no known width, metres. */
-export const DEFAULT_ROAD_WIDTH = 20;
-/** Bounds of the across-the-road query offset, metres. */
-export const ACROSS_MIN_OFFSET = 22;
-export const ACROSS_MAX_OFFSET = 44;
-/**
- * Google's WebGL Street View never widens past this effective zoom (measured: zoom 0 on a 1440x900
- * viewport gives vFov ≈ 66°, i.e. the same as zoom ≈ 0.94, not the 127°-wide log2 extrapolation).
- */
-export const STREET_VIEW_MIN_ZOOM = 0.94;
-export const MIN_VFOV = 10;
-export const MAX_VFOV = 110;
+/** Zoom range Google's viewer renders (setZoom(5) reads back and renders as 4). */
+export const STREET_VIEW_MIN_ZOOM = 0;
+export const STREET_VIEW_MAX_ZOOM = 4;
+/** Google clamps the vertical field of view of the viewport to this range, degrees. */
+export const STREET_VIEW_MIN_VFOV = 15;
+export const STREET_VIEW_MAX_VFOV = 90;
+/** Aliases kept for existing callers. */
+export const MIN_VFOV = STREET_VIEW_MIN_VFOV;
+export const MAX_VFOV = STREET_VIEW_MAX_VFOV;
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 
@@ -58,46 +71,47 @@ export function normDeg(a: number): number {
 
 const safeAspect = (aspect: number) => (Number.isFinite(aspect) && aspect > 0 ? aspect : 1);
 
-/** Zoom Google actually renders at: non-finite → 1, and never wider than STREET_VIEW_MIN_ZOOM. */
+/** Zoom Google actually renders at: non-finite → 1, then clamped to [0, 4]. */
 export function streetViewEffectiveZoom(zoom: number): number {
-  return Math.max(STREET_VIEW_MIN_ZOOM, Number.isFinite(zoom) ? zoom : 1);
+  return clamp(Number.isFinite(zoom) ? zoom : 1, STREET_VIEW_MIN_ZOOM, STREET_VIEW_MAX_ZOOM);
 }
 
 /**
- * Field of view of the Street View viewport for a zoom and canvas aspect (width / height).
- *
- * Measured optically against the live JS API WebGL viewer, zoom is a log2 magnification of a
- * rectilinear projection anchored to the LONGER viewport axis:
- *   tan(fovLong / 2) = 2^(1 - max(0.94, zoom))
- * so landscape canvases get 90° horizontal at zoom 1 while portrait canvases get 90° VERTICAL
- * (390x844: vFov ≈ 90.3°, hFov ≈ 49.3°). Assuming "90° horizontal" on a portrait phone inflated
- * vFov to 110°, shrinking the overlay ~1.4x and floating its base metres above the road.
- *
- * `vFovDeg` is clamped to [MIN_VFOV, MAX_VFOV]; `hFovDeg` is what that (possibly clamped) vertical
- * FOV gives at this aspect, i.e. exactly what a three.js PerspectiveCamera renders.
+ * Field of view of the Street View viewport for a zoom and viewport aspect (width / height):
+ * tan(hFov / 2) = 2^(1 − zoom), then the vertical FOV clamped to [15°, 90°] (see the header).
+ * `hFovDeg` is always consistent with `vFovDeg` at this aspect, i.e. exactly what a three.js
+ * PerspectiveCamera with `fov = vFovDeg` renders.
  */
 export function streetViewFov(zoom: number, aspect: number): { hFovDeg: number; vFovDeg: number } {
   const a = safeAspect(aspect);
-  const tanLongHalf = Math.pow(2, 1 - streetViewEffectiveZoom(zoom));
-  const tanVHalf = a >= 1 ? tanLongHalf / a : tanLongHalf;
-  const vFovDeg = clamp((2 * Math.atan(tanVHalf)) / DEG, MIN_VFOV, MAX_VFOV);
+  const tanH = Math.pow(2, 1 - streetViewEffectiveZoom(zoom));
+  const vFovDeg = clamp((2 * Math.atan(tanH / a)) / DEG, STREET_VIEW_MIN_VFOV, STREET_VIEW_MAX_VFOV);
   const hFovDeg = (2 * Math.atan(Math.tan((vFovDeg / 2) * DEG) * a)) / DEG;
   return { hFovDeg, vFovDeg };
 }
 
 /**
- * Horizontal FOV of the Street View viewport (degrees). `aspect` defaults to 1, where the long
- * axis and the horizontal coincide: 90° at zoom 1, ~53° at 2, ~28° at 3, and ~92.4° for any zoom
- * at or below the 0.94 floor. Pass the real aspect for portrait canvases.
+ * Focal length of Google's Street View projection in CSS pixels for a `width` x `height` viewport:
+ * (width / 2) · 2^(zoom − 1), clamped so the vertical FOV stays within [15°, 90°]. A world
+ * direction at angle θ off the view axis lands f · tan θ pixels from the viewport centre.
+ */
+export function streetViewFocalPx(zoom: number, width: number, height: number): number {
+  const w = Number.isFinite(width) && width > 0 ? width : 1;
+  const h = Number.isFinite(height) && height > 0 ? height : 1;
+  const { vFovDeg } = streetViewFov(zoom, w / h);
+  return h / 2 / Math.tan((vFovDeg / 2) * DEG);
+}
+
+/**
+ * Horizontal FOV of the Street View viewport (degrees). `aspect` defaults to 1. On landscape
+ * viewports this is 2·atan(2^(1 − zoom)) — 90° at zoom 1, ~53.1° at 2, ~28.1° at 3 — until the
+ * vertical clamp binds (1440x900: ~116° at zoom ≤ 0.32, ~23.8° at zoom 4).
  */
 export function streetViewHorizontalFovDeg(zoom: number, aspect = 1): number {
   return streetViewFov(zoom, aspect).hFovDeg;
 }
 
-/**
- * three.js PerspectiveCamera.fov (vertical, degrees) for a Street View zoom and canvas aspect
- * (width / height). See `streetViewFov` for the long-axis law. Clamped to [10, 110].
- */
+/** three.js PerspectiveCamera.fov (vertical, degrees) for a Street View zoom and viewport aspect. */
 export function streetViewVerticalFovDeg(zoom: number, aspect: number): number {
   return streetViewFov(zoom, aspect).vFovDeg;
 }
@@ -113,9 +127,10 @@ export function povDirection(headingDeg: number, pitchDeg: number): [number, num
 }
 
 /**
- * Orients `camera` (at whatever position the caller set) to match a Street View POV.
- * `headingOffsetDeg` is a user nudge for compass drift; pitch is clamped just short of ±90°
- * so lookAt never degenerates against the Z-up vector.
+ * Orients `camera` (at whatever position the caller set) to match a Street View POV: yaw by
+ * heading, then pitch, no roll — Google's own camera model. `aspect` is the viewport width /
+ * height. `headingOffsetDeg` is a user nudge for compass drift; pitch is clamped just short of
+ * ±90° so lookAt never degenerates against the Z-up vector.
  */
 export function applyStreetViewPov(
   camera: THREE.PerspectiveCamera,
@@ -148,7 +163,7 @@ export interface StreetPoint {
 }
 
 /** The road frontage to stand on: the longest known road edge, else the longest edge. */
-function frontageEdge(plot: PlotGeom, roadEdgeIndices: number[]): PlotEdge | null {
+export function frontageEdge(plot: PlotGeom, roadEdgeIndices: number[]): PlotEdge | null {
   const usable = plot.edges.filter((e) => e.length > 1e-6);
   const roads = roadEdgeIndices.map((i) => plot.edges[i]).filter((e) => e && e.length > 1e-6);
   const pool = roads.length ? roads : usable;
@@ -175,34 +190,22 @@ export function pickInitialStreetPoint(plot: PlotGeom, roadEdgeIndices: number[]
   return pointOffEdge(plot, frontageEdge(plot, roadEdgeIndices), offset);
 }
 
-/** Across-the-road query offset for a road of `roadWidth` metres: 0.9 × width, clamped to [22, 44]. */
-export function acrossRoadOffset(roadWidth?: number | null): number {
-  const w = roadWidth && Number.isFinite(roadWidth) && roadWidth > 0 ? roadWidth : DEFAULT_ROAD_WIDTH;
-  return Math.max(ACROSS_MIN_OFFSET, Math.min(ACROSS_MAX_OFFSET, w * 0.9));
-}
-
-export interface StreetViewpoints {
-  /** Near curb, 8 m out from the frontage midpoint (plot side of the road). */
-  near: StreetPoint;
-  /** Opposite side of the road, far enough back to frame a tall tower. */
-  across: StreetPoint;
-  /** Road width used for `across` (known width, or DEFAULT_ROAD_WIDTH). */
-  roadWidth: number;
+/**
+ * How far into the road to look for the near-side panorama: the middle of the near half of the
+ * carriageway (a quarter of the road width, clamped to 4–10 m), or 8 m when the width is unknown.
+ */
+export function nearSideOffset(roadWidth?: number | null): number {
+  if (!roadWidth || !Number.isFinite(roadWidth) || roadWidth <= 0) return STREET_NEAR_OFFSET;
+  return clamp(roadWidth / 4, 4, 10);
 }
 
 /**
- * Two panorama query points off the best road frontage (same edge as `pickInitialStreetPoint`):
- * one at the near curb and one across the road. `roadWidths` is keyed by plot edge index.
+ * The near-side panorama query point: off the midpoint of the best road frontage (same edge as
+ * `pickInitialStreetPoint`), in the near half of the road. `roadWidths` is keyed by plot edge index.
  */
-export function pickStreetViewpoints(plot: PlotGeom, roadEdgeIndices: number[], roadWidths?: Record<number, number>): StreetViewpoints {
+export function pickNearSideViewpoint(plot: PlotGeom, roadEdgeIndices: number[], roadWidths?: Record<number, number>): StreetPoint {
   const edge = frontageEdge(plot, roadEdgeIndices);
-  const known = edge ? roadWidths?.[edge.index] : undefined;
-  const roadWidth = known && Number.isFinite(known) && known > 0 ? known : DEFAULT_ROAD_WIDTH;
-  return {
-    near: pointOffEdge(plot, edge, STREET_NEAR_OFFSET),
-    across: pointOffEdge(plot, edge, acrossRoadOffset(roadWidth)),
-    roadWidth,
-  };
+  return pointOffEdge(plot, edge, nearSideOffset(edge ? roadWidths?.[edge.index] : undefined));
 }
 
 /**
@@ -255,3 +258,86 @@ export function streetViewUrl(pos: LngLat, heading: number, pitch = 0, fov = 90)
 
 /** Earth radius used by the local frame; exported for tests. */
 export const EARTH_RADIUS = R;
+
+// ---------------------------------------------------------------------------------------------
+// Moving between panoramas. Measured in Chromium against live Street View (link arrows, click-to-go,
+// arrow keys, revisits; desktop and phone): pano_changed; often fly-through frames (a translated
+// camera no rotation-only overlay can match); the new location metadata (until then getPosition()
+// is still the OLD panorama); two "scene ready" steps around the new panorama's zoom-0 tile; the
+// first frame of the new panorama; then its detail tiles. Click-to-go and the arrow keys fly first
+// and change panorama at the end. Every fly frame and scene step re-emits pov_changed with an
+// unchanged POV. Google prefetches only zoom-0 tiles of neighbouring panoramas and requests detail
+// (zoom >= 1) once a panorama is on screen, which makes a detail request the "it is showing" signal.
+
+/** After a move the overlay returns once the new panorama's detail was requested and no step came for this long, ms. */
+export const FLY_SETTLE_MS = 300;
+/** ...or, when Google had the imagery already (prefetched / revisited, so it requests nothing), this long after the last step, ms. */
+export const IMAGERY_SETTLE_MS = 1500;
+/** ...or, where the browser does not report Google's tile requests at all, this long after the last step, ms. */
+export const BLIND_SETTLE_MS = 1500;
+/**
+ * ...or this long when the panorama has not changed (yet): click-to-go and the arrow keys fly first
+ * and change panorama only once the target is ready; a click that does not navigate rarely flies, ms.
+ */
+export const NO_MOVE_SETTLE_MS = 2000;
+/**
+ * ...and only once the page has rendered this many animation frames since the last step. A slow GPU
+ * can stall rendering for seconds right after the new imagery arrived (timers keep firing, frames
+ * do not), and Google draws the new panorama in the first frames it gets.
+ */
+export const SETTLE_MIN_FRAMES = 3;
+/** ...but never longer than this, ms. */
+export const TRANSITION_MAX_MS = 8000;
+/**
+ * A repeated (unchanged) POV within this long after a click on the photo, an arrow key or a
+ * panorama change is a fly-through frame (Google may start the fly ~0.3 s after pano_changed), ms.
+ */
+export const NAV_INTENT_MS = 2500;
+
+/** Panorama id and zoom level of a Street View tile request URL (`…?panoid=…&zoom=…`), else null. */
+export function parseStreetViewTileUrl(url: string): { pano: string; zoom: number } | null {
+  const m = /[?&]panoid=([^&#]+)/.exec(url);
+  if (!m) return null;
+  let pano = m[1];
+  try {
+    pano = decodeURIComponent(pano);
+  } catch {
+    /* keep raw */
+  }
+  const z = /[?&]zoom=(\d+)/.exec(url);
+  return { pano, zoom: z ? Number(z[1]) : 0 };
+}
+
+/** What is known about a move in progress (times in ms on one clock, e.g. performance.now()). */
+export interface PanoramaTransition {
+  now: number;
+  /** When the overlay was hidden for this move. */
+  hiddenAt: number;
+  /** Last fly-through frame / scene step (a repeated, unchanged POV). */
+  lastStep: number;
+  /** Animation frames the page has rendered since lastStep. */
+  frames: number;
+  /** getLocation().pano === getPano(): getPosition() is the new panorama's. */
+  locationSynced: boolean;
+  /** getPano() differs from the panorama the overlay is anchored to. */
+  moved: boolean;
+  /** The browser reports Google's tile requests (Resource Timing). */
+  tilesObservable: boolean;
+  /** Any tile of the current panorama has loaded (prefetch and earlier visits count). */
+  imagery: boolean;
+  /** Start of the latest detail (zoom >= 1) tile request for the current panorama. */
+  detailStart?: number;
+}
+
+/** Whether the overlay may be shown again, re-anchored at the current panorama. */
+export function panoramaSettled(t: PanoramaTransition): boolean {
+  if (t.now - t.hiddenAt >= TRANSITION_MAX_MS) return true;
+  if (!t.locationSynced || t.frames < SETTLE_MIN_FRAMES) return false;
+  const quiet = t.now - t.lastStep;
+  if (!t.moved) return quiet >= NO_MOVE_SETTLE_MS;
+  if (quiet < FLY_SETTLE_MS) return false;
+  if (!t.tilesObservable) return quiet >= BLIND_SETTLE_MS;
+  if (!t.imagery) return false; // no imagery for it yet: the old view is still on screen
+  if ((t.detailStart ?? -Infinity) >= t.hiddenAt) return true; // detail requested: it is on screen
+  return quiet >= IMAGERY_SETTLE_MS;
+}

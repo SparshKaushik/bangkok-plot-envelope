@@ -3,25 +3,38 @@ import * as THREE from 'three';
 import { buildPlot } from '../geo/plot';
 import type { LngLat } from '../geo/local';
 import {
+  BLIND_SETTLE_MS,
   EARTH_RADIUS,
+  FLY_SETTLE_MS,
+  IMAGERY_SETTLE_MS,
   MAX_VFOV,
   MIN_VFOV,
+  NO_MOVE_SETTLE_MS,
+  SETTLE_MIN_FRAMES,
   STREET_NEAR_OFFSET,
   STREET_QUERY_OFFSET,
   STREET_VIEW_EYE_HEIGHT,
+  STREET_VIEW_MAX_VFOV,
+  STREET_VIEW_MAX_ZOOM,
+  STREET_VIEW_MIN_VFOV,
   STREET_VIEW_MIN_ZOOM,
-  acrossRoadOffset,
+  TRANSITION_MAX_MS,
   alignmentShift,
   applyStreetViewPov,
   bearingDeg,
   distanceMeters,
   distanceToRings,
+  frontageEdge,
   latLngOffsetMeters,
+  nearSideOffset,
+  panoramaSettled,
+  parseStreetViewTileUrl,
   pickInitialStreetPoint,
-  pickStreetViewpoints,
+  pickNearSideViewpoint,
   pointSegmentDistance,
   povDirection,
   streetViewEffectiveZoom,
+  streetViewFocalPx,
   streetViewFov,
   streetViewHorizontalFovDeg,
   streetViewUrl,
@@ -43,6 +56,13 @@ function svCamera(heading: number, pitch = 0, zoom = 1, aspect = 16 / 9, offset 
   cam.position.set(0, 0, STREET_VIEW_EYE_HEIGHT);
   applyStreetViewPov(cam, heading, pitch, zoom, aspect, offset);
   return cam;
+}
+
+/** World point -> CSS pixel on a W x H viewport (y down), or null when behind the camera. */
+function toPx(camera: THREE.PerspectiveCamera, W: number, H: number, x: number, y: number, z: number) {
+  const n = toNdc(camera, x, y, z);
+  if (n.w <= 0) return null;
+  return [((n.x + 1) / 2) * W, ((1 - n.y) / 2) * H] as const;
 }
 
 describe('latLngOffsetMeters', () => {
@@ -91,71 +111,164 @@ describe('bearingDeg', () => {
   });
 });
 
-describe('Street View FOV (long-axis law, measured against live Google WebGL)', () => {
-  const LAND = 1440 / 900;
-  const HALF_PORTRAIT = 720 / 900;
-  const PHONE = 390 / 844;
+/**
+ * Focal lengths (CSS px) decomposed from Google's live WebGL Street View model-view-projection
+ * uniform in Chromium, Dec 2026 (desktop UA unless noted). [width, height, zoom, f].
+ * z5 is requested 5 — Google clamps it to 4.
+ */
+const MEASURED: [number, number, number, number][] = [
+  [1440, 900, 0, 450.0],
+  [1440, 900, 0.25, 450.0],
+  [1440, 900, 0.5, 509.12],
+  [1440, 900, 0.75, 605.45],
+  [1440, 900, 0.94, 690.67],
+  [1440, 900, 1, 720.0],
+  [1440, 900, 1.25, 856.23],
+  [1440, 900, 1.5, 1018.23],
+  [1440, 900, 2, 1440.0],
+  [1440, 900, 2.5, 2036.47],
+  [1440, 900, 3, 2880.0],
+  [1440, 900, 4, 3418.09],
+  [1440, 900, 5, 3418.09],
+  [1280, 720, 0, 360.0],
+  [1280, 720, 0.25, 380.55],
+  [1280, 720, 0.75, 538.17],
+  [1280, 720, 1, 640.0],
+  [1280, 720, 2, 1280.0],
+  [1280, 720, 3, 2560.0],
+  [1280, 720, 4, 2734.47],
+  [800, 1200, 0, 600.0],
+  [800, 1200, 1.5, 600.0],
+  [800, 1200, 2, 800.0],
+  [800, 1200, 2.5, 1131.37],
+  [800, 1200, 4, 3200.0],
+  // portrait phone (DPR 1 desktop UA and DPR 3 mobile UA gave identical CSS-px focal lengths)
+  [390, 844, 0, 422.0],
+  [390, 844, 1, 422.0],
+  [390, 844, 2, 422.0],
+  [390, 844, 2.5, 551.54],
+  [390, 844, 3, 780.0],
+  [390, 844, 4, 1560.0],
+  // landscape phone, DPR 3 mobile UA
+  [844, 390, 0, 211.0],
+  [844, 390, 0.5, 298.4],
+  [844, 390, 1, 422.0],
+  [844, 390, 2, 844.0],
+  [844, 390, 3, 1481.17],
+];
 
-  it('matches the optical measurements on a 1440x900 landscape viewport', () => {
-    expect(streetViewVerticalFovDeg(1, LAND)).toBeCloseTo(64.01, 1); // measured 63.99°
-    expect(streetViewHorizontalFovDeg(1, LAND)).toBeCloseTo(90, 6); // measured 89.98°
-    expect(streetViewVerticalFovDeg(2, LAND)).toBeCloseTo(34.71, 1); // measured 34.70°
-    expect(streetViewHorizontalFovDeg(2, LAND)).toBeCloseTo(53.13, 1); // measured 53.12°
+describe('Street View projection (measured from Google’s live WebGL MVP matrix)', () => {
+  it.each(MEASURED)('%i x %i at zoom %d: focal length %d px', (W, H, zoom, f) => {
+    expect(Math.abs(streetViewFocalPx(zoom, W, H) - f)).toBeLessThan(0.01);
   });
 
-  it('clamps zoom 0 to the ~0.94 floor (≈66° vertical, NOT 110°)', () => {
-    const v = streetViewVerticalFovDeg(0, LAND);
-    expect(Math.abs(v - 66.08)).toBeLessThan(0.3); // measured 66.08°
-    expect(streetViewEffectiveZoom(0)).toBe(STREET_VIEW_MIN_ZOOM);
-    expect(streetViewVerticalFovDeg(-3, LAND)).toBeCloseTo(v, 9);
-    expect(streetViewHorizontalFovDeg(0)).toBeCloseTo((2 * Math.atan(Math.pow(2, 1 - STREET_VIEW_MIN_ZOOM))) / DEG, 9); // ≈ 92.4°
+  it('a three.js camera from applyStreetViewPov projects with exactly that focal length', () => {
+    // A point θ off the view axis must land f·tanθ px from the centre — horizontally and vertically.
+    for (const [W, H, zoom, f] of MEASURED) {
+      const cam = svCamera(0, 0, zoom, W / H);
+      const eye = STREET_VIEW_EYE_HEIGHT;
+      for (const deg of [5, 12, 20]) {
+        const t = Math.tan(deg * DEG);
+        const right = toPx(cam, W, H, 100 * t, 100, eye)!;
+        expect(Math.abs(right[0] - (W / 2 + f * t))).toBeLessThan(0.02);
+        expect(Math.abs(right[1] - H / 2)).toBeLessThan(0.02);
+        const up = toPx(cam, W, H, 0, 100, eye + 100 * t)!;
+        expect(Math.abs(up[1] - (H / 2 - f * t))).toBeLessThan(0.02);
+      }
+    }
   });
 
-  it('anchors 90° to the VERTICAL axis on portrait viewports', () => {
-    expect(streetViewVerticalFovDeg(1, HALF_PORTRAIT)).toBeCloseTo(90, 6); // measured 90.25°
-    expect(streetViewHorizontalFovDeg(1, HALF_PORTRAIT)).toBeCloseTo(77.32, 1); // measured 77.56°
-    expect(streetViewVerticalFovDeg(1, PHONE)).toBeCloseTo(90, 6); // measured 90.32°
-    expect(streetViewHorizontalFovDeg(1, PHONE)).toBeCloseTo(49.6, 0); // measured 49.26°
+  it('is width-anchored: tan(hFov/2) = 2^(1 - zoom) until the vertical clamp binds', () => {
+    expect(streetViewHorizontalFovDeg(1, 1440 / 900)).toBeCloseTo(90, 9);
+    expect(streetViewHorizontalFovDeg(2, 1440 / 900)).toBeCloseTo((2 * Math.atan(0.5)) / DEG, 9); // 53.13°
+    expect(streetViewHorizontalFovDeg(0, 844 / 390)).toBeCloseTo((2 * Math.atan(2)) / DEG, 9); // 126.87°: no clamp
+    expect(streetViewVerticalFovDeg(1, 1440 / 900)).toBeCloseTo(64.01, 2); // measured 64.011°
   });
 
-  it('is continuous across the square aspect', () => {
-    expect(streetViewVerticalFovDeg(1, 1)).toBeCloseTo(90, 9);
-    expect(streetViewVerticalFovDeg(1, 1 + 1e-9)).toBeCloseTo(streetViewVerticalFovDeg(1, 1 - 1e-9), 6);
+  it('clamps the vertical FOV to [15°, 90°] — the floor the old 0.94-zoom law got wrong', () => {
+    expect(STREET_VIEW_MAX_VFOV).toBe(90);
+    expect(STREET_VIEW_MIN_VFOV).toBe(15);
+    expect(MAX_VFOV).toBe(90);
+    expect(MIN_VFOV).toBe(15);
+    // 1440x900 zoom 0: vFov 90°, hFov 115.99° (the old law froze it at 66° / 92.4°)
+    expect(streetViewVerticalFovDeg(0, 1.6)).toBeCloseTo(90, 9);
+    expect(streetViewHorizontalFovDeg(0, 1.6)).toBeCloseTo(115.989, 2);
+    // 1440x900 zoom 4: vFov 15° (measured), not 8.9°
+    expect(streetViewVerticalFovDeg(4, 1.6)).toBeCloseTo(15, 9);
+    // portrait phone: zoom does nothing until ~2.1, then narrows
+    const phone = 390 / 844;
+    expect(streetViewVerticalFovDeg(0, phone)).toBeCloseTo(90, 9);
+    expect(streetViewVerticalFovDeg(2, phone)).toBeCloseTo(90, 9);
+    expect(streetViewVerticalFovDeg(3, phone)).toBeCloseTo(56.829, 2);
   });
 
-  it('converts landscape horizontal to vertical through tan, not linearly', () => {
-    const a = 16 / 9;
-    expect(streetViewVerticalFovDeg(1, a)).toBeCloseTo((2 * Math.atan(1 / a)) / DEG, 9); // ≈ 58.7°
+  it('clamps zoom to [0, 4] and survives bad input', () => {
+    expect(STREET_VIEW_MIN_ZOOM).toBe(0);
+    expect(STREET_VIEW_MAX_ZOOM).toBe(4);
+    expect(streetViewEffectiveZoom(-3)).toBe(0);
+    expect(streetViewEffectiveZoom(9)).toBe(4);
+    expect(streetViewEffectiveZoom(NaN)).toBe(1);
+    expect(streetViewEffectiveZoom(1.37)).toBe(1.37);
+    expect(streetViewFocalPx(NaN, 1440, 900)).toBeCloseTo(720, 9);
+    expect(streetViewVerticalFovDeg(1, NaN)).toBeCloseTo(90, 9); // aspect 1
+    expect(streetViewVerticalFovDeg(1, -3)).toBeCloseTo(90, 9);
+    expect(Number.isFinite(streetViewFocalPx(1, 0, 0))).toBe(true);
   });
 
   it('hFov and vFov agree with three.js aspect for both orientations', () => {
-    for (const a of [LAND, 16 / 9, HALF_PORTRAIT, PHONE]) {
-      const { hFovDeg, vFovDeg } = streetViewFov(1.5, a);
-      expect(Math.tan((hFovDeg / 2) * DEG)).toBeCloseTo(Math.tan((vFovDeg / 2) * DEG) * a, 9);
-    }
-  });
-
-  it('narrows monotonically (non-increasing) as zoom increases', () => {
-    for (const a of [1.6, PHONE]) {
-      let prevH = Infinity;
-      let prevV = Infinity;
-      for (let z = 0; z <= 4; z += 0.25) {
-        const h = streetViewHorizontalFovDeg(z, a);
-        const v = streetViewVerticalFovDeg(z, a);
-        expect(h).toBeLessThanOrEqual(prevH);
-        expect(v).toBeLessThanOrEqual(prevV);
-        prevH = h;
-        prevV = v;
+    for (const a of [1.6, 16 / 9, 0.8, 390 / 844, 844 / 390]) {
+      for (const z of [0, 0.5, 1, 2.5, 4]) {
+        const { hFovDeg, vFovDeg } = streetViewFov(z, a);
+        expect(Math.tan((hFovDeg / 2) * DEG)).toBeCloseTo(Math.tan((vFovDeg / 2) * DEG) * a, 9);
       }
-      expect(streetViewVerticalFovDeg(2, a)).toBeLessThan(streetViewVerticalFovDeg(1, a));
     }
   });
 
-  it('clamps to [10, 110] and survives bad input', () => {
-    expect(streetViewVerticalFovDeg(0, 0.05)).toBeLessThanOrEqual(MAX_VFOV);
-    expect(streetViewVerticalFovDeg(8, 2)).toBe(MIN_VFOV);
-    expect(streetViewVerticalFovDeg(NaN, NaN)).toBeCloseTo(90, 9);
-    expect(streetViewVerticalFovDeg(1, -3)).toBeCloseTo(90, 9);
+  it('narrows monotonically (non-increasing) as zoom increases, continuously', () => {
+    for (const a of [1.6, 1, 390 / 844, 844 / 390]) {
+      let prev = Infinity;
+      for (let z = -1; z <= 5; z += 0.05) {
+        const v = streetViewVerticalFovDeg(z, a);
+        expect(v).toBeLessThanOrEqual(prev + 1e-12);
+        if (prev !== Infinity) expect(prev - v).toBeLessThan(3); // no jumps
+        prev = v;
+      }
+    }
+  });
+});
+
+describe('spinning in place keeps a world point pixel-locked', () => {
+  // Google draws direction d at  centre + f·(x_cam, -y_cam) / z_cam  with the POV's yaw-then-pitch
+  // camera (no roll). The overlay must put the same world point on the same pixel for every POV.
+  const googlePx = (W: number, H: number, zoom: number, heading: number, pitch: number, d: number[]) => {
+    const f = streetViewFocalPx(zoom, W, H);
+    const fwd = povDirection(heading, pitch);
+    const h = heading * DEG;
+    const right = [Math.cos(h), -Math.sin(h), 0];
+    const up = [right[1] * fwd[2] - right[2] * fwd[1], right[2] * fwd[0] - right[0] * fwd[2], right[0] * fwd[1] - right[1] * fwd[0]];
+    const dot = (a: number[], b: number[]) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    const zc = dot(fwd, d);
+    return [W / 2 + (f * dot(right, d)) / zc, H / 2 - (f * dot(up, d)) / zc];
+  };
+  const corner = [-18, 34, 41]; // a tower corner 18 m left, 34 m ahead, 41 m up from the road, metres
+
+  it.each([
+    [1440, 900],
+    [1280, 720],
+    [390, 844],
+  ])('%i x %i: heading -30..+30, pitch 0..20, zoom 0..3', (W, H) => {
+    const eye = STREET_VIEW_EYE_HEIGHT;
+    const d = [corner[0], corner[1], corner[2] - eye];
+    for (const zoom of [0, 0.5, 1, 2, 3])
+      for (const dh of [-30, -10, 0, 10, 30])
+        for (const pitch of [0, 10, 20]) {
+          const heading = 330 + dh;
+          const cam = svCamera(heading, pitch, zoom, W / H);
+          const ours = toPx(cam, W, H, corner[0], corner[1], corner[2]);
+          const theirs = googlePx(W, H, zoom, heading, pitch, d);
+          expect(ours).not.toBeNull();
+          expect(Math.hypot(ours![0] - theirs[0], ours![1] - theirs[1])).toBeLessThan(0.01);
+        }
   });
 });
 
@@ -255,9 +368,11 @@ describe('applyStreetViewPov projection (handedness proof)', () => {
 
   it('portrait: the road at the building base projects where Google draws it (no float)', () => {
     // 20 m ahead on a 390x844 phone: ground (z = 0) sits eye/20 below the horizon in tan space,
-    // and with vFov = 90° that is NDC y = -eye/20 exactly. The old 110° vFov put it at ~ -0.0875.
-    const cam = svCamera(0, 0, 1, 390 / 844);
-    expect(toNdc(cam, 0, 20, 0).y).toBeCloseTo(-STREET_VIEW_EYE_HEIGHT / 20, 6);
+    // and with vFov = 90° that is NDC y = -eye/20 exactly — at zoom 1 AND zoom 2 (Google's clamp).
+    for (const zoom of [0, 1, 2]) {
+      const cam = svCamera(0, 0, zoom, 390 / 844);
+      expect(toNdc(cam, 0, 20, 0).y).toBeCloseTo(-STREET_VIEW_EYE_HEIGHT / 20, 6);
+    }
   });
 
   it('heading offset rotates clockwise: +5° makes a dead-ahead point move left', () => {
@@ -282,7 +397,7 @@ describe('applyStreetViewPov projection (handedness proof)', () => {
   });
 });
 
-describe('pickInitialStreetPoint / pickStreetViewpoints', () => {
+describe('pickInitialStreetPoint / pickNearSideViewpoint (near side only)', () => {
   // 40 m (E-W) x 30 m (N-S) plot around BKK; edges CCW from the SW corner: 0 = south, 1 = east, 2 = north, 3 = west
   const kx = mPerDegLat * Math.cos(BKK[1] * DEG);
   const ll = (x: number, y: number): LngLat => [BKK[0] + x / kx, BKK[1] + y / mPerDegLat];
@@ -309,6 +424,7 @@ describe('pickInitialStreetPoint / pickStreetViewpoints', () => {
     const p = pickInitialStreetPoint(plot, [1, 2]); // east is 30 m, north is 40 m
     const [x, y] = plot.frame.toXY(p.queryPos);
     expect(p.edgeIndex).toBe(2);
+    expect(frontageEdge(plot, [1, 2])?.index).toBe(2);
     expect(x).toBeCloseTo(0, 3);
     expect(y).toBeCloseTo(23, 3);
     expect(p.heading).toBeCloseTo(180, 1);
@@ -322,36 +438,31 @@ describe('pickInitialStreetPoint / pickStreetViewpoints', () => {
 
   it('degenerate plot: queries at the reference point', () => {
     const dot = buildPlot([BKK, BKK, BKK]);
-    const v = pickStreetViewpoints(dot, []);
-    expect(v.near.edgeIndex).toBe(-1);
-    expect(v.across.queryPos).toEqual(dot.ref);
+    const v = pickNearSideViewpoint(dot, []);
+    expect(v.edgeIndex).toBe(-1);
+    expect(v.queryPos).toEqual(dot.ref);
+    expect(frontageEdge(dot, [])).toBeNull();
   });
 
-  it('acrossRoadOffset is 0.9 x width clamped to [22, 44], defaulting to a 20 m road', () => {
-    expect(acrossRoadOffset(undefined)).toBe(22); // 20 * 0.9 = 18 -> 22
-    expect(acrossRoadOffset(12)).toBe(22);
-    expect(acrossRoadOffset(40)).toBeCloseTo(36, 9);
-    expect(acrossRoadOffset(80)).toBe(44);
-    expect(acrossRoadOffset(NaN)).toBe(22);
-    expect(acrossRoadOffset(-5)).toBe(22);
+  it('nearSideOffset: middle of the near half of the road (width / 4, clamped 4-10 m), else 8 m', () => {
+    expect(nearSideOffset(undefined)).toBe(8);
+    expect(nearSideOffset(null)).toBe(8);
+    expect(nearSideOffset(NaN)).toBe(8);
+    expect(nearSideOffset(-5)).toBe(8);
+    expect(nearSideOffset(6)).toBe(4); // narrow soi: just past its centreline
+    expect(nearSideOffset(29.3)).toBeCloseTo(7.325, 9); // Pridi Banomyong
+    expect(nearSideOffset(80)).toBe(10); // never into the far carriageway of an arterial
   });
 
-  it('returns near (8 m) and across (road-width based) points on the same frontage', () => {
-    const v = pickStreetViewpoints(plot, [1, 2], { 2: 40 });
-    expect(v.roadWidth).toBe(40);
-    expect(v.near.edgeIndex).toBe(2);
-    expect(v.across.edgeIndex).toBe(2);
-    expect(plot.frame.toXY(v.near.queryPos)[1]).toBeCloseTo(15 + 8, 3);
-    expect(plot.frame.toXY(v.across.queryPos)[1]).toBeCloseTo(15 + 36, 3);
-    expect(plot.frame.toXY(v.across.queryPos)[0]).toBeCloseTo(0, 3);
-    expect(v.across.heading).toBeCloseTo(180, 1);
-    expect(v.near).toEqual(pickInitialStreetPoint(plot, [1, 2]));
-  });
-
-  it('ignores widths of other edges and defaults to 20 m', () => {
-    const v = pickStreetViewpoints(plot, [1], { 2: 40 });
-    expect(v.roadWidth).toBe(20);
-    expect(plot.frame.toXY(v.across.queryPos)[0]).toBeCloseTo(20 + 22, 3);
+  it('uses the frontage road width only', () => {
+    const v = pickNearSideViewpoint(plot, [1, 2], { 2: 24, 1: 80 });
+    expect(v.edgeIndex).toBe(2);
+    expect(plot.frame.toXY(v.queryPos)[1]).toBeCloseTo(15 + 6, 3);
+    expect(plot.frame.toXY(v.queryPos)[0]).toBeCloseTo(0, 3);
+    expect(v.heading).toBeCloseTo(180, 1);
+    // unknown width on the frontage -> the 8 m default, identical to pickInitialStreetPoint
+    expect(pickNearSideViewpoint(plot, [1, 2], { 1: 40 })).toEqual(pickInitialStreetPoint(plot, [1, 2]));
+    expect(pickNearSideViewpoint(plot, [1, 2])).toEqual(pickInitialStreetPoint(plot, [1, 2]));
   });
 });
 
@@ -402,5 +513,85 @@ describe('streetViewUrl', () => {
     expect(u.searchParams.get('map_action')).toBe('pano');
     expect(u.searchParams.get('viewpoint')).toBe('13.7500000,100.5000000');
     expect(u.searchParams.get('heading')).toBe('270.0');
+  });
+});
+
+describe('parseStreetViewTileUrl', () => {
+  const base = 'https://streetviewpixels-pa.googleapis.com/v1/tile?cb_client=apiv3&panoid=cBFkWEbBwqZEvG6vL-DaZQ&output=tile';
+  it('reads the panorama id and zoom of a tile request', () => {
+    expect(parseStreetViewTileUrl(`${base}&x=1&y=2&zoom=4&nbt=1&fover=2`)).toEqual({ pano: 'cBFkWEbBwqZEvG6vL-DaZQ', zoom: 4 });
+    expect(parseStreetViewTileUrl(`${base}&x=0&y=0&zoom=0&nbt=1`)).toEqual({ pano: 'cBFkWEbBwqZEvG6vL-DaZQ', zoom: 0 });
+  });
+  it('decodes escaped ids, treats a missing zoom as the base tile, ignores other URLs', () => {
+    expect(parseStreetViewTileUrl('https://x.test/t?panoid=CAoSLEFG%2BMV9&zoom=2')).toEqual({ pano: 'CAoSLEFG+MV9', zoom: 2 });
+    expect(parseStreetViewTileUrl('https://x.test/t?panoid=abc')).toEqual({ pano: 'abc', zoom: 0 });
+    expect(parseStreetViewTileUrl('https://maps.googleapis.com/maps/api/js?key=K&v=weekly')).toBeNull();
+    expect(parseStreetViewTileUrl('https://x.test/t?mypanoid=abc&zoom=3')).toBeNull();
+  });
+});
+
+describe('panoramaSettled (when the overlay may return after a move)', () => {
+  // Timelines below are real sequences recorded in Chromium against live Street View (ms after the
+  // overlay was hidden on pano_changed).
+  const moved = { hiddenAt: 0, locationSynced: true, moved: true, tilesObservable: true, imagery: true, frames: 60 };
+
+  it('link move, base tile still loading: waits for the imagery, then for the detail request', () => {
+    // fly frames 23-101, location 133, scene steps 1421 & 1553 around the zoom-0 tile (1527),
+    // Google's first frame of the new panorama 1919, first detail tile requested ~1930.
+    expect(panoramaSettled({ ...moved, now: 600, lastStep: 101, imagery: false })).toBe(false);
+    expect(panoramaSettled({ ...moved, now: 1500, lastStep: 1421, imagery: false })).toBe(false);
+    expect(panoramaSettled({ ...moved, now: 1900, lastStep: 1553 })).toBe(false); // imagery, no detail yet
+    expect(panoramaSettled({ ...moved, now: 2600, lastStep: 1553, detailStart: 1930 })).toBe(true);
+  });
+
+  it('prefetched neighbour: a pause in the fly is not the end of the move', () => {
+    // fly frames until 491, scene steps 850/852, first frame 855: showing at 491 + 300 used to flicker.
+    expect(panoramaSettled({ ...moved, now: 800, lastStep: 491 })).toBe(false);
+    expect(panoramaSettled({ ...moved, now: 1300, lastStep: 852, detailStart: 870 })).toBe(true);
+  });
+
+  it('detail requested before this move (an earlier visit) does not count as on screen', () => {
+    expect(panoramaSettled({ ...moved, hiddenAt: 10_000, now: 10_800, lastStep: 10_400, detailStart: 2_000 })).toBe(false);
+  });
+
+  it('revisit served from Google’s cache (no requests): returns after the steps have been quiet a while', () => {
+    // fly frames until 80, scene steps 1350/1355 (1.27 s later), first frame 1362.
+    expect(panoramaSettled({ ...moved, now: 1300, lastStep: 80 })).toBe(false);
+    expect(panoramaSettled({ ...moved, now: 1355 + IMAGERY_SETTLE_MS, lastStep: 1355 })).toBe(true);
+    expect(panoramaSettled({ ...moved, now: 1355 + IMAGERY_SETTLE_MS - 1, lastStep: 1355 })).toBe(false);
+  });
+
+  it('never returns while getPosition() is still the old panorama, or with no imagery for the new one', () => {
+    expect(panoramaSettled({ ...moved, now: 5000, lastStep: 100, locationSynced: false, detailStart: 200 })).toBe(false);
+    // a 6 s zoom-0 tile: Google held a fly frame the whole time
+    expect(panoramaSettled({ ...moved, now: 5900, lastStep: 346, imagery: false })).toBe(false);
+  });
+
+  it('click-to-go flies before pano_changed: no early return while the panorama has not changed yet', () => {
+    // fly frames until 1396, pano_changed only at 3597 (slow device)
+    expect(panoramaSettled({ ...moved, moved: false, now: 2321, lastStep: 1396 })).toBe(false);
+    expect(panoramaSettled({ ...moved, moved: false, now: 1396 + NO_MOVE_SETTLE_MS, lastStep: 1396 })).toBe(true);
+  });
+
+  it('needs FLY_SETTLE_MS without a fly frame even once the detail was requested', () => {
+    expect(panoramaSettled({ ...moved, now: 700, lastStep: 700 - FLY_SETTLE_MS + 1, detailStart: 600 })).toBe(false);
+    expect(panoramaSettled({ ...moved, now: 700, lastStep: 700 - FLY_SETTLE_MS, detailStart: 600 })).toBe(true);
+  });
+
+  it('waits for rendered frames: a GPU stall holds the last fly frame on screen while timers run on', () => {
+    // hidden 19, fly frame drawn 282, scene step 3087, then no frame rendered until 5166, where Google
+    // drew the new panorama: at 4637 the time-based rule alone would already have shown the overlay.
+    const stall = { ...moved, hiddenAt: 19, lastStep: 3087 };
+    expect(panoramaSettled({ ...stall, now: 4637, frames: 0 })).toBe(false);
+    expect(panoramaSettled({ ...stall, now: 5166, frames: SETTLE_MIN_FRAMES - 1 })).toBe(false);
+    expect(panoramaSettled({ ...stall, now: 6648, frames: SETTLE_MIN_FRAMES })).toBe(true);
+    // the cap still applies (a background tab renders no frames at all)
+    expect(panoramaSettled({ ...stall, now: 19 + TRANSITION_MAX_MS, frames: 0 })).toBe(true);
+  });
+
+  it('falls back to time when tile requests are not observable, and never waits past the cap', () => {
+    expect(panoramaSettled({ ...moved, tilesObservable: false, imagery: false, now: 1000 + BLIND_SETTLE_MS - 1, lastStep: 1000 })).toBe(false);
+    expect(panoramaSettled({ ...moved, tilesObservable: false, imagery: false, now: 1000 + BLIND_SETTLE_MS, lastStep: 1000 })).toBe(true);
+    expect(panoramaSettled({ ...moved, locationSynced: false, imagery: false, now: TRANSITION_MAX_MS, lastStep: TRANSITION_MAX_MS })).toBe(true);
   });
 });
