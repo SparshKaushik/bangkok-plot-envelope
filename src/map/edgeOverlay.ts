@@ -13,7 +13,9 @@ export interface EdgeLabel {
   selected: boolean;
 }
 
-const COLORS = { road: '#e8590c', private: '#868e96', water: '#1c7ed6' };
+// Tuned to read on the dark basemap.
+const COLORS = { road: '#fb923c', private: '#94a3b8', water: '#38bdf8' };
+const SELECTED = '#f8fafc';
 
 export class EdgeOverlay {
   private markers: Marker[] = [];
@@ -30,7 +32,7 @@ export class EdgeOverlay {
       paint: {
         'line-color': ['get', 'color'],
         'line-width': ['case', ['get', 'selected'], 7, ['==', ['get', 'kind'], 'road'], 5, 3],
-        'line-opacity': 0.9,
+        'line-opacity': 0.95,
       },
     });
   }
@@ -41,7 +43,7 @@ export class EdgeOverlay {
       type: 'FeatureCollection',
       features: edges.map((e) => ({
         type: 'Feature',
-        properties: { kind: e.kind, color: COLORS[e.kind], selected: e.selected },
+        properties: { kind: e.kind, color: e.selected ? SELECTED : COLORS[e.kind], selected: e.selected },
         geometry: { type: 'LineString', coordinates: [e.a, e.b] },
       })),
     });

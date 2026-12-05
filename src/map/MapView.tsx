@@ -25,7 +25,7 @@ function hasWebGL2(): boolean {
   }
 }
 
-const STYLE_URL = 'https://tiles.openfreemap.org/styles/positron';
+const STYLE_URL = 'https://tiles.openfreemap.org/styles/dark';
 
 export interface MapHandle {
   startDrawing(): void;
@@ -37,6 +37,17 @@ export interface MapHandle {
   getMap(): MLMap | null;
   three(): ThreeLayer | null;
   edges(): EdgeOverlay | null;
+  /** Ease down to eye level at `cameraLngLat`, looking along `bearing` (towards `targetLngLat`). */
+  enterStreetView(targetLngLat: LngLat, cameraLngLat: LngLat, bearing: number): void;
+  /** Ease back to the aerial camera saved by `enterStreetView`. */
+  exitStreetView(): void;
+}
+
+interface SavedCamera {
+  center: maplibregl.LngLat;
+  zoom: number;
+  pitch: number;
+  bearing: number;
 }
 
 interface Props {
@@ -55,6 +66,7 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
   const threeRef = useRef<ThreeLayer | null>(null);
   const edgesRef = useRef<EdgeOverlay | null>(null);
   const drawingRef = useRef(false);
+  const aerialRef = useRef<SavedCamera | null>(null);
   const cb = useRef(props);
   cb.current = props;
 
@@ -69,14 +81,9 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
       if (!map) return;
       const xs = ring.map((p) => p[0]);
       const ys = ring.map((p) => p[1]);
-      const { clientWidth: w, clientHeight: h } = map.getContainer();
-      // keep the plot clear of the panels (layout breakpoints match styles.css)
+      // keep the plot clear of the full-bleed HUD: top bar and bottom dock
       const padding =
-        w >= 1180
-          ? { left: 420, right: 440, top: 140, bottom: 140 }
-          : w > 720
-            ? { left: 420, right: 70, top: 120, bottom: 120 }
-            : { left: 40, right: 40, top: 70, bottom: Math.round(h * 0.58) + 40 };
+        map.getContainer().clientWidth >= 720 ? { left: 80, right: 80, top: 96, bottom: 155 } : { left: 32, right: 32, top: 84, bottom: 180 };
       map.fitBounds(
         [
           [Math.min(...xs), Math.min(...ys)],
@@ -88,6 +95,20 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
     getMap: () => mapRef.current,
     three: () => threeRef.current,
     edges: () => edgesRef.current,
+    enterStreetView: (_targetLngLat, cameraLngLat, bearing) => {
+      const map = mapRef.current;
+      if (!map) return;
+      if (!aerialRef.current)
+        aerialRef.current = { center: map.getCenter(), zoom: map.getZoom(), pitch: map.getPitch(), bearing: map.getBearing() };
+      map.easeTo({ center: cameraLngLat, zoom: 19.1, pitch: 82, bearing, duration: 1100 });
+    },
+    exitStreetView: () => {
+      const map = mapRef.current;
+      const saved = aerialRef.current;
+      aerialRef.current = null;
+      if (!map || !saved) return;
+      map.easeTo({ ...saved, duration: 1100 });
+    },
   }));
 
   const [glError, setGlError] = useState<string | null>(null);
@@ -107,7 +128,11 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
         zoom: props.initialZoom,
         pitch: 55,
         bearing: -20,
-        maxPitch: 80,
+        maxPitch: 85,
+        // Turn around the point under the pointer, bearing following the horizontal drag (the default
+        // 'circular' turn around the centre flips direction below the centre), and never snap to north.
+        dragRotate: { around: 'pointer' },
+        bearingSnap: 0,
         canvasContextAttributes: { antialias: true },
         attributionControl: {
           compact: window.innerWidth <= 720,
@@ -133,7 +158,7 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
 
     // Compact attribution (phones) starts expanded over the map; start it collapsed.
     map.once('load', () => map.getContainer().querySelector('.maplibregl-compact-show')?.classList.remove('maplibregl-compact-show'));
-    map.on('style.load', async () => {
+    map.on('style.load', () => {
       styleLoaded = true;
       setNetError(null);
       // Hide the basemap's flat OSM buildings; Overture replaces them.
@@ -145,9 +170,7 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
         }
       }
       const firstSymbol = map.getStyle().layers.find((l: { type: string }) => l.type === 'symbol')?.id;
-      const source = await buildingsSource;
-      if (mapRef.current !== map) return; // unmounted while waiting
-      addOvertureBuildings(map, source, firstSymbol);
+      addOvertureBuildings(map, buildingsSource, firstSymbol);
       const three = new ThreeLayer();
       threeRef.current = three;
       map.addLayer(three, firstSymbol);

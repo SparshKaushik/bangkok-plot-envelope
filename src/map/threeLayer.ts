@@ -22,11 +22,16 @@ export class ThreeLayer implements CustomLayerInterface {
   constructor(id = 'three-layer') {
     this.id = id;
     this.scene.add(this.root);
-    const hemi = new THREE.HemisphereLight(0xffffff, 0x8a8f99, 2.2);
+    // Dusk studio lighting for the dark basemap: a cool slate sky/ground fill, a warm low key light
+    // from the south-west, and a cool rim from the north-east so facades and slab edges separate.
+    const hemi = new THREE.HemisphereLight(0xb4c6e4, 0x1c2230, 1.55);
     this.scene.add(hemi);
-    const sun = new THREE.DirectionalLight(0xffffff, 1.6);
-    sun.position.set(-0.5, -0.8, 1.2); // light from the south-east, high sun
+    const sun = new THREE.DirectionalLight(0xffd6a8, 2.1);
+    sun.position.set(-0.75, -0.6, 0.85);
     this.scene.add(sun);
+    const rim = new THREE.DirectionalLight(0x8fb4ff, 0.75);
+    rim.position.set(0.7, 0.8, 0.45);
+    this.scene.add(rim);
   }
 
   setOrigin(origin: LngLat) {

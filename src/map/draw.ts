@@ -12,7 +12,10 @@ import type { Map as MLMap } from 'maplibre-gl';
 import type { LngLat } from '../geo/local';
 import { openRing } from '../geo/local';
 
-const PLOT = '#1f6feb';
+const PLOT = '#38bdf8';
+/** Vertex handles: pale centres with the plot colour as a ring, so they read on the dark basemap. */
+const HANDLE = '#e0f2fe';
+const HANDLE_RING = '#0b1220';
 
 export interface PlotDraw {
   startDrawing(): void;
@@ -33,10 +36,10 @@ export function createPlotDraw(map: MLMap, onChange: (ring: LngLat[] | null) => 
         pointerDistance: 30,
         styles: {
           fillColor: PLOT,
-          fillOpacity: 0.12,
+          fillOpacity: 0.14,
           outlineColor: PLOT,
           outlineWidth: 2.5,
-          closingPointColor: '#ffffff',
+          closingPointColor: HANDLE,
           closingPointOutlineColor: PLOT,
           closingPointWidth: 6,
           closingPointOutlineWidth: 2,
@@ -55,15 +58,15 @@ export function createPlotDraw(map: MLMap, onChange: (ring: LngLat[] | null) => 
         },
         styles: {
           selectedPolygonColor: PLOT,
-          selectedPolygonFillOpacity: 0.1,
+          selectedPolygonFillOpacity: 0.12,
           selectedPolygonOutlineColor: PLOT,
           selectedPolygonOutlineWidth: 2.5,
-          selectionPointColor: '#ffffff',
+          selectionPointColor: HANDLE,
           selectionPointOutlineColor: PLOT,
           selectionPointWidth: 6,
           selectionPointOutlineWidth: 2,
           midPointColor: PLOT,
-          midPointOutlineColor: '#ffffff',
+          midPointOutlineColor: HANDLE_RING,
           midPointWidth: 4,
           midPointOutlineWidth: 1,
         },

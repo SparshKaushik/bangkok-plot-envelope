@@ -48,13 +48,24 @@ export interface EnvelopeStyle {
   edgeColor: number;
 }
 
+/** Lift a colour to a vivid, light tone that reads as a crisp line on the dark basemap. */
+function vivid(hex: number, minL: number): THREE.Color {
+  const c = new THREE.Color(hex);
+  const hsl = { h: 0, s: 0, l: 0 };
+  c.getHSL(hsl);
+  return c.setHSL(hsl.h, Math.max(hsl.s, 0.72), Math.max(hsl.l, minL));
+}
+
 export function envelopeObject(env: Envelope, style: EnvelopeStyle): THREE.Group {
   const group = new THREE.Group();
   const geom = envelopeGeometry(env);
+  const edgeColor = vivid(style.edgeColor, 0.64);
   const mesh = new THREE.Mesh(
     geom,
     new THREE.MeshLambertMaterial({
       color: style.color,
+      // a little self-glow keeps the translucent volume vivid under the dim dusk lighting
+      emissive: new THREE.Color(style.color).multiplyScalar(0.35),
       transparent: true,
       opacity: style.opacity,
       side: THREE.DoubleSide,
@@ -65,14 +76,14 @@ export function envelopeObject(env: Envelope, style: EnvelopeStyle): THREE.Group
   group.add(mesh);
   const edges = new THREE.LineSegments(
     new THREE.EdgesGeometry(geom, 25),
-    new THREE.LineBasicMaterial({ color: style.edgeColor, transparent: true, opacity: 0.9 }),
+    new THREE.LineBasicMaterial({ color: edgeColor, transparent: true, opacity: 0.92 }),
   );
   edges.renderOrder = 3;
   group.add(edges);
-  // footprint on the ground
+  // setback footprint on the ground, dashed
   for (const r of env.footprint) {
     const g = new THREE.BufferGeometry().setFromPoints(r.map((p) => new THREE.Vector3(p[0], p[1], 0.15)));
-    const line = new THREE.LineLoop(g, new THREE.LineDashedMaterial({ color: style.edgeColor, dashSize: 1.2, gapSize: 0.8 }));
+    const line = new THREE.LineLoop(g, new THREE.LineDashedMaterial({ color: edgeColor, dashSize: 1.4, gapSize: 0.8, transparent: true, opacity: 0.95 }));
     line.computeLineDistances();
     group.add(line);
   }

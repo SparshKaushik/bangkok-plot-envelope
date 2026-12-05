@@ -7,12 +7,29 @@ export function outline(ring: XY[], z: number, color: number, opacity = 1): THRE
   return new THREE.LineLoop(g, new THREE.LineBasicMaterial({ color, transparent: opacity < 1, opacity }));
 }
 
+const TEXTURE_SLOTS = ['map', 'roughnessMap', 'emissiveMap', 'alphaMap', 'normalMap', 'bumpMap'] as const;
+
+/** Is this material / texture shared through a cache (`userData.shared`)? Those outlive any one group. */
+const isShared = (x: { userData?: Record<string, unknown> } | null | undefined) => !!x?.userData?.shared;
+
+function disposeMaterial(mat: THREE.Material) {
+  if (isShared(mat)) return;
+  const slots = mat as unknown as Record<string, THREE.Texture | null | undefined>;
+  for (const k of TEXTURE_SLOTS) {
+    const tex = slots[k];
+    if (tex && !isShared(tex)) tex.dispose();
+  }
+  mat.dispose();
+}
+
+/** Free GPU resources of everything under `g`, except cached shared materials and textures. */
 export function disposeGroup(g: THREE.Object3D) {
   g.traverse((o) => {
     const m = o as THREE.Mesh;
     m.geometry?.dispose();
+    if ((o as THREE.InstancedMesh).isInstancedMesh) (o as THREE.InstancedMesh).dispose();
     const mat = m.material as THREE.Material | THREE.Material[] | undefined;
-    if (Array.isArray(mat)) mat.forEach((x) => x.dispose());
-    else mat?.dispose();
+    if (Array.isArray(mat)) mat.forEach(disposeMaterial);
+    else if (mat) disposeMaterial(mat);
   });
 }
