@@ -203,7 +203,8 @@ export function buildEnvelope(input: SiteInput, analysis: SiteAnalysis, regime: 
     volume: 0,
   });
   if (regime === 'C' && !analysis.regimeC.available) return empty(analysis.regimeC.reason);
-  const raw = setbackFootprint(input.plot, analysis.setbacks[regime]);
+  let raw = setbackFootprint(input.plot, analysis.setbacks[regime]);
+  if (analysis.splays.length) raw = differenceD(raw, analysis.splays.map(toPath), FillRule.NonZero, PREC);
   const fp = openPaths(raw, 2, 10);
   if (!fp.length) return empty('Setbacks leave no buildable area');
   const planes = regimePlanes(analysis, regime);

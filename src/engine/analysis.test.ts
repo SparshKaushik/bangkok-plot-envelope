@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { analyseSite, edgeSetback, hotelParking, openSpaceRequired, requiredParking, roadSetbackR3 } from './analysis';
+import { analyseSite, cornerSplays, edgeSetback, hotelParking, openSpaceRequired, requiredParking, roadSetbackR3 } from './analysis';
+import { buildEnvelope } from './envelope';
 import { DEFAULT_TOGGLES, type EdgeSpec, type SiteInput } from './types';
 import type { XY } from '../geo/local';
 
@@ -161,5 +162,74 @@ describe('parking and open space', () => {
     const h = openSpaceRequired('hotel', 2000, 10000, 1500);
     expect(h.required).toBeCloseTo(600); // OSR governs over 10% land
     expect(h.governs).toBe('OSR');
+  });
+});
+
+describe('R14 front open space and R4 corner splay', () => {
+  const rect: XY[] = [
+    [0, 0],
+    [40, 0],
+    [40, 50],
+    [0, 50],
+  ];
+  it('no public frontage: 12 m front band along the private access road', () => {
+    const edges: EdgeSpec[] = [{ kind: 'road', roadWidth: 6, isPublic: false, roadName: 'Soi X', roadKey: 'x' }, priv, priv, priv];
+    const a = analyseSite({ plot: rect, edges, zone: 'ย.7', stationDistance: null, type: 'condo', toggles: { ...DEFAULT_TOGGLES } });
+    expect(a.frontBand?.edges).toEqual([0]);
+    expect(a.setbacks.B[0]).toBe(12);
+    expect(a.rules.find((r) => r.id === 'front-open')?.status).toBe('binding');
+  });
+  it('public frontage: no front band', () => {
+    const edges: EdgeSpec[] = [{ kind: 'road', roadWidth: 12, isPublic: true, roadName: 'Rd', roadKey: 'r' }, priv, priv, priv];
+    const a = analyseSite({ plot: rect, edges, zone: 'ย.7', stationDistance: null, type: 'condo', toggles: { ...DEFAULT_TOGGLES } });
+    expect(a.frontBand).toBeNull();
+  });
+  it('splay at an acute corner of two narrow roads, none at a right angle or a reflex corner', () => {
+    const tri: XY[] = [
+      [0, 0],
+      [60, 0],
+      [0, 40],
+    ];
+    const road = (w: number, k: string): EdgeSpec => ({ kind: 'road', roadWidth: w, isPublic: true, roadName: k, roadKey: k });
+    // corners: (0,0) 90°, (60,0) ~33.7°, (0,40) ~56.3°
+    const s = cornerSplays(tri, [road(6, 'a'), road(6, 'b'), road(6, 'c')]);
+    expect(s.length).toBe(3); // all < 135°, 90° included
+    const sw = cornerSplays(tri, [road(12, 'a'), road(12, 'b'), road(12, 'c')]);
+    expect(sw.length).toBe(0); // no narrow road
+    const L: XY[] = [
+      [0, 0],
+      [40, 0],
+      [40, 20],
+      [20, 20],
+      [20, 40],
+      [0, 40],
+    ];
+    const sl = cornerSplays(
+      L,
+      L.map((_, i) => road(6, 'r' + i)),
+    );
+    expect(sl.length).toBe(5); // the reflex corner at (20,20) gets none
+  });
+  // R3 sets back ≥ 2 m from roads 3–8 m wide; the setback tip at a corner of angle θ is 2/sin(θ/2) from the
+  // vertex and the splay's hypotenuse 4·cos(θ/2): the splay would bind only if sin θ > 1. Never for buildings.
+  it('splay never cuts deeper than the road setbacks (it governs fences, not buildings)', () => {
+    const tri: XY[] = [
+      [0, 0],
+      [80, 0],
+      [0, 50],
+    ];
+    const road = (w: number, k: string): EdgeSpec => ({ kind: 'road', roadWidth: w, isPublic: true, roadName: k, roadKey: k });
+    const input: SiteInput = {
+      plot: tri,
+      edges: [road(8, 'a'), road(8, 'b'), priv],
+      zone: 'ย.7',
+      stationDistance: null,
+      type: 'condo',
+      toggles: { ...DEFAULT_TOGGLES },
+    };
+    const a = analyseSite(input);
+    const withSplay = buildEnvelope(input, a, 'B').footprintArea;
+    const without = buildEnvelope(input, { ...a, splays: [] }, 'B').footprintArea;
+    expect(Math.abs(withSplay - without)).toBeLessThan(0.01);
   });
 });

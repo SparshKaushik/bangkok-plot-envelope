@@ -43,6 +43,10 @@ export interface SiteAnalysis {
   regimeC: { available: boolean; reason: string; gfaCap: number };
   /** Setback per edge per regime (m from the plot edge). */
   setbacks: Record<Regime, number[]>;
+  /** R4 corner splays: triangles cut from the buildable area where two roads meet. */
+  splays: XY[][];
+  /** R14 front open space (no public frontage): the access road's edges and the band depth. */
+  frontBand: { edges: number[]; depth: number; road: string } | null;
   /** Governing road for the 2:1 plane (null = no public frontage). */
   governing: RoadFrontage | null;
   planes: PlaneLine[];
@@ -85,6 +89,40 @@ export function edgeSetback(e: EdgeSpec, regime: Regime): number {
       s = PRIVATE_SETBACK_B;
   }
   return regime === 'C' ? Math.max(s, HR_SETBACK) : s;
+}
+
+/** R14 front open space depth for buildings above 3 storeys (6 m at 3 storeys or fewer). */
+export const FRONT_BAND_HIGH = 12;
+const SPLAY_LEG = 4;
+
+/**
+ * R4 (BMA51): where two road edges meet at < 135° and either road is 3–8 m wide, cut the corner with
+ * a triangle of 4 m legs. Plot ring is counter-clockwise; reflex corners need no splay.
+ */
+export function cornerSplays(plot: XY[], edges: EdgeSpec[]): XY[][] {
+  const n = plot.length;
+  const out: XY[][] = [];
+  const narrow = (e: EdgeSpec) => e.kind === 'road' && (e.roadWidth ?? 0) >= 3 && (e.roadWidth ?? 0) <= 8;
+  for (let i = 0; i < n; i++) {
+    const ep = edges[(i - 1 + n) % n];
+    const en = edges[i];
+    if (ep?.kind !== 'road' || en?.kind !== 'road' || !(narrow(ep) || narrow(en))) continue;
+    const V = plot[i];
+    const P = plot[(i - 1 + n) % n];
+    const N = plot[(i + 1) % n];
+    const lp = Math.hypot(P[0] - V[0], P[1] - V[1]);
+    const ln = Math.hypot(N[0] - V[0], N[1] - V[1]);
+    if (lp < 1e-6 || ln < 1e-6) continue;
+    const u: XY = [(P[0] - V[0]) / lp, (P[1] - V[1]) / lp];
+    const w: XY = [(N[0] - V[0]) / ln, (N[1] - V[1]) / ln];
+    const convex = (V[0] - P[0]) * (N[1] - V[1]) - (V[1] - P[1]) * (N[0] - V[0]) > 0;
+    const angle = (Math.acos(Math.max(-1, Math.min(1, u[0] * w[0] + u[1] * w[1]))) * 180) / Math.PI;
+    if (!convex || angle >= 135) continue;
+    const a = Math.min(SPLAY_LEG, lp);
+    const b = Math.min(SPLAY_LEG, ln);
+    out.push([V, [V[0] + a * w[0], V[1] + a * w[1]], [V[0] + b * u[0], V[1] + b * u[1]]]);
+  }
+  return out;
 }
 
 export function hotelParking(rooms: number): number {
@@ -240,6 +278,13 @@ export function analyseSite(input: SiteInput): SiteAnalysis {
     B: edges.map((e) => edgeSetback(e, 'B')),
     C: edges.map((e) => edgeSetback(e, 'C')),
   };
+  // R14/R15: without public-road frontage, a front open space along the access road (the widest private
+  // road): 6 m, or 12 m above 3 storeys. Mid-rise designs here reach 4–7 storeys, so 12 m (conservative).
+  const access = publicRoads.length ? null : (roads.find((r) => !r.isPublic) ?? null);
+  const frontBand = access ? { edges: access.edges, depth: FRONT_BAND_HIGH, road: access.name } : null;
+  if (frontBand)
+    for (const i of frontBand.edges) for (const r of ['B', 'C'] as Regime[]) setbacks[r][i] = Math.max(setbacks[r][i], frontBand.depth);
+  const splays = cornerSplays(plot, edges);
 
   // --- governing road for 2:1 (D6): public road nearest to the building; tie → narrower (conservative)
   let governing: RoadFrontage | null = null;
@@ -345,13 +390,43 @@ export function analyseSite(input: SiteInput): SiteAnalysis {
       value: `B ${fmt(setbacks.B[i], 1)} m · C ${fmt(setbacks.C[i], 1)} m`,
       clause:
         e.kind === 'road'
-          ? 'BMA50 / MR55 ข้อ41 (R3); MR33 ข้อ4 (R8)'
+          ? 'BMA50 / MR55 ข้อ41 (R3); MR33 ข้อ4 (R8)' + (frontBand?.edges.includes(i) ? '; BMA52(6) (R14)' : '')
           : e.kind === 'water'
             ? 'MR55 ข้อ42 (R5); MR33 ข้อ4'
             : 'BMA54 / MR55 ข้อ50 (R6); MR33 ข้อ4',
       status: 'applies',
     });
   });
+  if (frontBand)
+    rules.push({
+      id: 'front-open',
+      group: 'setback',
+      title: 'Front open space (no public-road frontage)',
+      value: `${fmt(frontBand.depth)} m clear along ${frontBand.road || 'the access road'} (6 m if 3 storeys or fewer)`,
+      detail: 'Must run along ≥ 1/6 of the building perimeter and connect by a ≥ 6 m internal road to the public way.',
+      clause: 'BMA52(6) (R14); BMA53 (R15)',
+      status: 'binding',
+    });
+  else if (!publicRoads.length && !roads.length)
+    rules.push({
+      id: 'front-open',
+      group: 'setback',
+      title: 'No road access',
+      value: 'No edge is on a road: the plot needs a registered right of way to a public road',
+      detail: 'Front open space (R14) is measured from the access road; mark the access edge as a road to apply it.',
+      clause: 'BMA52(6) (R14)',
+      status: 'warn',
+    });
+  if (splays.length)
+    rules.push({
+      id: 'splay',
+      group: 'setback',
+      title: 'Corner splay',
+      value: `4 m cut at ${splays.length} road corner${splays.length > 1 ? 's' : ''} (roads 3–8 m wide meeting at < 135°)`,
+      detail: 'Shapes the fence line; the road setbacks already keep the building clear of it.',
+      clause: 'BMA51 (R4)',
+      status: 'applies',
+    });
   rules.push({
     id: 'plane',
     group: 'height',
@@ -417,6 +492,8 @@ export function analyseSite(input: SiteInput): SiteAnalysis {
     use,
     regimeC,
     setbacks,
+    splays,
+    frontBand,
     governing,
     planes,
     gfaCap: { B: capB, C: capC },
