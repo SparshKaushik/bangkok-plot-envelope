@@ -40,7 +40,7 @@ import { Modal, Tabs, DISCLAIMER } from './ui/Modal';
 import { StreetViewBar } from './ui/StreetViewBar';
 import { fitPlot, flyStreet, resetLimits, restoreCamera, saveCamera, streetEdges, type CameraState } from './ui/camera';
 import { fmt, useDismiss } from './ui/hooks';
-import { IconCheck, IconChevron, IconGear, IconPen, IconPin, IconRules, IconShare, IconStreet } from './ui/icons';
+import { IconCheck, IconChevron, IconGear, IconOrbit, IconPen, IconPin, IconRules, IconShare, IconStreet } from './ui/icons';
 
 const INITIAL = readUrlState();
 const GoogleStreetViewAR = lazy(() => import('./map/GoogleStreetViewAR').then((m) => ({ default: m.GoogleStreetViewAR })));
@@ -61,6 +61,8 @@ const PLOT_OUTLINE = 0x38bdf8;
 const plotReach = (p: PlotGeom) => Math.max(...p.xy.map(([x, y]) => Math.hypot(x, y)));
 
 type Pop = 'site' | 'legend' | null;
+
+const ORBIT_HINT = 'Orbit mode (1-finger drag to rotate & tilt) · Shortcut: hold Option/Alt + drag';
 type ModalId = 'rules' | 'assume' | 'breakdown' | null;
 
 export function App() {
@@ -89,6 +91,15 @@ export function App() {
   const [rulesTab, setRulesTab] = useState<'rules' | 'env'>('rules');
   const [street, setStreet] = useState<{ edge: number; saved: CameraState } | null>(null);
   const [googleSV, setGoogleSV] = useState(false);
+  // Orbit mode: a one-finger / primary drag turns & tilts the camera instead of panning.
+  const [orbitMode, setOrbitMode] = useState(false);
+  const [orbitHint, setOrbitHint] = useState(false);
+  useEffect(() => {
+    setOrbitHint(orbitMode);
+    if (!orbitMode) return;
+    const t = setTimeout(() => setOrbitHint(false), 4500);
+    return () => clearTimeout(t);
+  }, [orbitMode]);
 
   useEffect(() => {
     loadZones().then(setZones, (e) => setZonesError(String(e)));
@@ -448,6 +459,7 @@ export function App() {
   const startDrawing = () => {
     closeAll();
     setGoogleSV(false);
+    setOrbitMode(false); // drawing clicks must always place vertices
     if (street) exitStreet();
     mapRef.current?.startDrawing();
   };
@@ -487,6 +499,27 @@ export function App() {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [drawing, googleSV, modal, pop, selectedEdge, street, exitStreet]);
+
+  // Camera shortcuts: Q / E turn 30° left / right, O toggles orbit mode. Not while typing, in a modal or in Google Street View.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || modal || googleSV) return;
+      const t = e.target as HTMLElement | null;
+      if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
+      const key = e.key.toLowerCase();
+      if (key === 'q' || key === 'e') {
+        const map = mapRef.current?.getMap();
+        if (!map) return;
+        map.easeTo({ bearing: map.getBearing() + (key === 'q' ? -30 : 30), duration: 350 });
+      } else if (key === 'o') {
+        if (e.repeat || drawing || !ready) return;
+        setOrbitMode((v) => !v);
+      } else return;
+      e.preventDefault();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [drawing, googleSV, modal, ready]);
 
   // Popovers close on outside click (their trigger buttons count as inside).
   const siteRef = useRef<HTMLDivElement>(null);
@@ -542,6 +575,7 @@ export function App() {
         initialZoom={16.3}
         onPlotChange={onPlotChange}
         onDrawingChange={setDrawing}
+        orbitMode={orbitMode}
         onReady={() => setReady(true)}
         onEdgeSelect={(i) => {
           if (street) return;
@@ -688,6 +722,18 @@ export function App() {
             </div>
 
             <button
+              className={`pill tool orbit-btn${orbitMode ? ' on' : ''}`}
+              disabled={!ready || drawing}
+              aria-pressed={orbitMode}
+              aria-label="Orbit mode"
+              title={`${ORBIT_HINT} · Toggle: O · Turn: Q / E`}
+              onClick={() => setOrbitMode((v) => !v)}
+            >
+              <IconOrbit />
+              <span className="tool-label">Orbit</span>
+            </button>
+
+            <button
               className={`pill tool${street || googleSV ? ' on' : ''}`}
               disabled={!plot || !ready}
               aria-pressed={!!street || googleSV}
@@ -740,6 +786,12 @@ export function App() {
               {copied ? <IconCheck /> : <IconShare />}
               <span className="tool-label">{copied ? 'Copied' : 'Share'}</span>
             </button>
+
+            {orbitMode && orbitHint && pop !== 'legend' && (
+              <div className="orbit-hint glass" role="status">
+                {ORBIT_HINT}
+              </div>
+            )}
 
             {pop === 'legend' && (
               <div ref={legendRef} className="float-card glass legend-pop" role="dialog" aria-label="Map legend">

@@ -238,6 +238,21 @@ button.pill.on { border-color: rgba(56, 189, 248, .55); box-shadow: var(--shadow
 .score.bad { background: rgba(244, 63, 94, .18); color: var(--rose-2); }
 
 .legend-pop { position: absolute; top: calc(100% + 8px); right: 0; width: 290px; }
+
+/* ---------- orbit mode toggle + hint */
+button.pill.orbit-btn.on { border-color: rgba(34, 211, 238, .7); background: rgba(8, 47, 73, .78); box-shadow: var(--shadow-sm), 0 0 0 1px rgba(34, 211, 238, .35), 0 0 18px rgba(34, 211, 238, .45); }
+.orbit-btn.on svg { color: #67e8f9; }
+.orbit-btn.on .tool-label { color: #cffafe; }
+.orbit-hint {
+  position: absolute; top: calc(100% + 8px); right: 0; width: max-content; max-width: min(300px, calc(100vw - 24px));
+  padding: 7px 11px; border-radius: 10px; font-size: 12px; line-height: 1.35; color: var(--ink-2);
+  border-color: rgba(34, 211, 238, .45); pointer-events: none; animation: orbit-hint-in .18s ease-out;
+}
+@keyframes orbit-hint-in { from { opacity: 0; transform: translateY(-4px); } }
+/* map cursor: grab when an orbit drag is armed (orbit mode / Option-Alt held), grabbing while orbiting.
+   !important beats the inline cursor terra-draw sets on the canvas. */
+.map.orbit-ready .maplibregl-canvas-container, .map.orbit-ready .maplibregl-canvas { cursor: grab !important; }
+.map.orbit-dragging .maplibregl-canvas-container, .map.orbit-dragging .maplibregl-canvas { cursor: grabbing !important; }
 .legend { display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; color: var(--ink-2); }
 .legend-h { font-size: 10.5px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: .07em; margin-top: 8px; }
 .legend-h:first-child { margin-top: 0; }
@@ -527,6 +542,7 @@ table.floors td { padding: 3px 0; border-bottom: 1px solid var(--line); color: v
   .tool, .tool.icon-only { width: 38px; padding: 0; }
   .rules-btn { width: auto; padding: 0 8px; }
   .rules-btn svg { display: none; }
+  .orbit-hint { top: 0; right: calc(100% + 8px); max-width: min(240px, calc(100vw - 70px)); }
   .float-card.legend-pop { top: 0; right: calc(100% + 8px); width: min(290px, calc(100vw - 70px)); max-width: none; max-height: calc(100vh - 120px); overflow-y: auto; }
   .float-card { width: 100%; max-width: 100%; }
   .site-pop { max-height: calc(100vh - 220px); }

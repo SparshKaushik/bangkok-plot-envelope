@@ -57,6 +57,248 @@ interface Props {
   onDrawingChange(drawing: boolean): void;
   onReady?(): void;
   onEdgeSelect?(i: number): void;
+  /** One-finger / primary-button drag orbits the camera (bearing + pitch) instead of panning. Default false. */
+  orbitMode?: boolean;
+}
+
+/** Degrees of bearing per pixel of horizontal drag, and of pitch per pixel of vertical drag. */
+const ORBIT_BEARING_PER_PX = 0.35;
+const ORBIT_PITCH_PER_PX = 0.28;
+const ORBIT_MAX_PITCH = 85;
+/** Pixels a drag must travel before the click that ends it is swallowed. */
+const ORBIT_CLICK_TOLERANCE = 3;
+
+const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+
+/**
+ * Orbit drag: turn (horizontal) and tilt (vertical) around the screen centre, linearly, wherever the drag
+ * starts. Starts on Option/Alt + primary drag, middle-button drag, or a one-pointer drag in orbit mode.
+ *
+ * Listens in the capture phase on the canvas container, so it runs before terra-draw (bound to the canvas)
+ * and MapLibre's handlers (bound to the container, bubble phase). Cancelling `pointerdown` stops the browser's
+ * compatibility mouse events, so `dragPan`/`dragRotate` never see a mouse orbit; a one-finger touch orbit
+ * also swallows its touch events until a second finger lands, which hands over to MapLibre's native
+ * two-finger pinch / rotate / pitch.
+ */
+function attachOrbitControls(
+  map: MLMap,
+  opts: { orbitMode: () => boolean; drawing: () => boolean; classTarget: HTMLElement },
+): (() => void) & { sync: () => void } {
+  const el = map.getCanvasContainer();
+  const canvas = map.getCanvas();
+  const touches = new Set<number>();
+  /** ≥2 touch pointers have been down during the current touch gesture (cleared when all lift). */
+  let multiTouch = false;
+  /** Swallow touch events from MapLibre while a one-finger orbit runs. */
+  let blockTouch = false;
+  let suppressClick = false;
+  let altHeld = false;
+  /** An Option/Alt orbit happened while Alt was held (its release must not open the Firefox menu bar). */
+  let altOrbited = false;
+  let orbit: {
+    pointerId: number;
+    touch: boolean;
+    x: number;
+    y: number;
+    bearing: number;
+    pitch: number;
+    moved: boolean;
+  } | null = null;
+  let pending: { bearing: number; pitch: number } | null = null;
+  let raf = 0;
+
+  const syncCursor = () => {
+    const ready = !orbit && (altHeld || (opts.orbitMode() && !opts.drawing()));
+    opts.classTarget.classList.toggle('orbit-ready', ready);
+    opts.classTarget.classList.toggle('orbit-dragging', !!orbit);
+  };
+
+  const flush = () => {
+    raf = 0;
+    if (!pending) return;
+    map.jumpTo(pending);
+    pending = null;
+  };
+
+  const end = () => {
+    const o = orbit;
+    if (!o) return;
+    orbit = null;
+    if (raf) cancelAnimationFrame(raf);
+    flush();
+    if (o.moved) {
+      // The browser may still send a click for the press that started the drag; it is not a click.
+      suppressClick = true;
+      setTimeout(() => (suppressClick = false), 60);
+    }
+    try {
+      if (el.hasPointerCapture(o.pointerId)) el.releasePointerCapture(o.pointerId);
+    } catch {
+      /* pointer already gone */
+    }
+    syncCursor();
+  };
+
+  const onPointerDown = (e: PointerEvent) => {
+    if (e.pointerType === 'touch') {
+      touches.add(e.pointerId);
+      if (touches.size >= 2) {
+        multiTouch = true;
+        // A second finger: hand the gesture to MapLibre's two-finger pinch / rotate / pitch.
+        if (orbit?.touch) {
+          blockTouch = false;
+          end();
+        }
+        return;
+      }
+    }
+    if (orbit || e.target !== canvas) return; // markers / edge labels keep their own clicks
+    const alt = e.altKey && e.button === 0;
+    const middle = e.button === 1;
+    const mode =
+      opts.orbitMode() && !opts.drawing() && e.isPrimary && (e.pointerType === 'touch' || e.button === 0) && touches.size <= 1;
+    if (!alt && !middle && !mode) return;
+    e.stopPropagation();
+    e.preventDefault();
+    map.stop();
+    orbit = {
+      pointerId: e.pointerId,
+      touch: e.pointerType === 'touch',
+      x: e.clientX,
+      y: e.clientY,
+      bearing: map.getBearing(),
+      pitch: map.getPitch(),
+      moved: false,
+    };
+    blockTouch = orbit.touch;
+    try {
+      el.setPointerCapture(e.pointerId);
+    } catch {
+      /* capture is best effort */
+    }
+    syncCursor();
+  };
+
+  const onPointerMove = (e: PointerEvent) => {
+    if (e.pointerType === 'mouse' && e.altKey !== altHeld && !orbit) {
+      altHeld = e.altKey;
+      syncCursor();
+    }
+    if (orbit && e.pointerId === orbit.pointerId) {
+      e.stopPropagation();
+      e.preventDefault();
+      const dx = e.clientX - orbit.x;
+      const dy = e.clientY - orbit.y;
+      if (!orbit.moved && Math.hypot(dx, dy) >= ORBIT_CLICK_TOLERANCE) orbit.moved = true;
+      if (e.altKey) altOrbited = true;
+      const maxPitch = Math.min(ORBIT_MAX_PITCH, map.getMaxPitch());
+      const minPitch = Math.max(0, map.getMinPitch());
+      pending = {
+        bearing: orbit.bearing + dx * ORBIT_BEARING_PER_PX,
+        pitch: clamp(orbit.pitch - dy * ORBIT_PITCH_PER_PX, minPitch, maxPitch),
+      };
+      if (!raf) raf = requestAnimationFrame(flush);
+      return;
+    }
+    // During a pinch, keep terra-draw from dragging the plot or a vertex with the first finger.
+    if (multiTouch && e.pointerType === 'touch') e.stopPropagation();
+  };
+
+  const onPointerUp = (e: PointerEvent) => {
+    if (e.pointerType === 'touch') touches.delete(e.pointerId);
+    if (orbit && e.pointerId === orbit.pointerId) {
+      e.stopPropagation();
+      e.preventDefault();
+      end();
+    } else if (multiTouch && e.pointerType === 'touch' && opts.drawing()) {
+      // Lifting from a pinch must not drop a polygon vertex.
+      e.stopPropagation();
+    }
+    if (e.pointerType === 'touch' && touches.size === 0) multiTouch = false;
+  };
+
+  const onTouch = (e: TouchEvent) => {
+    if (!blockTouch) return;
+    if (e.touches.length >= 2) {
+      blockTouch = false;
+      end();
+      return; // MapLibre's two-finger handlers take over from here
+    }
+    e.stopPropagation();
+    if (e.type === 'touchmove' && e.cancelable) e.preventDefault();
+    if ((e.type === 'touchend' || e.type === 'touchcancel') && e.touches.length === 0) blockTouch = false;
+  };
+
+  const onClick = (e: MouseEvent) => {
+    if (!suppressClick) return;
+    suppressClick = false;
+    e.stopPropagation();
+    e.preventDefault();
+  };
+  // Middle-button autoscroll (Windows) and any stray mousedown from a mouse orbit.
+  const onMouseDown = (e: MouseEvent) => {
+    if (e.button === 1 || orbit) {
+      e.preventDefault();
+      if (orbit) e.stopPropagation();
+    }
+  };
+  const onKey = (e: KeyboardEvent) => {
+    if (e.key !== 'Alt') return;
+    const down = e.type === 'keydown';
+    // Firefox on Windows/Linux focuses the menu bar on a lone Alt release; not after an orbit.
+    if (!down && altOrbited) e.preventDefault();
+    altOrbited = false;
+    if (altHeld !== down) {
+      altHeld = down;
+      syncCursor();
+    }
+  };
+  const onBlur = () => {
+    altHeld = false;
+    touches.clear();
+    multiTouch = false;
+    blockTouch = false;
+    end();
+    syncCursor();
+  };
+
+  const capture = { capture: true } as const;
+  const captureActive = { capture: true, passive: false } as const;
+  el.addEventListener('pointerdown', onPointerDown, captureActive);
+  el.addEventListener('pointermove', onPointerMove, captureActive);
+  el.addEventListener('pointerup', onPointerUp, captureActive);
+  el.addEventListener('pointercancel', onPointerUp, captureActive);
+  el.addEventListener('lostpointercapture', end as EventListener, capture);
+  el.addEventListener('touchstart', onTouch, captureActive);
+  el.addEventListener('touchmove', onTouch, captureActive);
+  el.addEventListener('touchend', onTouch, captureActive);
+  el.addEventListener('touchcancel', onTouch, captureActive);
+  el.addEventListener('mousedown', onMouseDown, capture);
+  el.addEventListener('click', onClick, capture);
+  window.addEventListener('keydown', onKey);
+  window.addEventListener('keyup', onKey);
+  window.addEventListener('blur', onBlur);
+  syncCursor();
+
+  const detach = () => {
+    end();
+    el.removeEventListener('pointerdown', onPointerDown, captureActive);
+    el.removeEventListener('pointermove', onPointerMove, captureActive);
+    el.removeEventListener('pointerup', onPointerUp, captureActive);
+    el.removeEventListener('pointercancel', onPointerUp, captureActive);
+    el.removeEventListener('lostpointercapture', end as EventListener, capture);
+    el.removeEventListener('touchstart', onTouch, captureActive);
+    el.removeEventListener('touchmove', onTouch, captureActive);
+    el.removeEventListener('touchend', onTouch, captureActive);
+    el.removeEventListener('touchcancel', onTouch, captureActive);
+    el.removeEventListener('mousedown', onMouseDown, capture);
+    el.removeEventListener('click', onClick, capture);
+    window.removeEventListener('keydown', onKey);
+    window.removeEventListener('keyup', onKey);
+    window.removeEventListener('blur', onBlur);
+    opts.classTarget.classList.remove('orbit-ready', 'orbit-dragging');
+  };
+  return Object.assign(detach, { sync: syncCursor });
 }
 
 export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref) {
@@ -67,6 +309,9 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
   const edgesRef = useRef<EdgeOverlay | null>(null);
   const drawingRef = useRef(false);
   const aerialRef = useRef<SavedCamera | null>(null);
+  const orbitModeRef = useRef(!!props.orbitMode);
+  orbitModeRef.current = !!props.orbitMode;
+  const orbitSyncRef = useRef<(() => void) | null>(null);
   const cb = useRef(props);
   cb.current = props;
 
@@ -113,6 +358,9 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
     },
   }));
 
+  // Orbit mode changes only the cursor here; the controller reads the ref on each press.
+  useEffect(() => orbitSyncRef.current?.(), [props.orbitMode]);
+
   const [glError, setGlError] = useState<string | null>(null);
   const [netError, setNetError] = useState<string | null>(null);
 
@@ -131,10 +379,15 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
         pitch: 55,
         bearing: -20,
         maxPitch: 85,
-        // Turn around the point under the pointer, bearing following the horizontal drag (the default
-        // 'circular' turn around the centre flips direction below the centre), and never snap to north.
-        dragRotate: { around: 'pointer' },
+        // Turn and tilt around the screen centre with the bearing following the horizontal drag. Turning
+        // 'around: pointer' raycasts the drag start onto the ground, which at 55–85° pitch lands near the
+        // horizon and swings the camera wildly; 'circular' flips direction below the centre. Never snap north.
+        dragRotate: { around: 'center', movement: 'linear' },
         bearingSnap: 0,
+        pitchWithRotate: true,
+        // Native two-finger gestures: pinch-zoom + twist-rotate, and a vertical two-finger swipe to tilt.
+        touchZoomRotate: true,
+        touchPitch: true,
         canvasContextAttributes: { antialias: true },
         attributionControl: {
           compact: window.innerWidth <= 720,
@@ -149,6 +402,12 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
       return;
     }
     mapRef.current = map;
+    const detachOrbit = attachOrbitControls(map, {
+      orbitMode: () => orbitModeRef.current,
+      drawing: () => drawingRef.current,
+      classTarget: container.current!,
+    });
+    orbitSyncRef.current = detachOrbit.sync;
     map.on('webglcontextlost', () => setGlError('The graphics context was lost'));
     let styleLoaded = false;
     map.on('error', (e) => {
@@ -182,6 +441,7 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
         (ring) => cb.current.onPlotChange(ring),
         (d) => {
           drawingRef.current = d;
+          orbitSyncRef.current?.();
           if (d) hover.remove();
           cb.current.onDrawingChange(d);
         },
@@ -216,6 +476,8 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
     });
 
     return () => {
+      detachOrbit();
+      orbitSyncRef.current = null;
       drawRef.current?.destroy();
       map.remove();
       mapRef.current = null;
