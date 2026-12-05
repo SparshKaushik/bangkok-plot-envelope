@@ -95,3 +95,11 @@ export const IconGrid = () => (
     <rect x="13.5" y="13.5" width="7" height="7" rx="1.5" />
   </Svg>
 );
+/** Orbit: a tilted ring with an arrowhead around a centre point. */
+export const IconOrbit = () => (
+  <Svg>
+    <path d="M17.6 8.6C20 9.5 21.5 10.7 21.5 12c0 2.5-4.3 4.5-9.5 4.5S2.5 14.5 2.5 12 6.8 7.5 12 7.5" />
+    <path d="m15.2 6.2 2.6 2.4-2.9 1.9" />
+    <circle cx="12" cy="12" r="1.7" fill="currentColor" stroke="none" />
+  </Svg>
+);
