@@ -658,16 +658,25 @@ function trees(group: THREE.Group, planted: PathsD) {
   group.add(trunk, canopy);
 }
 
-function siteGround(group: THREE.Group, d: Design, site: XY[], ground: XY[][]) {
-  const plotPs: PathsD = [toPath(ccw(site))];
-  const fp = toPaths(ground);
-  const open = minus(plotPs, fp);
-  let planted = open;
-  if (d.regime === 'C' && fp.length) {
-    // paved 6 m fire-engine road around the high-rise; the planted area lies beyond it
-    const band = inflatePathsD(fp, FIRE_ROAD, JoinType.Round, EndType.Polygon, 2, PREC, 0.05);
-    const road = minus(intersectD(band, plotPs, FillRule.NonZero, PREC), fp);
-    planted = minus(open, band);
+function siteGround(group: THREE.Group, d: Design, site: XY[] | null, ground: XY[][]) {
+  let road: PathsD = [];
+  let planted: PathsD = [];
+  if (d.site) {
+    road = (d.site.fireRoadRings ?? []).filter((r) => r.length >= 3).map(toPath);
+    planted = (d.site.plantedRings ?? []).filter((r) => r.length >= 3).map(toPath);
+  } else if (site) {
+    const plotPs: PathsD = [toPath(ccw(site))];
+    const fp = toPaths(ground);
+    const open = minus(plotPs, fp);
+    planted = open;
+    if (d.regime === 'C' && fp.length) {
+      // paved 6 m fire-engine road around the high-rise; the planted area lies beyond it
+      const band = inflatePathsD(fp, FIRE_ROAD, JoinType.Round, EndType.Polygon, 2, PREC, 0.05);
+      road = minus(intersectD(band, plotPs, FillRule.NonZero, PREC), fp);
+      planted = minus(open, band);
+    }
+  }
+  if (road.length) {
     const rb = new Buf();
     for (const p of polygons(road)) rb.cap(p.outer, p.holes, 0.06);
     if (!rb.empty) {
@@ -683,14 +692,16 @@ function siteGround(group: THREE.Group, d: Design, site: XY[], ground: XY[][]) {
       }
     }
   }
-  const pb = new Buf();
-  const pp = polygons(planted);
-  for (const p of pp) pb.cap(p.outer, p.holes, 0.04);
-  if (!pb.empty) {
-    const mesh = new THREE.Mesh(pb.geometry(), MAT.planted());
-    mesh.renderOrder = 1;
-    group.add(mesh);
-    trees(group, planted);
+  if (planted.length) {
+    const pb = new Buf();
+    const pp = polygons(planted);
+    for (const p of pp) pb.cap(p.outer, p.holes, 0.04);
+    if (!pb.empty) {
+      const mesh = new THREE.Mesh(pb.geometry(), MAT.planted());
+      mesh.renderOrder = 1;
+      group.add(mesh);
+      trees(group, planted);
+    }
   }
 }
 
@@ -784,7 +795,7 @@ export function designObject(d: Design, type: BuildingType, plot?: XY[]): THREE.
   if (gm) gm.renderOrder = 2;
 
   const site = siteRing(d, plot);
-  if (site) {
+  if (d.site || site) {
     const ground = floors.find((f) => f.level === 1) ?? floors[0];
     siteGround(group, d, site, ground ? ground.rings.filter((r) => r.length >= 3).map(ccw) : []);
   }
