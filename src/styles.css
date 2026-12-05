@@ -246,3 +246,4 @@ table.floors td { padding: 2px 0; border-bottom: 1px solid #f4f3f0; }
 .gl-error { position: absolute; z-index: 5; top: 50%; left: 50%; transform: translate(-50%, -50%); width: min(440px, calc(100% - 32px)); background: var(--panel); border-radius: var(--radius); box-shadow: var(--shadow); padding: 20px 22px; }
 .gl-error h2 { margin: 0 0 8px; font-size: 17px; }
 .gl-error p { margin: 0 0 8px; }
+.btn.icon { padding: 8px 11px; font-size: 15px; line-height: 1; }

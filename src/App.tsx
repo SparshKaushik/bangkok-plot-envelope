@@ -343,6 +343,17 @@ export function App() {
     return () => clearTimeout(t);
   }, [ring, type, overrides, toggles, selDesign]);
 
+  const [copied, setCopied] = useState(false);
+  const copyLink = async () => {
+    try {
+      await navigator.clipboard.writeText(location.href);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1600);
+    } catch {
+      window.prompt('Copy this link:', location.href);
+    }
+  };
+
   const jumpTo = (id: string) => {
     const s = EXAMPLE_SITES.find((x) => x.id === id)!;
     setOverrides({});
@@ -419,10 +430,23 @@ export function App() {
               {plot ? 'Redraw plot' : 'Draw plot'}
             </button>
           )}
-          {plot && (
-            <button className="btn" onClick={() => mapRef.current?.clearPlot()}>
-              Clear
-            </button>
+          {plot && !drawing && (
+            <>
+              <button className="btn" onClick={() => mapRef.current?.clearPlot()}>
+                Clear
+              </button>
+              <button
+                className="btn icon"
+                title="Zoom to plot"
+                aria-label="Zoom to plot"
+                onClick={() => mapRef.current?.fitPlot(plot.ringLngLat)}
+              >
+                ⤢
+              </button>
+              <button className="btn" onClick={copyLink}>
+                {copied ? 'Copied' : 'Copy link'}
+              </button>
+            </>
           )}
         </div>
         {plot && <p className="muted small">Drag corners to edit · drag a midpoint to add a corner · right-click a corner to delete it.</p>}
