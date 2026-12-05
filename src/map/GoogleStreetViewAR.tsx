@@ -4,6 +4,11 @@
 // designObject() / envelopeObject() mount unchanged at the plot origin's offset from the
 // panorama. The overlay camera sits at the panorama (0, 0, eyeHeight) and copies the
 // panorama's heading / pitch / zoom every frame they change (see streetViewMath.ts).
+// The vertical FOV follows Google's long-axis law, so portrait phones match too.
+//
+// Viewpoints: "Near side" queries 8 m off the frontage (plot side of the road); "Across road"
+// queries 0.9 x road width out (22-44 m) to frame tall towers. Fine-tune nudges (heading,
+// ground, lateral, depth) correct urban-canyon GPS / compass drift of the panorama position.
 //
 // API key privacy: a user-supplied key lives only in React state. It is never written to
 // localStorage / sessionStorage / cookies / IndexedDB / the URL; its only use is the Maps
@@ -11,7 +16,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import type { PlotGeom } from '../geo/plot';
-import type { LngLat } from '../geo/local';
+import type { LngLat, XY } from '../geo/local';
 import type { Design } from '../engine/designs';
 import type { Envelope } from '../engine/envelope';
 import type { BuildingType } from '../engine/types';
@@ -20,17 +25,21 @@ import { envelopeObject, type EnvelopeStyle } from './envelopeMesh';
 import { disposeGroup } from './meshes';
 import {
   STREET_VIEW_EYE_HEIGHT,
+  alignmentShift,
   applyStreetViewPov,
   bearingDeg,
-  distanceMeters,
+  distanceToRings,
   latLngOffsetMeters,
-  pickInitialStreetPoint,
+  pickStreetViewpoints,
+  pointSegmentDistance,
   streetViewUrl,
 } from './streetViewMath';
 
 export interface GoogleStreetViewARProps {
   plot: PlotGeom;
   roadEdgeIndices: number[];
+  /** Optional road width (m) per plot edge index; sizes the "Across road" viewpoint. */
+  roadWidths?: Record<number, number>;
   designs: Design[];
   selectedDesign: number;
   onSelectDesign(i: number): void;
@@ -265,7 +274,29 @@ const CSS = `
 .sv-note{color:#9aa4b5;font-size:11.5px}
 .sv-ok{color:#63e6be}
 .sv-warn{color:#ffa94d}
-@media (max-width:560px){.sv-badge .sv-sub{display:none}.sv-bottom{bottom:12px}.sv-range{width:90px}}
+.sv-short,.sv-sub-m{display:none}
+.sv-tune .sv-label{min-width:0}
+@media (max-width:560px),(max-height:520px){
+.sv-root{font-size:12px}
+.sv-top{top:6px;left:6px;right:6px;gap:4px}
+.sv-badge{padding:4px 8px;gap:6px;font-size:12px;border-radius:9px}
+.sv-badge .sv-sub,.sv-long,.sv-btn small{display:none}
+.sv-short{display:inline}
+.sv-sub-m{display:inline;color:#9aa4b5;font-weight:400;font-size:11px;font-variant-numeric:tabular-nums}
+.sv-btn{padding:4px 8px;border-radius:8px}
+.sv-btn.sv-x{width:28px;height:28px;font-size:16px}
+.sv-bottom{bottom:6px;padding:6px 8px;gap:5px;width:calc(100vw - 12px);max-height:42vh;overflow-y:auto;border-radius:10px}
+.sv-row{gap:6px}
+.sv-seg{padding:2px;gap:2px}
+.sv-seg button{padding:4px 7px;font-size:12px}
+.sv-range{width:80px}
+.sv-tune{display:grid;grid-template-columns:1fr 1fr;gap:4px 10px;padding-top:4px}
+.sv-tune .sv-label{flex-direction:column;align-items:stretch;gap:0;font-size:11px}
+.sv-tune .sv-label b{min-width:0}
+.sv-tune .sv-range{width:100%}
+.sv-tune .sv-info{display:none}
+.sv-keypanel{top:42px;right:6px;width:calc(100vw - 12px)}
+}
 @media (prefers-reduced-motion:reduce){.sv-spin{animation:none}}
 `;
 
@@ -296,13 +327,26 @@ export function GoogleStreetViewAR(props: GoogleStreetViewARProps) {
   const [tuneOpen, setTuneOpen] = useState(false);
   const [headingNudge, setHeadingNudge] = useState(0);
   const [groundNudge, setGroundNudge] = useState(0);
+  const [lateralNudge, setLateralNudge] = useState(0);
+  const [depthNudge, setDepthNudge] = useState(0);
+  const [side, setSide] = useState<'near' | 'across'>('near');
 
   const { B: showB, C: showC } = props.showEnvelopes;
   useEffect(() => setEnvShow({ B: showB, C: showC }), [showB, showC]);
 
   // Keyed by value so a parent passing a fresh array each render doesn't re-query the panorama.
   const roadKey = roadEdgeIndices.join(',');
-  const start = useMemo(() => pickInitialStreetPoint(plot, roadKey ? roadKey.split(',').map(Number) : []), [plot, roadKey]);
+  const widthKey = props.roadWidths ? JSON.stringify(props.roadWidths) : '';
+  const viewpoints = useMemo(
+    () =>
+      pickStreetViewpoints(
+        plot,
+        roadKey ? roadKey.split(',').map(Number) : [],
+        widthKey ? (JSON.parse(widthKey) as Record<number, number>) : undefined,
+      ),
+    [plot, roadKey, widthKey],
+  );
+  const start = viewpoints[side];
   const design = designs[selectedDesign];
 
   // --- DOM + render refs ------------------------------------------------------------------------
@@ -310,10 +354,12 @@ export function GoogleStreetViewAR(props: GoogleStreetViewARProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const panoramaRef = useRef<GPanorama | null>(null);
   const panoPosRef = useRef<LngLat | null>(null);
-  const live = useRef({ headingNudge: 0, groundNudge: 0, ready: false, origin: plot.frame.origin });
+  const live = useRef({ headingNudge: 0, groundNudge: 0, lateralNudge: 0, depthNudge: 0, ready: false, origin: plot.frame.origin });
   live.current.origin = plot.frame.origin;
   live.current.headingNudge = headingNudge;
   live.current.groundNudge = groundNudge;
+  live.current.lateralNudge = lateralNudge;
+  live.current.depthNudge = depthNudge;
   live.current.ready = status === 'ready';
 
   const three = useRef<{
@@ -336,8 +382,10 @@ export function GoogleStreetViewAR(props: GoogleStreetViewARProps) {
       t.renderer.clear();
       return;
     }
-    const [dx, dy] = latLngOffsetMeters(pos, live.current.origin);
-    t.anchor.position.set(dx, dy, live.current.groundNudge);
+    const L = live.current;
+    const [dx, dy] = latLngOffsetMeters(pos, L.origin);
+    const [sx, sy] = alignmentShift(dx, dy, L.lateralNudge, L.depthNudge);
+    t.anchor.position.set(dx + sx, dy + sy, L.groundNudge);
     t.camera.position.set(0, 0, STREET_VIEW_EYE_HEIGHT);
     const pov = p.getPov();
     const zoom = p.getZoom();
@@ -427,7 +475,7 @@ export function GoogleStreetViewAR(props: GoogleStreetViewARProps) {
     requestRender();
   }, [opacity, requestRender]);
 
-  useEffect(requestRender, [headingNudge, groundNudge, status, plot, requestRender]);
+  useEffect(requestRender, [headingNudge, groundNudge, lateralNudge, depthNudge, status, plot, requestRender]);
 
   // Don't leave a session key sitting in the SDK <script src> after the overlay closes.
   const customKeyRef = useRef(customKey);
@@ -578,8 +626,37 @@ export function GoogleStreetViewAR(props: GoogleStreetViewARProps) {
   };
 
   const outsideUrl = streetViewUrl(pano?.pos ?? start.queryPos, pano ? bearingDeg(pano.pos, start.target) : start.heading);
-  const panoDist = pano ? distanceMeters(pano.pos, start.queryPos) : null;
   const ready = status === 'ready';
+
+  // Distances from the (nudged) panorama camera, in the plot frame, so foreshortening against
+  // foreground cars is easy to judge. The anchor sits at (d + shift) from the camera, so the
+  // camera sits at -(d + shift) from the plot origin.
+  const dist = useMemo(() => {
+    if (!pano) return null;
+    const [dx, dy] = latLngOffsetMeters(pano.pos, plot.frame.origin);
+    const [sx, sy] = alignmentShift(dx, dy, lateralNudge, depthNudge);
+    const cam: XY = [-(dx + sx), -(dy + sy)];
+    const edge = start.edgeIndex >= 0 ? plot.edges[start.edgeIndex] : undefined;
+    const frontage = edge ? pointSegmentDistance(cam, edge.a, edge.b) : distanceToRings(cam, [plot.xy]);
+    const floors = design?.floors ?? [];
+    const towerFloors = floors.filter((f) => f.part === 'tower');
+    const faceRings = (towerFloors.length ? towerFloors : floors).flatMap((f) => f.rings);
+    let face: { label: string; m: number };
+    if (faceRings.length) face = { label: towerFloors.length ? 'tower face' : 'building face', m: distanceToRings(cam, faceRings) };
+    else {
+      const c = plot.frame.toXY(plot.ref);
+      face = { label: 'plot centre', m: Math.hypot(cam[0] - c[0], cam[1] - c[1]) };
+    }
+    return { frontage, face };
+  }, [pano, plot, start.edgeIndex, design, lateralNudge, depthNudge]);
+  const nudged = headingNudge !== 0 || groundNudge !== 0 || lateralNudge !== 0 || depthNudge !== 0;
+  const resetNudges = () => {
+    setHeadingNudge(0);
+    setGroundNudge(0);
+    setLateralNudge(0);
+    setDepthNudge(0);
+  };
+  const signed = (v: number, d = 1) => `${v > 0 ? '+' : ''}${v.toFixed(d)}`;
 
   const keyPanelEl = (
     <div className="sv-keypanel sv-glass" role="group" aria-label="Google Maps API key">
@@ -636,19 +713,28 @@ export function GoogleStreetViewAR(props: GoogleStreetViewARProps) {
       <div className="sv-top">
         <div className="sv-badge sv-glass">
           <span className="sv-dot" />
-          Google Street View · 3D AR Overlay
-          {ready && panoDist !== null && (
-            <span className="sv-sub">
-              · pano {Math.round(panoDist)} m from frontage{pano?.date ? ` · imagery ${pano.date}` : ''}
-            </span>
+          <span className="sv-long">Google Street View · 3D AR Overlay</span>
+          <span className="sv-short">Street View AR</span>
+          {ready && dist && (
+            <>
+              <span className="sv-sub">
+                · pano {Math.round(dist.frontage)} m from frontage · {dist.face.label} ~{Math.round(dist.face.m)} m
+                {pano?.date ? ` · imagery ${pano.date}` : ''}
+              </span>
+              <span className="sv-sub-m">
+                {Math.round(dist.frontage)} m · face ~{Math.round(dist.face.m)} m
+              </span>
+            </>
           )}
         </div>
         <span className="sv-spacer" />
         <button className="sv-btn" onClick={onFallbackTo3D} title="Switch to the built-in 3D eye-level view">
-          3D Eye-Level View
+          <span className="sv-long">3D Eye-Level View</span>
+          <span className="sv-short">3D</span>
         </button>
         <button className="sv-btn" onClick={() => setKeyPanel((v) => !v)} aria-expanded={keyPanel}>
-          API Key<small>{keySource === 'custom' ? 'session' : keySource === 'built-in' ? 'built-in' : 'none'}</small>
+          <span className="sv-long">API </span>Key
+          <small>{keySource === 'custom' ? 'session' : keySource === 'built-in' ? 'built-in' : 'none'}</small>
         </button>
         <button className="sv-btn sv-x" onClick={onClose} aria-label="Close Street View (Esc)" title="Close (Esc)">
           ×
@@ -743,6 +829,25 @@ export function GoogleStreetViewAR(props: GoogleStreetViewARProps) {
             )}
           </div>
           <div className="sv-row">
+            <div className="sv-seg" role="radiogroup" aria-label="Viewpoint side of the road">
+              {(
+                [
+                  ['near', 'Near side', 'Panorama on the plot’s side of the road, just outside the frontage'],
+                  ['across', 'Across road', `Panorama across the ~${Math.round(viewpoints.roadWidth)} m road — frames tall towers in full`],
+                ] as const
+              ).map(([k, label, title]) => (
+                <button
+                  key={k}
+                  role="radio"
+                  aria-checked={side === k}
+                  className={side === k ? 'sv-on' : ''}
+                  title={title}
+                  onClick={() => setSide(k)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
             <label className="sv-label">
               Opacity <b>{Math.round(opacity * 100)}%</b>
               <input
@@ -757,53 +862,51 @@ export function GoogleStreetViewAR(props: GoogleStreetViewARProps) {
             </label>
             <span className="sv-spacer" />
             <button className="sv-link" onClick={() => setTuneOpen((v) => !v)} aria-expanded={tuneOpen}>
-              {tuneOpen ? 'Hide alignment ▴' : 'Fine-tune alignment ▾'}
+              {tuneOpen ? 'Hide alignment ▴' : nudged ? 'Alignment (adjusted) ▾' : 'Fine-tune alignment ▾'}
             </button>
           </div>
           {tuneOpen && (
             <div className="sv-tune">
-              <label className="sv-label">
-                Heading{' '}
-                <b>
-                  {headingNudge > 0 ? '+' : ''}
-                  {headingNudge.toFixed(1)}°
-                </b>
-                <input
-                  className="sv-range"
-                  type="range"
-                  min={-15}
-                  max={15}
-                  step={0.5}
-                  value={headingNudge}
-                  onChange={(e) => setHeadingNudge(Number(e.target.value))}
-                />
-              </label>
-              <label className="sv-label">
-                Ground{' '}
-                <b>
-                  {groundNudge > 0 ? '+' : ''}
-                  {groundNudge.toFixed(1)} m
-                </b>
-                <input
-                  className="sv-range"
-                  type="range"
-                  min={-3}
-                  max={3}
-                  step={0.1}
-                  value={groundNudge}
-                  onChange={(e) => setGroundNudge(Number(e.target.value))}
-                />
-              </label>
-              <button
-                className="sv-link"
-                onClick={() => {
-                  setHeadingNudge(0);
-                  setGroundNudge(0);
-                }}
-              >
+              {(
+                [
+                  ['Heading', headingNudge, setHeadingNudge, -30, 30, 0.5, '°', 'Rotate the model about the camera (compass drift)'],
+                  ['Ground', groundNudge, setGroundNudge, -6, 6, 0.2, ' m', 'Raise / lower the model (road grade, rig height)'],
+                  [
+                    'Left / Right',
+                    lateralNudge,
+                    setLateralNudge,
+                    -15,
+                    15,
+                    0.5,
+                    ' m',
+                    'Slide the model sideways across the view (+ = right)',
+                  ],
+                  ['Near / Far', depthNudge, setDepthNudge, -15, 15, 0.5, ' m', 'Slide the model along the line of sight (+ = farther)'],
+                ] as const
+              ).map(([label, value, set, min, max, step, unit, title]) => (
+                <label key={label} className="sv-label" title={title}>
+                  {label}{' '}
+                  <b>
+                    {signed(value)}
+                    {unit}
+                  </b>
+                  <input
+                    className="sv-range"
+                    type="range"
+                    min={min}
+                    max={max}
+                    step={step}
+                    value={value}
+                    onChange={(e) => set(Number(e.target.value))}
+                  />
+                </label>
+              ))}
+              <button className="sv-link" onClick={resetNudges} disabled={!nudged}>
                 Reset
               </button>
-              <span className="sv-info">Corrects GPS / compass drift between the panorama and the plot.</span>
+              <span className="sv-info">
+                Corrects GPS / compass drift between the panorama and the plot (common in Bangkok’s urban canyons).
+              </span>
             </div>
           )}
           {!design?.floors.length && (

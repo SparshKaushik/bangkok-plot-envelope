@@ -6,15 +6,27 @@
 // zero axis swapping at the plot origin's offset from the panorama.
 import * as THREE from 'three';
 import { makeFrame, type LngLat, type XY } from '../geo/local';
-import type { PlotGeom } from '../geo/plot';
+import type { PlotEdge, PlotGeom } from '../geo/plot';
 
 const DEG = Math.PI / 180;
 const R = 6371008.8; // mean Earth radius, m (same constant as geo/local.ts)
 
 /** Default Street View camera height above the road (the car's roof rig), metres. */
 export const STREET_VIEW_EYE_HEIGHT = 2.5;
-/** How far outside the road frontage to look for a panorama (road centreline-ish), metres. */
-export const STREET_QUERY_OFFSET = 20;
+/** Near-curb panorama query offset: just outside the frontage, on the plot's own side of the road, metres. */
+export const STREET_NEAR_OFFSET = 8;
+/** Default query offset for `pickInitialStreetPoint` (kept for backward compatibility; now the near-curb 8 m). */
+export const STREET_QUERY_OFFSET = STREET_NEAR_OFFSET;
+/** Road width assumed when the road edge has no known width, metres. */
+export const DEFAULT_ROAD_WIDTH = 20;
+/** Bounds of the across-the-road query offset, metres. */
+export const ACROSS_MIN_OFFSET = 22;
+export const ACROSS_MAX_OFFSET = 44;
+/**
+ * Google's WebGL Street View never widens past this effective zoom (measured: zoom 0 on a 1440x900
+ * viewport gives vFov ≈ 66°, i.e. the same as zoom ≈ 0.94, not the 127°-wide log2 extrapolation).
+ */
+export const STREET_VIEW_MIN_ZOOM = 0.94;
 export const MIN_VFOV = 10;
 export const MAX_VFOV = 110;
 
@@ -44,29 +56,50 @@ export function normDeg(a: number): number {
   return ((a % 360) + 360) % 360;
 }
 
+const safeAspect = (aspect: number) => (Number.isFinite(aspect) && aspect > 0 ? aspect : 1);
+
+/** Zoom Google actually renders at: non-finite → 1, and never wider than STREET_VIEW_MIN_ZOOM. */
+export function streetViewEffectiveZoom(zoom: number): number {
+  return Math.max(STREET_VIEW_MIN_ZOOM, Number.isFinite(zoom) ? zoom : 1);
+}
+
 /**
- * Horizontal FOV of the Street View viewport at a given zoom.
+ * Field of view of the Street View viewport for a zoom and canvas aspect (width / height).
  *
- * The JS API's WebGL viewer treats zoom as a log2 magnification of a rectilinear
- * projection anchored at 90° for zoom 1:  tan(hFov / 2) = 2^(1 - zoom).
- * That gives ~127° at zoom 0, 90° at 1, ~53° at 2, ~28° at 3, ~14° at 4, which matches the
- * widely used empirical fit (≈123°, 84°, 54°, 31°) far better than the linear 180 / 2^zoom rule
- * (180°, 90°, 45°, 22.5°) that only applies to the Static API's `fov` parameter.
+ * Measured optically against the live JS API WebGL viewer, zoom is a log2 magnification of a
+ * rectilinear projection anchored to the LONGER viewport axis:
+ *   tan(fovLong / 2) = 2^(1 - max(0.94, zoom))
+ * so landscape canvases get 90° horizontal at zoom 1 while portrait canvases get 90° VERTICAL
+ * (390x844: vFov ≈ 90.3°, hFov ≈ 49.3°). Assuming "90° horizontal" on a portrait phone inflated
+ * vFov to 110°, shrinking the overlay ~1.4x and floating its base metres above the road.
+ *
+ * `vFovDeg` is clamped to [MIN_VFOV, MAX_VFOV]; `hFovDeg` is what that (possibly clamped) vertical
+ * FOV gives at this aspect, i.e. exactly what a three.js PerspectiveCamera renders.
  */
-export function streetViewHorizontalFovDeg(zoom: number): number {
-  const z = Number.isFinite(zoom) ? zoom : 1;
-  return (2 * Math.atan(Math.pow(2, 1 - z))) / DEG;
+export function streetViewFov(zoom: number, aspect: number): { hFovDeg: number; vFovDeg: number } {
+  const a = safeAspect(aspect);
+  const tanLongHalf = Math.pow(2, 1 - streetViewEffectiveZoom(zoom));
+  const tanVHalf = a >= 1 ? tanLongHalf / a : tanLongHalf;
+  const vFovDeg = clamp((2 * Math.atan(tanVHalf)) / DEG, MIN_VFOV, MAX_VFOV);
+  const hFovDeg = (2 * Math.atan(Math.tan((vFovDeg / 2) * DEG) * a)) / DEG;
+  return { hFovDeg, vFovDeg };
+}
+
+/**
+ * Horizontal FOV of the Street View viewport (degrees). `aspect` defaults to 1, where the long
+ * axis and the horizontal coincide: 90° at zoom 1, ~53° at 2, ~28° at 3, and ~92.4° for any zoom
+ * at or below the 0.94 floor. Pass the real aspect for portrait canvases.
+ */
+export function streetViewHorizontalFovDeg(zoom: number, aspect = 1): number {
+  return streetViewFov(zoom, aspect).hFovDeg;
 }
 
 /**
  * three.js PerspectiveCamera.fov (vertical, degrees) for a Street View zoom and canvas aspect
- * (width / height). Clamped to [10, 110] so extreme portrait canvases stay renderable.
+ * (width / height). See `streetViewFov` for the long-axis law. Clamped to [10, 110].
  */
 export function streetViewVerticalFovDeg(zoom: number, aspect: number): number {
-  const a = Number.isFinite(aspect) && aspect > 0 ? aspect : 1;
-  const hHalf = (streetViewHorizontalFovDeg(zoom) / 2) * DEG;
-  const v = (2 * Math.atan(Math.tan(hHalf) / a)) / DEG;
-  return clamp(v, MIN_VFOV, MAX_VFOV);
+  return streetViewFov(zoom, aspect).vFovDeg;
 }
 
 /**
@@ -92,7 +125,7 @@ export function applyStreetViewPov(
   aspect: number,
   headingOffsetDeg = 0,
 ): void {
-  const a = Number.isFinite(aspect) && aspect > 0 ? aspect : 1;
+  const a = safeAspect(aspect);
   camera.fov = streetViewVerticalFovDeg(zoom, a);
   camera.aspect = a;
   camera.up.set(0, 0, 1);
@@ -114,21 +147,91 @@ export interface StreetPoint {
   edgeIndex: number;
 }
 
-/**
- * Picks the longest road frontage (falling back to the longest edge when no road edge is known),
- * pushes its midpoint `offset` metres outward along the edge normal into the street, and aims
- * at the plot's interior point.
- */
-export function pickInitialStreetPoint(plot: PlotGeom, roadEdgeIndices: number[], offset = STREET_QUERY_OFFSET): StreetPoint {
+/** The road frontage to stand on: the longest known road edge, else the longest edge. */
+function frontageEdge(plot: PlotGeom, roadEdgeIndices: number[]): PlotEdge | null {
   const usable = plot.edges.filter((e) => e.length > 1e-6);
   const roads = roadEdgeIndices.map((i) => plot.edges[i]).filter((e) => e && e.length > 1e-6);
   const pool = roads.length ? roads : usable;
+  if (!pool.length) return null;
+  return pool.reduce((best, e) => (e.length > best.length ? e : best));
+}
+
+function pointOffEdge(plot: PlotGeom, edge: PlotEdge | null, offset: number): StreetPoint {
   const target = plot.ref;
-  if (!pool.length) return { target, queryPos: target, heading: 0, edgeIndex: -1 };
-  const edge = pool.reduce((best, e) => (e.length > best.length ? e : best));
+  if (!edge) return { target, queryPos: target, heading: 0, edgeIndex: -1 };
   const q: XY = [(edge.a[0] + edge.b[0]) / 2 + edge.normal[0] * offset, (edge.a[1] + edge.b[1]) / 2 + edge.normal[1] * offset];
   const queryPos = plot.frame.toLngLat(q);
   return { target, queryPos, heading: bearingDeg(queryPos, target), edgeIndex: edge.index };
+}
+
+/**
+ * Picks the longest road frontage (falling back to the longest edge when no road edge is known),
+ * pushes its midpoint `offset` metres outward along the edge normal into the street, and aims
+ * at the plot's interior point. The 8 m default lands on the plot's own side of the road: a fixed
+ * 20 m used to hit the median of wide arterials (Google then snapped to either carriageway) or
+ * overshoot narrow sois into the buildings opposite.
+ */
+export function pickInitialStreetPoint(plot: PlotGeom, roadEdgeIndices: number[], offset = STREET_QUERY_OFFSET): StreetPoint {
+  return pointOffEdge(plot, frontageEdge(plot, roadEdgeIndices), offset);
+}
+
+/** Across-the-road query offset for a road of `roadWidth` metres: 0.9 × width, clamped to [22, 44]. */
+export function acrossRoadOffset(roadWidth?: number | null): number {
+  const w = roadWidth && Number.isFinite(roadWidth) && roadWidth > 0 ? roadWidth : DEFAULT_ROAD_WIDTH;
+  return Math.max(ACROSS_MIN_OFFSET, Math.min(ACROSS_MAX_OFFSET, w * 0.9));
+}
+
+export interface StreetViewpoints {
+  /** Near curb, 8 m out from the frontage midpoint (plot side of the road). */
+  near: StreetPoint;
+  /** Opposite side of the road, far enough back to frame a tall tower. */
+  across: StreetPoint;
+  /** Road width used for `across` (known width, or DEFAULT_ROAD_WIDTH). */
+  roadWidth: number;
+}
+
+/**
+ * Two panorama query points off the best road frontage (same edge as `pickInitialStreetPoint`):
+ * one at the near curb and one across the road. `roadWidths` is keyed by plot edge index.
+ */
+export function pickStreetViewpoints(plot: PlotGeom, roadEdgeIndices: number[], roadWidths?: Record<number, number>): StreetViewpoints {
+  const edge = frontageEdge(plot, roadEdgeIndices);
+  const known = edge ? roadWidths?.[edge.index] : undefined;
+  const roadWidth = known && Number.isFinite(known) && known > 0 ? known : DEFAULT_ROAD_WIDTH;
+  return {
+    near: pointOffEdge(plot, edge, STREET_NEAR_OFFSET),
+    across: pointOffEdge(plot, edge, acrossRoadOffset(roadWidth)),
+    roadWidth,
+  };
+}
+
+/**
+ * Horizontal shift (metres, ENU) for user alignment nudges, given the camera→model vector (dx, dy).
+ * `depth` moves the model along that vector (+ = farther away); `lateral` moves it perpendicular,
+ * + = to the viewer's right. A degenerate (zero) vector falls back to looking north.
+ */
+export function alignmentShift(dx: number, dy: number, lateral: number, depth: number): XY {
+  const d = Math.hypot(dx, dy);
+  const ux = d > 1e-6 ? dx / d : 0;
+  const uy = d > 1e-6 ? dy / d : 1;
+  // right-hand vector with Z up: u × ẑ = (uy, -ux)
+  return [ux * depth + uy * lateral, uy * depth - ux * lateral];
+}
+
+/** Shortest distance from point `p` to segment a–b, metres. */
+export function pointSegmentDistance(p: XY, a: XY, b: XY): number {
+  const ex = b[0] - a[0];
+  const ey = b[1] - a[1];
+  const l2 = ex * ex + ey * ey;
+  const t = l2 > 0 ? clamp(((p[0] - a[0]) * ex + (p[1] - a[1]) * ey) / l2, 0, 1) : 0;
+  return Math.hypot(p[0] - (a[0] + t * ex), p[1] - (a[1] + t * ey));
+}
+
+/** Horizontal distance from `p` to the nearest edge of any ring (outline distance; ignores inside/outside). */
+export function distanceToRings(p: XY, rings: XY[][]): number {
+  let best = Infinity;
+  for (const r of rings) for (let i = 0; i < r.length; i++) best = Math.min(best, pointSegmentDistance(p, r[i], r[(i + 1) % r.length]));
+  return best;
 }
 
 /** Plain-metre distance between two lng/lat points (equirectangular; fine below a few km). */
