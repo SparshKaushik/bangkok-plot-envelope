@@ -593,7 +593,7 @@ export function App() {
         mine.forEach((id) => demoOwner.current.delete(id));
         if (mine.length) setDemolishingIds((s) => withoutIds(s, mine));
       };
-      timer = window.setTimeout(finish, Math.max(DEMOLISH_TIMEOUT_MS, targets.length * 250 + 4000));
+      timer = window.setTimeout(finish, Math.min(8000, Math.max(DEMOLISH_TIMEOUT_MS, targets.length * 250 + 4000)));
       mapRef.current?.demolishBuildings(targets, finish);
     },
     [collisions.onSite, demolishedIds],

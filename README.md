@@ -12,7 +12,7 @@ Draw a plot on a 3D map of Bangkok, choose a building type, and see:
 
 all among real buildings and roads, updating live as you drag corners.
 
-Scope: zone **ย.7** (medium-density residential) of the **2013 Bangkok Comprehensive Plan**, for **condominium, hotel and office**. Plots in other zones show the statutory FAR/OSR for information and say they aren't supported.
+Scope: zone **ย.7** (medium-density residential) of the **2013 Bangkok Comprehensive Plan**, for **condominium, condo over shops, serviced apartment / dormitory, hotel and office**. Plots in other zones show the statutory FAR/OSR for information and say they aren't supported.
 
 > Not legal advice. Zoning comes from BMA GIS; confirm with an official zone certificate (หนังสือรับรองการใช้ประโยชน์ที่ดิน).
 
@@ -62,7 +62,9 @@ The reasoning behind each technical decision is in [`docs/build-log.md`](docs/bu
 | Planned road widening | BMA GI Platform | baked to `public/data/widening-lines.geojson` |
 | Mass-transit stations and platforms | OpenStreetMap via Overpass | baked to `public/data/stations.json` (`scripts/bake-stations.mjs`) |
 | Buildings and heights | Overture Maps (PMTiles release `2026-11-18.0`) | the ย.7 area is extracted and self-hosted (`scripts/extract-buildings.mjs`); heights are mapped where the source has them, otherwise **estimated** from the building class and drawn paler |
-| Basemap and road geometry | OpenFreeMap (OpenMapTiles schema, © OpenStreetMap contributors) | streamed |
+| Basemap and road geometry | OpenFreeMap (OpenMapTiles schema, © OpenStreetMap contributors) | streamed (Dark & Light vector styles + road layer for Satellite Hybrid) |
+| Satellite imagery | Esri World Imagery (© Esri, Maxar, Earthstar Geographics) | streamed in Satellite Hybrid mode |
+| Street-level AR (optional) | Google Maps JavaScript API (Street View) | optional live 3D AR overlay (`VITE_GOOGLE_MAPS_KEY` or session-only BYOK); zero-key 3D Eye-Level View fallback included |
 
 FAR and OSR come from the statutory table in the 2013 regulation, not from GIS attributes. Re-run the bakes with `npm run bake` (zones), `node scripts/bake-roads.mjs` and `node scripts/bake-stations.mjs`.
 
