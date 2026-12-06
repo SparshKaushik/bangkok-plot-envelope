@@ -1,7 +1,32 @@
 import { createElement, isValidElement, type ReactElement, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
-import { CollisionBanner, clearanceText, type CardNearby, type CardOnSite, type CollisionBannerProps } from './CollisionBanner';
+import {
+  CollisionBanner,
+  clearanceText,
+  NEARBY_ROWS,
+  ON_SITE_ROWS,
+  type CardNearby,
+  type CardOnSite,
+  type CollisionBannerProps,
+} from './CollisionBanner';
+
+// No DOM in these tests: to click "Show all" and see the card re-render, `mounted()` keeps the card's useState
+// values from one static render to the next, like a mounted component (off by default: plain React).
+const hooks = vi.hoisted(() => ({ on: false, slots: [] as unknown[], i: 0 }));
+vi.mock('react', async (importOriginal) => {
+  const React = await importOriginal<typeof import('react')>();
+  const useState = (init: unknown) => {
+    if (!hooks.on) return React.useState(init);
+    const k = hooks.i++;
+    if (!(k in hooks.slots)) hooks.slots[k] = typeof init === 'function' ? (init as () => unknown)() : init;
+    const set = (v: unknown) => {
+      hooks.slots[k] = typeof v === 'function' ? (v as (prev: unknown) => unknown)(hooks.slots[k]) : v;
+    };
+    return [hooks.slots[k], set];
+  };
+  return { ...React, useState };
+});
 
 const bldg = (id: string, name?: string, height = 12, overlapArea = 145): CardOnSite => ({ id, name, height, overlapArea });
 const near = (id: string, clearanceM: number, encroaches = false, name?: string): CardNearby => ({ id, name, height: 9, clearanceM, encroaches });
@@ -45,6 +70,22 @@ const text = (n: ReactNode): string =>
         ? text((n as El).props.children)
         : '';
 const row = (t: El, id: string) => walk(t).find((e) => e.type === 'li' && e.props['data-id'] === id)!;
+/** Ids of the rows mounted in the list with this aria-label. */
+const rowIds = (t: El, list: string) =>
+  kids(walk(t).find((e) => e.type === 'ul' && e.props['aria-label'] === list)?.props.children).map((li) => String(li.props['data-id']));
+/** A card that keeps its state across renders (see `hooks`): `render()` returns the current element tree. */
+function mounted(props: CollisionBannerProps) {
+  hooks.slots = [];
+  return () => {
+    hooks.on = true;
+    hooks.i = 0;
+    try {
+      return tree(props);
+    } finally {
+      hooks.on = false;
+    }
+  };
+}
 const button = (scope: El, label: string) =>
   walk(scope).find((e) => e.type === 'button' && text(e.props.children).includes(label)) as El & { props: { onClick(): void } };
 
@@ -138,6 +179,75 @@ describe('CollisionBanner', () => {
     expect(h).not.toContain('Demolish');
     (row(tree(p), 'n2').props.onMouseEnter as () => void)();
     expect(p.onHoverBuilding).toHaveBeenLastCalledWith('n2');
+  });
+
+  it('mounts only the first 25 of 120 buildings, while the header and Demolish all cover all 120', () => {
+    const onSite = Array.from({ length: 120 }, (_, k) => bldg(`b${k}`, undefined, 10, 500 - k));
+    const p = { ...base(), onSite };
+    const h = html(p);
+    expect(h.match(/<li class="cc-row/g)).toHaveLength(ON_SITE_ROWS);
+    expect(h).toContain('120 on plot');
+    expect(h).toContain('Demolish all (120)');
+    expect(h).toContain('Show all 120 buildings');
+    expect(h).toContain('Building #25');
+    expect(h).not.toContain('Building #26');
+    button(tree(p), 'Demolish all').props.onClick();
+    expect(p.onDemolish).toHaveBeenCalledWith(onSite.map((b) => b.id));
+    expect((p.onDemolish as ReturnType<typeof vi.fn>).mock.calls[0][0]).toHaveLength(120);
+  });
+
+  it('shows every row on "Show all", and the first 25 again on "Show fewer"', () => {
+    const onSite = Array.from({ length: 120 }, (_, k) => bldg(`b${k}`));
+    const render = mounted({ ...base(), onSite });
+    let t = render();
+    expect(rowIds(t, 'Buildings on the plot')).toHaveLength(ON_SITE_ROWS);
+    const more = button(t, 'Show all 120 buildings');
+    expect(more.props['aria-expanded']).toBe(false);
+    more.props.onClick();
+    t = render();
+    expect(rowIds(t, 'Buildings on the plot')).toEqual(onSite.map((b) => b.id));
+    expect(button(t, 'Show fewer').props['aria-expanded']).toBe(true);
+    button(t, 'Show fewer').props.onClick();
+    t = render();
+    expect(rowIds(t, 'Buildings on the plot')).toHaveLength(ON_SITE_ROWS);
+    expect(button(t, 'Show all 120 buildings')).toBeTruthy();
+  });
+
+  it('lists standing and still-falling buildings first in a long list, keeping their numbers', () => {
+    // 30 demolished (b0–b29, b29 still animating), 10 standing (b30–b39).
+    const onSite = Array.from({ length: 40 }, (_, k) => bldg(`b${k}`));
+    const demolishedIds = new Set(onSite.slice(0, 30).map((b) => b.id));
+    const p = { ...base(), onSite, demolishedIds, demolishingIds: new Set(['b29']) };
+    const t = tree(p);
+    const ids = rowIds(t, 'Buildings on the plot');
+    expect(ids).toHaveLength(ON_SITE_ROWS);
+    expect(ids.slice(0, 11)).toEqual(['b29', ...onSite.slice(30).map((b) => b.id)]);
+    expect(ids.slice(11)).toEqual(onSite.slice(0, 14).map((b) => b.id));
+    expect(text(row(t, 'b30').props.children)).toContain('Building #31');
+    expect(html(p)).toContain('10 on plot');
+    button(t, 'Demolish all').props.onClick();
+    expect(p.onDemolish).toHaveBeenCalledWith(onSite.slice(30).map((b) => b.id));
+    button(t, 'Restore all').props.onClick();
+    expect(p.onRestore).toHaveBeenLastCalledWith();
+  });
+
+  it('keeps a list that fits (25 rows) whole and in order, with no toggle', () => {
+    const onSite = Array.from({ length: ON_SITE_ROWS }, (_, k) => bldg(`b${k}`));
+    const p = { ...base(), onSite, demolishedIds: new Set(['b0']) };
+    expect(rowIds(tree(p), 'Buildings on the plot')).toEqual(onSite.map((b) => b.id));
+    expect(html(p)).not.toContain('Show all');
+  });
+
+  it('caps the neighbour list at 20 rows with its own toggle', () => {
+    const nearby = Array.from({ length: 45 }, (_, k) => near(`n${k}`, k / 20));
+    const render = mounted({ ...base(), onSite: [bldg('a')], nearby });
+    let t = render();
+    expect(rowIds(t, 'Neighbour buildings within 3 m')).toHaveLength(NEARBY_ROWS);
+    expect(text(walk(t).find((e) => e.type === 'summary')!.props.children)).toContain('45 neighbours within 3 m');
+    button(t, 'Show all 45 neighbours').props.onClick();
+    t = render();
+    expect(rowIds(t, 'Neighbour buildings within 3 m')).toEqual(nearby.map((n) => n.id));
+    expect(rowIds(t, 'Buildings on the plot')).toEqual(['a']);
   });
 
   it('formats clearance', () => {

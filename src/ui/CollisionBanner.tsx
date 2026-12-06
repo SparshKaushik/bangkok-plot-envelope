@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { NearbyBuilding, OnSiteBuilding } from '../map/collision';
 import { IconAlert, IconCheck, IconTrash, IconUndo } from './icons';
 
@@ -22,6 +22,10 @@ export interface CollisionBannerProps {
   onHoverBuilding(id: string | null): void;
 }
 
+/** Rows mounted before "Show all": a huge plot can cover hundreds of buildings. */
+export const ON_SITE_ROWS = 25;
+export const NEARBY_ROWS = 20;
+
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 const metres = (v: number) => `${v >= 10 ? Math.round(v) : Math.round(v * 10) / 10} m`;
 const area = (v: number) => `${Math.round(v).toLocaleString('en-US')} m²`;
@@ -35,6 +39,8 @@ export function clearanceText(n: Pick<NearbyBuilding, 'clearanceM' | 'encroaches
 /**
  * Collision card docked left of the design dock: one row per existing building on the plot (each with its own
  * Demolish / Restore), plus close neighbours. Hovering a row highlights that building on the map; clicking pins it.
+ * Long lists mount only their first ON_SITE_ROWS / NEARBY_ROWS rows until "Show all"; the header counts and
+ * Demolish all / Restore all always cover every building.
  */
 export function CollisionBanner({
   onSite,
@@ -47,10 +53,20 @@ export function CollisionBanner({
   onHoverBuilding,
 }: CollisionBannerProps) {
   const [pinned, setPinned] = useState<string | null>(null);
+  const [allOnSite, setAllOnSite] = useState(false);
+  const [allNearby, setAllNearby] = useState(false);
   // Drop a pin whose building left the card (plot moved or switched).
   useEffect(() => {
     if (pinned && !onSite.some((b) => b.id === pinned) && !nearby.some((b) => b.id === pinned)) setPinned(null);
   }, [pinned, onSite, nearby]);
+  // Rows with their stable number ("Building #n" follows the incoming order). A list too long to show whole puts
+  // the buildings still to act on (standing or coming down) first, so the rows shown are the useful ones.
+  const rows = useMemo(() => {
+    const list = onSite.map((b, i) => ({ b, n: i + 1 }));
+    if (list.length <= ON_SITE_ROWS) return list;
+    const settled = (id: string) => demolishedIds.has(id) && !demolishingIds.has(id);
+    return [...list.filter((r) => !settled(r.b.id)), ...list.filter((r) => settled(r.b.id))];
+  }, [onSite, demolishedIds, demolishingIds]);
 
   if (!onSite.length && !nearby.length) return null;
 
@@ -102,10 +118,10 @@ export function CollisionBanner({
       <div className="cc-scroll">
         {onSite.length > 0 && (
           <ul className="cc-list" aria-label="Buildings on the plot">
-            {onSite.map((b, i) => {
+            {(allOnSite ? rows : rows.slice(0, ON_SITE_ROWS)).map(({ b, n }) => {
               const gone = demolishedIds.has(b.id);
               const animating = demolishingIds.has(b.id);
-              const name = b.name || `Building #${i + 1}`;
+              const name = b.name || `Building #${n}`;
               return (
                 <li
                   key={b.id}
@@ -138,6 +154,7 @@ export function CollisionBanner({
             })}
           </ul>
         )}
+        {onSite.length > ON_SITE_ROWS && moreToggle(allOnSite, `${onSite.length} buildings`, () => setAllOnSite((v) => !v))}
 
         {nearby.length > 0 && (
           <details className="cc-near" open={!onSite.length || nearby.length <= 3}>
@@ -145,7 +162,7 @@ export function CollisionBanner({
               {plural(nearby.length, 'neighbour')} within 3 m
             </summary>
             <ul className="cc-list" aria-label="Neighbour buildings within 3 m">
-              {nearby.map((n, k) => (
+              {(allNearby ? nearby : nearby.slice(0, NEARBY_ROWS)).map((n, k) => (
                 <li
                   key={n.id}
                   className={`cc-row near${hoveredId === n.id ? ' on' : ''}${pinned === n.id ? ' pinned' : ''}`}
@@ -161,6 +178,7 @@ export function CollisionBanner({
                 </li>
               ))}
             </ul>
+            {nearby.length > NEARBY_ROWS && moreToggle(allNearby, `${nearby.length} neighbours`, () => setAllNearby((v) => !v))}
           </details>
         )}
       </div>
@@ -168,3 +186,10 @@ export function CollisionBanner({
     </section>
   );
 }
+
+/** "Show all N …" / "Show fewer" under a list cut at its first rows. */
+const moreToggle = (all: boolean, what: string, onToggle: () => void) => (
+  <button className="cc-link cc-more" style={{ padding: '5px 11px 3px' }} aria-expanded={all} onClick={onToggle}>
+    {all ? 'Show fewer' : `Show all ${what}`}
+  </button>
+);

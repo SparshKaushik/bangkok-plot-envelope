@@ -1,14 +1,21 @@
-// Animated demolition of existing buildings on a plot. Each building gets one of three randomly chosen
-// variations, and several buildings demolished at once start ~180 ms apart:
+// Animated demolition of existing buildings on a plot, in three variations:
 //   1. Controlled implosion (~1.4 s): rumble, base detonation flash, pancake collapse, rubble, dust ring.
 //   2. Wrecking-ball crane (~2.85 s): a mobile lattice crane drives up the nearby road, swings an iron ball
 //      into the upper wall twice, the building tilts and comes down, the crane drives off.
 //   3. Hammer crew (~3.0 s): 100 small yellow workers in overalls and goggles hop up to the walls and hammer
 //      the building down floor by floor (six instanced meshes, so 100 workers cost six draw calls).
+// A normal batch (up to BULK_THRESHOLD buildings) gives each building its own random variation, ~180 ms apart.
+// A bulk batch (a big plot over hundreds of buildings) stays cheap and short (≤ 4 s): up to BULK_HEROES "hero"
+// buildings, the biggest ones spread over the batch, still get the full show (at most 3 cranes and 3 crews,
+// ~75 ms apart), and every other implosion is one merged group: a single mesh whose buildings rumble and
+// pancake in a wave rippling out from the middle (animated in the vertex shader), one shared rubble pool and
+// one shared dust-ring pool. Across overlapping calls at most MAX_ACTIVE_CRANES cranes and MAX_ACTIVE_CREWS
+// crews run at once; extra ones become implosions.
 // The MapLibre extrusions are hidden by the caller; this draws temporary three.js replicas in their place, in
 // the plot's local metric frame (the ThreeLayer origin). Every play() runs concurrently with the ones still
 // running; cancel() stops and disposes them (all, or only those for given building ids).
 import * as THREE from 'three';
+import earcut from 'earcut';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { BUILDING_PALETTE, type MapTheme } from './buildings';
 import { disposeGroup } from './meshes';
@@ -29,15 +36,16 @@ export type DemolitionVariant = (typeof DEMOLITION_VARIANTS)[number];
 
 export interface DemolitionController {
   /**
-   * Demolish these buildings, each with a random variation. `onComplete` runs once every one of them has
-   * finished (not when all of them were cancelled). Runs alongside any demolitions already playing.
+   * Demolish these buildings, each with a random variation (a bulk batch: heroes only, the rest as one merged
+   * implosion). `onComplete` runs once every one of them has finished (not when all of them were cancelled).
+   * Runs alongside any demolitions already playing.
    */
   play(buildings: OnSiteBuilding[], theme: MapTheme, onComplete?: () => void, roadHint?: RoadHint | RoadResolver): void;
   /** Stop and dispose demolitions: all of them, or those of the given building ids. */
   cancel(ids?: readonly string[]): void;
   /** Ids of the buildings being demolished right now. */
   activeIds(): string[];
-  /** Dev / test hook: always use this variation (null: random again). */
+  /** Dev / test hook: always use this variation (null: random again). Crane / crew caps still apply. */
   forceVariant(v: DemolitionVariant | null): void;
 }
 
@@ -45,6 +53,26 @@ export interface DemolitionController {
 export const VARIANT_DURATION: Record<DemolitionVariant, number> = { implosion: 1.4, crane: 2.85, minions: 3.0 };
 /** Delay between the starts of buildings demolished together (s). */
 export const STAGGER_S = 0.18;
+
+/** Up to this many buildings in one play() each get their own random variation; more is a bulk batch. */
+export const BULK_THRESHOLD = 12;
+/** Buildings of a bulk batch that still get a full show (cranes and crews first, then featured implosions). */
+export const BULK_HEROES = 12;
+/** Cranes and hammer crews in one bulk batch. */
+export const BULK_MAX_CRANES = 3;
+export const BULK_MAX_CREWS = 3;
+/** Delay between hero starts in a bulk batch (s). */
+export const BULK_STAGGER_S = 0.075;
+/** Length of the merged bulk implosion (s): waves collapse within 0.3–1.8 s, rubble and dust settle by the end. */
+export const BULK_DURATION = 2.8;
+/** Rubble pieces and dust rings shared by all buildings of the merged bulk implosion. */
+export const BULK_RUBBLE_MAX = 250;
+export const BULK_DUST_RINGS_MAX = 24;
+/** Puffs per dust ring of the bulk implosion. */
+export const BULK_PUFFS_PER_RING = 12;
+/** Cranes and hammer crews running at once across overlapping play() calls; extra ones become implosions. */
+export const MAX_ACTIVE_CRANES = 4;
+export const MAX_ACTIVE_CREWS = 4;
 
 const GRAVITY = 26; // m/s², a bit over g so the short animations read as heavy
 const AMBER = 0xf59e0b;
@@ -131,7 +159,8 @@ export function footprintCentre(rings: XY[][]): { centre: XY; radius: number } {
     A += a;
   }
   const centre: XY = A > 0 ? [cx / A, cy / A] : pts[0];
-  const radius = Math.max(2, ...pts.map((p) => Math.hypot(p[0] - centre[0], p[1] - centre[1])));
+  let radius = 2;
+  for (const p of pts) radius = Math.max(radius, Math.hypot(p[0] - centre[0], p[1] - centre[1]));
   return { centre, radius };
 }
 
@@ -160,23 +189,85 @@ export function craneStation(centre: XY, radius: number, hint: RoadHint | null, 
   return { pos: [centre[0] + out[0] * dist, centre[1] + out[1] * dist], roadDir: [-out[1], out[0]] };
 }
 
+/** Workers per hammer crew of a bulk batch with this many crews running: ~180 in all, 100 for a lone crew. */
+export function crewSize(crews: number): number {
+  return clamp(Math.floor(180 / Math.max(1, crews)), 45, MINION_COUNT);
+}
+
+const ringsArea = (rings: XY[][]) => rings.reduce((s, r) => s + Math.abs(ringArea(r)), 0);
+
+/**
+ * The buildings of a bulk batch that get a full show: by footprint × height, each next pick discounted while
+ * it stands closer than the even spacing to an earlier pick, so the heroes are big and spread over the batch.
+ */
+export function pickHeroes<T extends { rings: XY[][]; height: number }>(buildings: readonly T[], max = BULK_HEROES): T[] {
+  if (buildings.length <= max) return buildings.slice();
+  const centres = buildings.map((b) => footprintCentre(b.rings).centre);
+  const score = buildings.map((b) => ringsArea(b.rings) * Math.max(3, Number.isFinite(b.height) ? b.height : 0));
+  let x0 = Infinity;
+  let y0 = Infinity;
+  let x1 = -Infinity;
+  let y1 = -Infinity;
+  for (const [x, y] of centres) {
+    x0 = Math.min(x0, x);
+    y0 = Math.min(y0, y);
+    x1 = Math.max(x1, x);
+    y1 = Math.max(y1, y);
+  }
+  const w = x1 - x0;
+  const h = y1 - y0;
+  const spacing = Math.max(1, Math.sqrt((w * h) / max), Math.max(w, h) / max);
+  const near = new Float64Array(buildings.length).fill(Infinity);
+  const taken = new Uint8Array(buildings.length);
+  const picked: number[] = [];
+  while (picked.length < max) {
+    let best = -1;
+    let bestScore = -Infinity;
+    for (let i = 0; i < buildings.length; i++) {
+      if (taken[i]) continue;
+      const k = Math.min(1, near[i] / spacing);
+      const s = score[i] * k * k;
+      if (s > bestScore) {
+        bestScore = s;
+        best = i;
+      }
+    }
+    if (best < 0) break;
+    taken[best] = 1;
+    picked.push(best);
+    const [bx, by] = centres[best];
+    for (let i = 0; i < buildings.length; i++) near[i] = Math.min(near[i], Math.hypot(centres[i][0] - bx, centres[i][1] - by));
+  }
+  return picked.map((i) => buildings[i]);
+}
+
 // ── Shared pieces ──────────────────────────────────────────────────────────
 
-interface Replica {
-  /** Pivot at the footprint centroid on the ground; scale.z collapses towards the ground. */
-  pivot: THREE.Group;
+/** Where a building stands: what the rubble, dust and crews need to know of it. */
+interface Footprint {
   centre: XY;
   radius: number;
   height: number;
   rings: XY[][];
+}
+
+interface Replica extends Footprint {
+  /** Pivot at the footprint centroid on the ground; scale.z collapses towards the ground. */
+  pivot: THREE.Group;
   material: THREE.MeshLambertMaterial;
+}
+
+/** Height (≥ 2 m) and base (under the top) of the replica of a building. */
+function extent(b: OnSiteBuilding): { height: number; base: number } {
+  const height = Number.isFinite(b.height) ? Math.max(2, b.height) : 2;
+  const base = Number.isFinite(b.base) ? Math.max(0, Math.min(b.base, height - 1)) : 0;
+  return { height, base };
 }
 
 function buildReplica(b: OnSiteBuilding, theme: MapTheme): Replica {
   const pal = BUILDING_PALETTE[theme];
   const { centre, radius } = footprintCentre(b.rings);
-  const height = Math.max(2, b.height);
-  const base = Math.max(0, Math.min(b.base, height - 1));
+  const { height, base } = extent(b);
   const pivot = new THREE.Group();
   pivot.position.set(centre[0], centre[1], 0);
   const material = new THREE.MeshLambertMaterial({
@@ -185,30 +276,32 @@ function buildReplica(b: OnSiteBuilding, theme: MapTheme): Replica {
     transparent: true,
     opacity: Math.max(0.6, b.estimated ? pal.estimatedOpacity : pal.measuredOpacity),
   });
-  const edgeMat = new THREE.LineBasicMaterial({ color: AMBER, transparent: true, opacity: 0.85 });
-  for (const r of b.rings) {
-    if (r.length < 3) continue;
+  // Every ring of the footprint in one mesh and one outline (two draw calls per building).
+  const parts = b.rings.map((r) => {
     const ccw = ringArea(r) < 0 ? r.slice().reverse() : r;
     const shape = new THREE.Shape(ccw.map(([x, y]) => new THREE.Vector2(x - centre[0], y - centre[1])));
-    const geom = new THREE.ExtrudeGeometry(shape, { depth: height - base, bevelEnabled: false });
-    geom.translate(0, 0, base);
-    const mesh = new THREE.Mesh(geom, material);
-    mesh.renderOrder = 1;
-    pivot.add(mesh);
-    const edges = new THREE.LineSegments(new THREE.EdgesGeometry(geom, 30), edgeMat);
-    edges.renderOrder = 2;
-    pivot.add(edges);
-  }
+    return new THREE.ExtrudeGeometry(shape, { depth: height - base, bevelEnabled: false }).translate(0, 0, base);
+  });
+  const geom = parts.length === 1 ? parts[0] : (mergeGeometries(parts) ?? parts[0]);
+  if (parts.length > 1) parts.forEach((p) => p !== geom && p.dispose());
+  const mesh = new THREE.Mesh(geom, material);
+  mesh.renderOrder = 1;
+  const edges = new THREE.LineSegments(
+    new THREE.EdgesGeometry(geom, 30),
+    new THREE.LineBasicMaterial({ color: AMBER, transparent: true, opacity: 0.85 }),
+  );
+  edges.renderOrder = 2;
+  pivot.add(mesh, edges);
   return { pivot, centre, radius, height, rings: b.rings, material };
 }
 
 /** A random point inside the footprint (rejection sampling; the centroid if unlucky). */
-function pointInFootprint(rep: Replica, rnd: () => number): XY {
+function pointInFootprint(fp: Footprint, rnd: () => number): XY {
   for (let tries = 0; tries < 12; tries++) {
-    const q: XY = [rep.centre[0] + (rnd() * 2 - 1) * rep.radius, rep.centre[1] + (rnd() * 2 - 1) * rep.radius];
-    if (rep.rings.some((r) => pointIn(q, r))) return q;
+    const q: XY = [fp.centre[0] + (rnd() * 2 - 1) * fp.radius, fp.centre[1] + (rnd() * 2 - 1) * fp.radius];
+    if (fp.rings.some((r) => pointIn(q, r))) return q;
   }
-  return rep.centre;
+  return fp.centre;
 }
 
 interface Particle {
@@ -217,6 +310,7 @@ interface Particle {
   rot: THREE.Euler;
   spin: THREE.Vector3;
   size: number;
+  /** Seconds into the animation it appears (Infinity: never, e.g. its building was restored). */
   start: number;
   /** Seconds it lives before shrinking away (Infinity: until the set fades). */
   life: number;
@@ -250,7 +344,7 @@ class Debris {
     if (!mesh) return;
     this.parts.forEach((r, i) => {
       const age = t - r.start;
-      if (age < 0 || age > r.life) {
+      if (!(age >= 0) || age > r.life) {
         mesh.setMatrixAt(i, this.hidden);
         return;
       }
@@ -284,6 +378,7 @@ interface Puff {
   dist: number;
   rise: number;
   size: number;
+  /** Seconds into the animation it appears (Infinity: never). */
   start: number;
   /** Seconds to reach full spread. */
   dur: number;
@@ -326,12 +421,11 @@ class Dust {
     const mesh = this.mesh;
     if (!mesh || !this.material) return;
     this.puffs.forEach((d, i) => {
-      const k = clamp01((t - d.start) / d.dur);
-      if (t < d.start) {
+      if (!(t >= d.start)) {
         mesh.setMatrixAt(i, this.hidden);
         return;
       }
-      const out = easeOutCubic(k);
+      const out = easeOutCubic(clamp01((t - d.start) / d.dur));
       this.pos.set(d.origin.x + d.dir.x * d.dist * out, d.origin.y + d.dir.y * d.dist * out, d.origin.z + d.rise * out);
       const sz = d.size * (0.4 + 1.1 * out);
       this.s.set(sz, sz, sz * 0.7);
@@ -344,16 +438,16 @@ class Dust {
 }
 
 /** Puffs in a ring around the base of a building. */
-function dustRing(dust: Dust, rep: Replica, rnd: () => number, n: number, start: number, spread: number, dur: number) {
+function dustRing(dust: Dust, fp: Footprint, rnd: () => number, n: number, start: number, spread: number, dur: number) {
   for (let k = 0; k < n; k++) {
     const ang = (k / n) * Math.PI * 2 + rnd() * 0.5;
     const dir = new THREE.Vector2(Math.cos(ang), Math.sin(ang));
     dust.add({
-      origin: new THREE.Vector3(rep.centre[0] + dir.x * rep.radius * 0.6, rep.centre[1] + dir.y * rep.radius * 0.6, 0.5),
+      origin: new THREE.Vector3(fp.centre[0] + dir.x * fp.radius * 0.6, fp.centre[1] + dir.y * fp.radius * 0.6, 0.5),
       dir,
-      dist: rep.radius * (0.5 + rnd() * 0.6) + 4,
-      rise: 3 + rnd() * Math.min(10, rep.height * 0.25),
-      size: Math.max(2.5, rep.radius * (0.28 + rnd() * 0.2)),
+      dist: fp.radius * (0.5 + rnd() * 0.6) + 4,
+      rise: 3 + rnd() * Math.min(10, fp.height * 0.25),
+      size: Math.max(2.5, fp.radius * (0.28 + rnd() * 0.2)),
       start: start + rnd() * spread,
       dur,
     });
@@ -361,19 +455,19 @@ function dustRing(dust: Dust, rep: Replica, rnd: () => number, n: number, start:
 }
 
 /** Rubble thrown outward from inside the footprint between `t0` and `t1`. */
-function rubbleBurst(debris: Debris, rep: Replica, rnd: () => number, n: number, t0: number, t1: number) {
+function rubbleBurst(debris: Debris, fp: Footprint, rnd: () => number, n: number, t0: number, t1: number) {
   for (let k = 0; k < n; k++) {
-    const p = pointInFootprint(rep, rnd);
-    const out = new THREE.Vector2(p[0] - rep.centre[0], p[1] - rep.centre[1]);
+    const p = pointInFootprint(fp, rnd);
+    const out = new THREE.Vector2(p[0] - fp.centre[0], p[1] - fp.centre[1]);
     if (out.lengthSq() < 1e-4) out.set(rnd() - 0.5, rnd() - 0.5);
     out.normalize();
-    const speed = 4 + rnd() * 7 + rep.radius * 0.15;
+    const speed = 4 + rnd() * 7 + fp.radius * 0.15;
     debris.add({
-      p: new THREE.Vector3(p[0], p[1], rep.height * (0.15 + rnd() * 0.55)),
+      p: new THREE.Vector3(p[0], p[1], fp.height * (0.15 + rnd() * 0.55)),
       v: new THREE.Vector3(out.x * speed, out.y * speed, 2 + rnd() * 6),
       rot: new THREE.Euler(rnd() * 6, rnd() * 6, rnd() * 6),
       spin: new THREE.Vector3((rnd() - 0.5) * 14, (rnd() - 0.5) * 14, (rnd() - 0.5) * 14),
-      size: 0.5 + rnd() * 1.3 + Math.min(1.2, rep.radius * 0.02),
+      size: 0.5 + rnd() * 1.3 + Math.min(1.2, fp.radius * 0.02),
       start: lerp(t0, t1, rnd()),
       life: Infinity,
     });
@@ -384,28 +478,37 @@ function rubbleMaterial(theme: MapTheme) {
   return new THREE.MeshLambertMaterial({ color: new THREE.Color(BUILDING_PALETTE[theme].measured).lerp(new THREE.Color(AMBER), 0.18) });
 }
 
+function flashMaterial() {
+  return new THREE.MeshBasicMaterial({
+    color: FLASH,
+    transparent: true,
+    opacity: 0,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    blending: THREE.AdditiveBlending,
+  });
+}
+
 function flashRing(radius: number, centre: XY): THREE.Mesh {
-  const flash = new THREE.Mesh(
-    new THREE.RingGeometry(radius * 0.85, radius * 1.05, 48),
-    new THREE.MeshBasicMaterial({
-      color: FLASH,
-      transparent: true,
-      opacity: 0,
-      depthWrite: false,
-      side: THREE.DoubleSide,
-      blending: THREE.AdditiveBlending,
-    }),
-  );
+  const flash = new THREE.Mesh(new THREE.RingGeometry(radius * 0.85, radius * 1.05, 48), flashMaterial());
   flash.position.set(centre[0], centre[1], 0.35);
   flash.renderOrder = 4;
   return flash;
 }
 
-/** One building's animation: `update(t, dt)` for 0 ≤ t ≤ duration. */
+/** Base flash of an implosion `t` s after it starts: brightness and ring scale. */
+function implosionFlash(t: number): { k: number; scale: number } {
+  const f = clamp01(t / 0.4);
+  return { k: f < 1 ? Math.sin(Math.PI * f) * (1 - f * 0.4) : 0, scale: 1 + easeOutCubic(f) * 0.6 };
+}
+
+/** One building's (or one bulk group's) animation: `update(t, dt)` for 0 ≤ t ≤ duration. */
 interface Scene {
   root: THREE.Group;
   duration: number;
   update(t: number, dt: number): void;
+  /** Stop showing these of its buildings (restored mid-animation); multi-building scenes only. */
+  drop?(ids: readonly string[]): void;
 }
 
 interface BuildContext {
@@ -415,14 +518,18 @@ interface BuildContext {
   road: RoadHint | null;
   /** Centroid of everything demolished in the same call (the crane parks on the far side of it). */
   groupCentre: XY;
+  /** Workers in a hammer crew (default MINION_COUNT). */
+  crew?: number;
 }
 
 // ── Variation 1: controlled implosion ─────────────────────────────────────
 
+/** Implosion timeline (s): rumble until T_RUMBLE, pancake collapse until T_COLLAPSE_END. */
+const T_RUMBLE = 0.25;
+const T_COLLAPSE_END = 1.12;
+
 function implosionScene(b: OnSiteBuilding, ctx: BuildContext): Scene {
   const { theme, rnd } = ctx;
-  const T_RUMBLE = 0.25;
-  const T_COLLAPSE_END = 1.12;
   const T_END = VARIANT_DURATION.implosion;
   const RUMBLE_AMP = 0.25;
   const RUMBLE_HZ = 22;
@@ -451,11 +558,10 @@ function implosionScene(b: OnSiteBuilding, ctx: BuildContext): Scene {
       rep.pivot.scale.z = Math.max(0.02, 1 - 0.98 * e);
       rep.pivot.position.z = -0.6 * e;
       rep.pivot.visible = t < T_END;
-      const f = clamp01(t / (T_RUMBLE + 0.15));
-      (flash.material as THREE.MeshBasicMaterial).opacity = 0.9 * Math.sin(Math.PI * f) * (1 - f * 0.4);
-      const fs = 1 + easeOutCubic(f) * 0.6;
-      flash.scale.set(fs, fs, 1);
-      flash.visible = f < 1;
+      const fl = implosionFlash(t);
+      (flash.material as THREE.MeshBasicMaterial).opacity = 0.9 * fl.k;
+      flash.scale.set(fl.scale, fl.scale, 1);
+      flash.visible = fl.k > 0;
       const fade = 1 - clamp01((t - T_COLLAPSE_END) / (T_END - T_COLLAPSE_END));
       debris.update(t, dt, fade);
       const rise = clamp01((t - T_RUMBLE) / 0.25);
@@ -468,93 +574,91 @@ function implosionScene(b: OnSiteBuilding, ctx: BuildContext): Scene {
 
 const CRANE_YELLOW = 0xf59e0b;
 const CRANE_DARK = 0x1e293b;
+/** Cab glass: dark slate with a hint of sky. */
+const CRANE_GLASS = 0x1b3550;
+const CRANE_BEACON = 0xef4444;
 /** Boom foot: radial offset from the slewing centre and height above the ground. */
 const BOOM_FOOT_R = 1.0;
 const BOOM_FOOT_Z = 4.3;
 
 interface CraneRig {
   root: THREE.Group;
-  turret: THREE.Group;
-  boom: THREE.Group;
-  beacon: THREE.Mesh;
-  materials: THREE.Material[];
+  turret: THREE.Object3D;
+  boom: THREE.Object3D;
+  material: THREE.MeshLambertMaterial;
 }
 
-/** Yellow-and-black tracked lattice crane, chassis along +x, boom of length `L` along the boom group's +x. */
+/** Position + normal + a flat vertex colour, so differently coloured parts merge into one geometry. */
+function painted(g: THREE.BufferGeometry, hex: number): THREE.BufferGeometry {
+  for (const k of Object.keys(g.attributes)) if (k !== 'position' && k !== 'normal') g.deleteAttribute(k);
+  const c = new THREE.Color(hex);
+  const n = g.getAttribute('position').count;
+  const arr = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) arr.set([c.r, c.g, c.b], i * 3);
+  g.setAttribute('color', new THREE.BufferAttribute(arr, 3));
+  return g;
+}
+
+function mergeParts(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
+  const m = mergeGeometries(parts)!;
+  parts.forEach((p) => p.dispose());
+  return m;
+}
+
+/**
+ * Yellow-and-black tracked lattice crane, chassis along +x, boom of length `L` along the boom's +x. Each moving
+ * part (chassis, slewing turret, boom) is one merged vertex-coloured mesh: three draw calls for the whole rig.
+ */
 function buildCrane(L: number): CraneRig {
-  const yellow = new THREE.MeshLambertMaterial({ color: CRANE_YELLOW, transparent: true });
-  const dark = new THREE.MeshLambertMaterial({ color: CRANE_DARK, transparent: true });
-  const glass = new THREE.MeshLambertMaterial({ color: 0x0f172a, emissive: 0x38bdf8, emissiveIntensity: 0.15, transparent: true });
-  const beaconMat = new THREE.MeshBasicMaterial({ color: 0xef4444, transparent: true });
-  const box = (w: number, d: number, h: number, mat: THREE.Material, x: number, y: number, z: number) => {
-    const m = new THREE.Mesh(new THREE.BoxGeometry(w, d, h), mat);
-    m.position.set(x, y, z);
-    return m;
-  };
-  const root = new THREE.Group();
+  const material = new THREE.MeshLambertMaterial({ vertexColors: true, transparent: true });
+  const chassis: THREE.BufferGeometry[] = [];
+  const turretParts: THREE.BufferGeometry[] = [];
+  const boomParts: THREE.BufferGeometry[] = [];
+  const at = (to: THREE.BufferGeometry[], g: THREE.BufferGeometry, hex: number, x: number, y: number, z: number) =>
+    to.push(painted(g.translate(x, y, z), hex));
+  const box = (to: THREE.BufferGeometry[], w: number, d: number, h: number, hex: number, x: number, y: number, z: number) =>
+    at(to, new THREE.BoxGeometry(w, d, h), hex, x, y, z);
   // Undercarriage: two crawler tracks with sprocket wheels, and the car body.
   for (const side of [-1, 1]) {
-    root.add(box(7, 1.1, 1.1, dark, 0, side * 1.55, 0.55));
-    for (let k = -1; k <= 1; k++) {
-      const w = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.42, 1.2, 14), dark);
-      w.position.set(k * 2.6, side * 1.55, 0.55);
-      root.add(w);
-    }
+    box(chassis, 7, 1.1, 1.1, CRANE_DARK, 0, side * 1.55, 0.55);
+    for (let k = -1; k <= 1; k++) at(chassis, new THREE.CylinderGeometry(0.42, 0.42, 1.2, 14), CRANE_DARK, k * 2.6, side * 1.55, 0.55);
   }
-  root.add(box(5.6, 2.2, 0.8, yellow, 0, 0, 1.45));
+  box(chassis, 5.6, 2.2, 0.8, CRANE_YELLOW, 0, 0, 1.45);
   // Upper works: slewing turret with cab, machinery house, counterweight and beacon.
-  const turret = new THREE.Group();
-  turret.position.z = 1.85;
-  turret.add(box(4.2, 3.0, 1.7, yellow, -0.5, 0, 0.85));
-  turret.add(box(2.0, 1.4, 2.0, yellow, 1.7, -1.0, 1.0));
-  turret.add(box(1.4, 1.42, 0.9, glass, 1.9, -1.0, 1.45));
-  turret.add(box(1.4, 3.1, 1.6, dark, -3.0, 0, 0.9));
+  box(turretParts, 4.2, 3.0, 1.7, CRANE_YELLOW, -0.5, 0, 0.85);
+  box(turretParts, 2.0, 1.4, 2.0, CRANE_YELLOW, 1.7, -1.0, 1.0);
+  box(turretParts, 1.4, 1.42, 0.9, CRANE_GLASS, 1.9, -1.0, 1.45);
+  box(turretParts, 1.4, 3.1, 1.6, CRANE_DARK, -3.0, 0, 0.9);
   // black/yellow hazard stripes on the counterweight
-  for (let k = -1; k <= 1; k++) turret.add(box(1.42, 0.35, 1.62, yellow, -3.0, k * 1.0, 0.9));
-  const beacon = new THREE.Mesh(new THREE.SphereGeometry(0.22, 12, 8), beaconMat);
-  beacon.position.set(1.7, -1.0, 2.25);
-  turret.add(beacon);
+  for (let k = -1; k <= 1; k++) box(turretParts, 1.42, 0.35, 1.62, CRANE_YELLOW, -3.0, k * 1.0, 0.9);
+  at(turretParts, new THREE.SphereGeometry(0.22, 12, 8), CRANE_BEACON, 1.7, -1.0, 2.25);
   // A-frame mast behind the boom foot.
-  turret.add(box(0.3, 0.3, 2.6, dark, -1.6, 0.9, 2.6));
-  turret.add(box(0.3, 0.3, 2.6, dark, -1.6, -0.9, 2.6));
-  // Boom: four chords and zig-zag lacing, pivoting at its foot.
-  const boom = new THREE.Group();
-  boom.position.set(BOOM_FOOT_R, 0, BOOM_FOOT_Z - turret.position.z);
+  box(turretParts, 0.3, 0.3, 2.6, CRANE_DARK, -1.6, 0.9, 2.6);
+  box(turretParts, 0.3, 0.3, 2.6, CRANE_DARK, -1.6, -0.9, 2.6);
+  // Boom: four chords and zig-zag lacing, pivoting at its foot, and the tip sheave.
   const half = 0.42;
-  const chord = new THREE.BoxGeometry(L, 0.16, 0.16);
-  for (const sy of [-1, 1])
-    for (const sz of [-1, 1]) {
-      const c = new THREE.Mesh(chord, yellow);
-      c.position.set(L / 2, sy * half, sz * half);
-      boom.add(c);
-    }
+  for (const sy of [-1, 1]) for (const sz of [-1, 1]) box(boomParts, L, 0.16, 0.16, CRANE_YELLOW, L / 2, sy * half, sz * half);
   const bays = Math.max(4, Math.round(L / 2.4));
   const bay = L / bays;
   const diagLen = Math.hypot(bay, 2 * half);
-  const diag = new THREE.BoxGeometry(diagLen, 0.08, 0.08);
+  const tilt = Math.atan2(2 * half, bay);
   for (let i = 0; i < bays; i++) {
     const flip = i % 2 ? 1 : -1;
-    for (const sy of [-1, 1]) {
-      const d = new THREE.Mesh(diag, dark);
-      d.position.set((i + 0.5) * bay, sy * half, 0);
-      d.rotation.y = flip * Math.atan2(2 * half, bay);
-      boom.add(d);
-    }
-    for (const sz of [-1, 1]) {
-      const d = new THREE.Mesh(diag, dark);
-      d.position.set((i + 0.5) * bay, 0, sz * half);
-      d.rotation.z = flip * Math.atan2(2 * half, bay);
-      boom.add(d);
-    }
+    for (const sy of [-1, 1]) at(boomParts, new THREE.BoxGeometry(diagLen, 0.08, 0.08).rotateY(flip * tilt), CRANE_DARK, (i + 0.5) * bay, sy * half, 0);
+    for (const sz of [-1, 1]) at(boomParts, new THREE.BoxGeometry(diagLen, 0.08, 0.08).rotateZ(flip * tilt), CRANE_DARK, (i + 0.5) * bay, 0, sz * half);
   }
-  // Boom tip sheave.
-  const sheave = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.45, 0.5, 14), dark);
-  sheave.position.set(L, 0, 0);
-  boom.add(sheave);
+  at(boomParts, new THREE.CylinderGeometry(0.45, 0.45, 0.5, 14), CRANE_DARK, L, 0, 0);
+
+  const root = new THREE.Group();
+  const base = new THREE.Mesh(mergeParts(chassis), material);
+  const turret = new THREE.Mesh(mergeParts(turretParts), material);
+  turret.position.z = 1.85;
+  const boom = new THREE.Mesh(mergeParts(boomParts), material);
+  boom.position.set(BOOM_FOOT_R, 0, BOOM_FOOT_Z - turret.position.z);
   turret.add(boom);
-  root.add(turret);
-  root.traverse((o) => ((o as THREE.Mesh).isMesh ? ((o as THREE.Mesh).renderOrder = 1) : null));
-  return { root, turret, boom, beacon, materials: [yellow, dark, glass, beaconMat] };
+  root.add(base, turret);
+  for (const m of [base, turret, boom]) m.renderOrder = 1;
+  return { root, turret, boom, material };
 }
 
 /** Pendulum angle keyframes (rad, + towards the building) over the swing phase. */
@@ -579,6 +683,8 @@ function swingAngle(t: number, hit: number): number {
 }
 
 export const CRANE_IMPACTS = [0.98, 1.32] as const;
+/** Seconds an impact flash lasts (shorter than the gap between impacts, so one flash mesh serves both). */
+const IMPACT_FLASH_S = 0.28;
 
 function craneScene(b: OnSiteBuilding, ctx: BuildContext): Scene {
   const { theme, rnd } = ctx;
@@ -622,25 +728,18 @@ function craneScene(b: OnSiteBuilding, ctx: BuildContext): Scene {
   const cableLine = new THREE.Line(cableGeom, cableMat);
   cableLine.frustumCulled = false;
   root.add(cableLine);
-  const fadeMats: (THREE.Material & { opacity: number })[] = [
-    ...(crane.materials as (THREE.Material & { opacity: number })[]),
-    ball.material as THREE.MeshStandardMaterial,
-    cableMat,
-  ];
+  const fadeMats: (THREE.Material & { opacity: number })[] = [crane.material, ball.material as THREE.MeshStandardMaterial, cableMat];
 
   // Impacts: flash, sparks and wall chips at the point the ball strikes.
   const impact = new THREE.Vector3(park.x + u.x * (wall - ballR * 0.3), park.y + u.y * (wall - ballR * 0.3), hitZ);
-  const flashes = CRANE_IMPACTS.map(() => {
-    const f = new THREE.Mesh(
-      new THREE.SphereGeometry(1, 16, 12),
-      new THREE.MeshBasicMaterial({ color: FLASH, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending }),
-    );
-    f.position.copy(impact);
-    f.renderOrder = 4;
-    f.visible = false;
-    root.add(f);
-    return f;
-  });
+  const flash = new THREE.Mesh(
+    new THREE.SphereGeometry(1, 16, 12),
+    new THREE.MeshBasicMaterial({ color: FLASH, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending }),
+  );
+  flash.position.copy(impact);
+  flash.renderOrder = 4;
+  flash.visible = false;
+  root.add(flash);
   const sparks = new Debris();
   const chips = new Debris();
   for (const th of CRANE_IMPACTS) {
@@ -706,7 +805,6 @@ function craneScene(b: OnSiteBuilding, ctx: BuildContext): Scene {
       const lower = easeInOut(clamp01((t - 2.45) / 0.35)) * 0.25;
       const th = lerp(0.35, theta, easeInOut(clamp01(t / 0.6))) - lower;
       crane.boom.rotation.y = -th;
-      crane.beacon.visible = Math.floor(t * 6) % 2 === 0;
       const opacity = Math.min(clamp01(t / 0.15), 1 - clamp01((t - 2.6) / 0.25));
       for (const m of fadeMats) m.opacity = opacity;
 
@@ -727,15 +825,18 @@ function craneScene(b: OnSiteBuilding, ctx: BuildContext): Scene {
 
       // Building: shudder at each impact, tilt away, then come down.
       let push = 0;
+      let flashK = -1;
       CRANE_IMPACTS.forEach((ti, i) => {
         const a = t - ti;
-        if (a >= 0) push += (0.35 + i * 0.15) * Math.exp(-a * 7) * Math.cos(a * 38);
-        const f = flashes[i];
-        const k = clamp01(a / 0.28);
-        f.visible = a >= 0 && k < 1;
-        f.scale.setScalar(0.6 + easeOutCubic(k) * (2.5 + ballR * 1.5));
-        (f.material as THREE.MeshBasicMaterial).opacity = 0.95 * (1 - k);
+        if (a < 0) return;
+        push += (0.35 + i * 0.15) * Math.exp(-a * 7) * Math.cos(a * 38);
+        if (a < IMPACT_FLASH_S) flashK = a / IMPACT_FLASH_S;
       });
+      flash.visible = flashK >= 0;
+      if (flashK >= 0) {
+        flash.scale.setScalar(0.6 + easeOutCubic(flashK) * (2.5 + ballR * 1.5));
+        (flash.material as THREE.MeshBasicMaterial).opacity = 0.95 * (1 - flashK);
+      }
       const tilt =
         0.035 * clamp01((t - CRANE_IMPACTS[0]) / 0.1) +
         0.03 * clamp01((t - CRANE_IMPACTS[1]) / 0.1) +
@@ -799,22 +900,11 @@ function minionGeometries() {
     parts.forEach((p) => p.dispose());
     return m.rotateX(Math.PI / 2);
   };
-  const colored = (g: THREE.BufferGeometry, hex: number) => {
-    strip(g);
-    const c = new THREE.Color(hex);
-    const n = g.getAttribute('position').count;
-    const arr = new Float32Array(n * 3);
-    for (let i = 0; i < n; i++) arr.set([c.r, c.g, c.b], i * 3);
-    g.setAttribute('color', new THREE.BufferAttribute(arr, 3));
-    return g;
-  };
   // Hammer around the hand pivot: handle up (+y), head across the top along x (the strike direction).
-  const hammerParts = [
-    colored(at(new THREE.CylinderGeometry(0.028, 0.028, 0.62, 8), 0, 0.31, 0), 0x8b5a2b),
-    colored(at(new THREE.BoxGeometry(0.3, 0.14, 0.14), 0.04, 0.64, 0), 0x4b5563),
-  ];
-  const hammer = mergeGeometries(hammerParts)!.rotateX(Math.PI / 2);
-  hammerParts.forEach((p) => p.dispose());
+  const hammer = mergeParts([
+    painted(at(new THREE.CylinderGeometry(0.028, 0.028, 0.62, 8), 0, 0.31, 0), 0x8b5a2b),
+    painted(at(new THREE.BoxGeometry(0.3, 0.14, 0.14), 0.04, 0.64, 0), 0x4b5563),
+  ]).rotateX(Math.PI / 2);
   return {
     layers: [
       { geom: strip(body).rotateX(Math.PI / 2), mat: new THREE.MeshLambertMaterial({ color: MINION_YELLOW }) },
@@ -889,7 +979,7 @@ function minionScene(b: OnSiteBuilding, ctx: BuildContext): Scene {
   const rep = buildReplica(b, theme);
   root.add(rep.pivot);
 
-  const workers = layoutWorkers(rep, rnd, MINION_COUNT);
+  const workers = layoutWorkers(rep, rnd, ctx.crew ?? MINION_COUNT);
   const g = minionGeometries();
   const bodyLayers = g.layers.map(({ geom, mat }) => {
     const m = new THREE.InstancedMesh(geom, mat, Math.max(1, workers.length));
@@ -1014,6 +1104,316 @@ const BUILDERS: Record<DemolitionVariant, (b: OnSiteBuilding, ctx: BuildContext)
   minions: minionScene,
 };
 
+// ── Bulk: one merged implosion for every non-hero building ────────────────
+
+/** A building of the merged bulk implosion. */
+interface BulkMember extends Footprint {
+  b: OnSiteBuilding;
+  area: number;
+  /** Seconds into the bulk animation its collapse starts (it rumbles for T_RUMBLE before) and how long it takes. */
+  start: number;
+  dur: number;
+  /** A hero shown as a full implosion: base flash, its own dust ring, a bigger share of the rubble. */
+  featured: boolean;
+}
+
+/** Collapse of one building, in the vertex shader: rumble before `start`, then pancake towards the ground. */
+const BULK_VERTEX_PARS = /* glsl */ `
+attribute vec4 aDemo; // collapse start (s), collapse duration (s), rumble phase, 1 shown / 0 dropped
+uniform float uDemoTime;
+`;
+const BULK_VERTEX = /* glsl */ `
+{
+  float bdT = uDemoTime - aDemo.x;
+  float bdC = clamp(bdT / aDemo.y, 0.0, 1.0);
+  float bdS = bdC * bdC * bdC * 0.35 + bdC * 0.65;
+  float bdE = bdS < 0.5 ? 4.0 * bdS * bdS * bdS : 1.0 - pow(2.0 - 2.0 * bdS, 3.0) * 0.5;
+  float bdAmp = bdT < -${T_RUMBLE.toFixed(2)} ? 0.0
+    : bdT < 0.0 ? 0.25 * (1.0 - 0.6 * (bdT / ${T_RUMBLE.toFixed(2)} + 1.0))
+    : 0.1 * max(0.0, 1.0 - 2.0 * bdC);
+  transformed.x += bdAmp * sin(uDemoTime * 138.23 + aDemo.z);
+  transformed.y += bdAmp * cos(uDemoTime * 189.38 + aDemo.z);
+  transformed.z = transformed.z * max(0.02, 1.0 - 0.98 * bdE) - 0.6 * bdE;
+  transformed *= aDemo.w; // a dropped building folds into a point: nothing to rasterise
+}
+`;
+
+/**
+ * Every member's walls and roof in one non-indexed geometry (position, normal, RGBA colour, `aDemo`), drawn with
+ * one Lambert material whose vertex shader runs each building's collapse from `uDemoTime`: one draw call and no
+ * per-frame CPU work however many buildings come down. Returns each member's vertex range for `drop`.
+ */
+function bulkBody(members: BulkMember[], theme: MapTheme, rnd: () => number) {
+  const pal = BUILDING_PALETTE[theme];
+  const measured = new THREE.Color(pal.measured);
+  const estimated = new THREE.Color(pal.estimated);
+  const plans = members.map((m) =>
+    m.rings.map((r0) => {
+      const r = ringArea(r0) < 0 ? r0.slice().reverse() : r0;
+      return { r, tris: earcut(r.flat()) };
+    }),
+  );
+  let total = 0;
+  for (const p of plans) for (const { r, tris } of p) total += r.length * 6 + tris.length;
+  const pos = new Float32Array(total * 3);
+  const nor = new Float32Array(total * 3);
+  const col = new Float32Array(total * 4);
+  const demo = new Float32Array(total * 4);
+  const ranges: { first: number; count: number }[] = [];
+  let v = 0;
+  members.forEach((m, mi) => {
+    const first = v;
+    const { height, base } = extent(m.b);
+    const put = (p: XY, z: number, nx: number, ny: number, nz: number) => {
+      pos[v * 3] = p[0];
+      pos[v * 3 + 1] = p[1];
+      pos[v * 3 + 2] = z;
+      nor[v * 3] = nx;
+      nor[v * 3 + 1] = ny;
+      nor[v * 3 + 2] = nz;
+      v++;
+    };
+    for (const { r, tris } of plans[mi]) {
+      // Walls, outward-facing (CCW ring: outward normal (dy, −dx)).
+      for (let i = 0; i < r.length; i++) {
+        const a = r[i];
+        const b = r[(i + 1) % r.length];
+        const len = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
+        const nx = (b[1] - a[1]) / len;
+        const ny = -(b[0] - a[0]) / len;
+        put(a, base, nx, ny, 0);
+        put(b, base, nx, ny, 0);
+        put(b, height, nx, ny, 0);
+        put(a, base, nx, ny, 0);
+        put(b, height, nx, ny, 0);
+        put(a, height, nx, ny, 0);
+      }
+      // Roof, facing up.
+      for (let i = 0; i < tris.length; i += 3) {
+        const a = r[tris[i]];
+        let b = r[tris[i + 1]];
+        let c = r[tris[i + 2]];
+        if ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]) < 0) [b, c] = [c, b];
+        put(a, height, 0, 0, 1);
+        put(b, height, 0, 0, 1);
+        put(c, height, 0, 0, 1);
+      }
+    }
+    const c = m.b.estimated ? estimated : measured;
+    const alpha = Math.max(0.6, m.b.estimated ? pal.estimatedOpacity : pal.measuredOpacity);
+    const phase = rnd() * Math.PI * 2;
+    for (let i = first; i < v; i++) {
+      col[i * 4] = c.r;
+      col[i * 4 + 1] = c.g;
+      col[i * 4 + 2] = c.b;
+      col[i * 4 + 3] = alpha;
+      demo[i * 4] = m.start;
+      demo[i * 4 + 1] = m.dur;
+      demo[i * 4 + 2] = phase;
+      demo[i * 4 + 3] = 1;
+    }
+    ranges.push({ first, count: v - first });
+  });
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geom.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+  geom.setAttribute('color', new THREE.BufferAttribute(col, 4));
+  const demoAttr = new THREE.BufferAttribute(demo, 4);
+  geom.setAttribute('aDemo', demoAttr);
+  const time = { value: 0 };
+  const material = new THREE.MeshLambertMaterial({
+    vertexColors: true,
+    transparent: true,
+    emissive: new THREE.Color(AMBER).multiplyScalar(theme === 'dark' ? 0.06 : 0.03),
+  });
+  // Same source for every bulk material, so they share one compiled program; each keeps its own clock uniform.
+  material.onBeforeCompile = (shader) => {
+    shader.uniforms.uDemoTime = time;
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', `#include <common>\n${BULK_VERTEX_PARS}`)
+      .replace('#include <begin_vertex>', `#include <begin_vertex>\n${BULK_VERTEX}`);
+  };
+  const mesh = new THREE.Mesh(geom, material);
+  mesh.name = 'demolition-bulk-body';
+  mesh.frustumCulled = false;
+  mesh.renderOrder = 1;
+  return { mesh, time, demoAttr, ranges };
+}
+
+/** Group members into at most `k` spatial clusters (a grid over their centres), one dust ring each. */
+function clusters(members: BulkMember[], k: number): BulkMember[][] {
+  if (!members.length || k <= 0) return [];
+  let x0 = Infinity;
+  let y0 = Infinity;
+  let x1 = -Infinity;
+  let y1 = -Infinity;
+  for (const { centre } of members) {
+    x0 = Math.min(x0, centre[0]);
+    y0 = Math.min(y0, centre[1]);
+    x1 = Math.max(x1, centre[0]);
+    y1 = Math.max(y1, centre[1]);
+  }
+  const w = x1 - x0 + 1;
+  const h = y1 - y0 + 1;
+  const cols = clamp(Math.round(Math.sqrt((k * w) / h)), 1, k);
+  const rows = Math.max(1, Math.floor(k / cols));
+  const cells = new Map<number, BulkMember[]>();
+  for (const m of members) {
+    const cx = Math.min(cols - 1, Math.floor(((m.centre[0] - x0) / w) * cols));
+    const cy = Math.min(rows - 1, Math.floor(((m.centre[1] - y0) / h) * rows));
+    const key = cy * cols + cx;
+    const list = cells.get(key);
+    if (list) list.push(m);
+    else cells.set(key, [m]);
+  }
+  return [...cells.values()];
+}
+
+/**
+ * The merged implosion of a bulk batch: one body mesh (shader-driven collapse), one rubble pool of at most
+ * BULK_RUBBLE_MAX pieces, one pool of at most BULK_DUST_RINGS_MAX dust rings and, when featured heroes are in
+ * it, one instanced mesh of their base flashes.
+ */
+function bulkScene(members: BulkMember[], theme: MapTheme, seed: number): Scene {
+  const rnd = mulberry32(seed);
+  const root = new THREE.Group();
+  root.name = 'demolition-bulk';
+  const body = bulkBody(members, theme, rnd);
+  root.add(body.mesh);
+
+  // Rubble: featured heroes ~20 pieces each, the rest of the budget shared by footprint area.
+  const debris = new Debris();
+  const featured = members.filter((m) => m.featured);
+  const perFeatured = featured.length ? Math.min(20, Math.floor(BULK_RUBBLE_MAX / 2 / featured.length)) : 0;
+  const others = members.filter((m) => !m.featured);
+  const othersArea = others.reduce((s, m) => s + m.area, 0);
+  let budget = BULK_RUBBLE_MAX - perFeatured * featured.length;
+  const pieces = new Map<BulkMember, number>();
+  for (const m of featured) pieces.set(m, perFeatured);
+  // Largest remainder: whole shares first, then the biggest fractions.
+  const shares = others.map((m) => ({ m, q: othersArea > 0 ? (budget * m.area) / othersArea : 0 }));
+  for (const s of shares) {
+    const n = Math.min(budget, Math.floor(s.q));
+    pieces.set(s.m, n);
+    budget -= n;
+  }
+  shares.sort((a, b) => (b.q % 1) - (a.q % 1));
+  for (const s of shares) {
+    if (budget <= 0) break;
+    pieces.set(s.m, (pieces.get(s.m) ?? 0) + 1);
+    budget--;
+  }
+  const rubbleOf = new Map<BulkMember, [number, number]>();
+  for (const m of members) {
+    const first = debris.parts.length;
+    rubbleBurst(debris, m, rnd, pieces.get(m) ?? 0, m.start + 0.05, m.start + 0.4);
+    rubbleOf.set(m, [first, debris.parts.length]);
+  }
+  debris.build(new THREE.BoxGeometry(1, 1, 1), rubbleMaterial(theme), root);
+  debris.mesh!.name = 'demolition-bulk-rubble';
+
+  // Dust: a ring per featured hero, the other rings over spatial clusters of the rest.
+  const dust = new Dust();
+  const rings: { members: BulkMember[]; first: number; end: number; alive: number }[] = [];
+  const ringsOf = new Map<BulkMember, number[]>();
+  const addRing = (list: BulkMember[], fp: Footprint, start: number, spread: number, dur: number) => {
+    const first = dust.puffs.length;
+    dustRing(dust, fp, rnd, BULK_PUFFS_PER_RING, start, spread, dur);
+    const idx = rings.push({ members: list, first, end: dust.puffs.length, alive: list.length }) - 1;
+    for (const m of list) ringsOf.set(m, [...(ringsOf.get(m) ?? []), idx]);
+  };
+  for (const m of featured.slice(0, BULK_DUST_RINGS_MAX)) addRing([m], m, m.start + 0.05, 0.15, VARIANT_DURATION.implosion - T_RUMBLE - 0.1);
+  for (const list of clusters(others, BULK_DUST_RINGS_MAX - rings.length)) {
+    const area = list.reduce((s, m) => s + m.area, 0) || 1;
+    const centre: XY = [
+      list.reduce((s, m) => s + m.centre[0] * m.area, 0) / area,
+      list.reduce((s, m) => s + m.centre[1] * m.area, 0) / area,
+    ];
+    let radius = 4;
+    let height = 0;
+    let first = Infinity;
+    for (const m of list) {
+      radius = Math.max(radius, Math.hypot(m.centre[0] - centre[0], m.centre[1] - centre[1]) + m.radius * 0.6);
+      height = Math.max(height, m.height);
+      first = Math.min(first, m.start);
+    }
+    addRing(list, { centre, radius: Math.min(45, radius), height, rings: [] }, first + 0.1, 0.3, 1.1);
+  }
+  dust.build(theme, root);
+  dust.mesh!.name = 'demolition-bulk-dust';
+
+  // Base flashes of the featured heroes (additive: a black instance colour is invisible).
+  let flashes: THREE.InstancedMesh | null = null;
+  const flashOf = new Map<BulkMember, number>();
+  if (featured.length) {
+    flashes = new THREE.InstancedMesh(new THREE.RingGeometry(0.85, 1.05, 48), flashMaterial(), featured.length);
+    flashes.name = 'demolition-bulk-flash';
+    (flashes.material as THREE.MeshBasicMaterial).opacity = 0.9;
+    flashes.frustumCulled = false;
+    flashes.renderOrder = 4;
+    featured.forEach((m, i) => {
+      flashOf.set(m, i);
+      flashes!.setMatrixAt(i, new THREE.Matrix4().makeScale(0, 0, 0));
+      flashes!.setColorAt(i, new THREE.Color(0, 0, 0));
+    });
+    root.add(flashes);
+  }
+  const flashHidden = new Set<number>();
+  const fm = new THREE.Matrix4();
+  const fc = new THREE.Color();
+
+  const byId = new Map(members.map((m, i) => [m.b.id, { m, range: body.ranges[i] }]));
+  const dropped = new Set<BulkMember>();
+
+  return {
+    root,
+    duration: BULK_DURATION,
+    update(t, dt) {
+      body.time.value = t;
+      if (flashes) {
+        featured.forEach((m, i) => {
+          const fl = implosionFlash(t - (m.start - T_RUMBLE));
+          const k = flashHidden.has(i) || t < m.start - T_RUMBLE ? 0 : fl.k;
+          const s = k > 0 ? m.radius * fl.scale : 0;
+          fm.makeScale(s, s, 1).setPosition(m.centre[0], m.centre[1], 0.35);
+          flashes!.setMatrixAt(i, fm);
+          flashes!.setColorAt(i, fc.setRGB(k, k, k));
+        });
+        flashes.instanceMatrix.needsUpdate = true;
+        if (flashes.instanceColor) flashes.instanceColor.needsUpdate = true;
+      }
+      const fade = 1 - clamp01((t - (BULK_DURATION - 0.5)) / 0.5);
+      debris.update(t, dt, fade);
+      dust.update(t, (theme === 'dark' ? 0.32 : 0.42) * easeOutCubic(clamp01(t / 0.4)) * fade * fade);
+      body.mesh.visible = t < BULK_DURATION;
+    },
+    drop(ids) {
+      let touched = false;
+      for (const id of ids) {
+        const hit = byId.get(id);
+        if (!hit || dropped.has(hit.m)) continue;
+        const { m, range } = hit;
+        dropped.add(m);
+        const { first, count } = range;
+        const arr = body.demoAttr.array as Float32Array;
+        for (let i = first; i < first + count; i++) arr[i * 4 + 3] = 0;
+        body.demoAttr.addUpdateRange(first * 4, count * 4);
+        touched = true;
+        const [r0, r1] = rubbleOf.get(m) ?? [0, 0];
+        for (let i = r0; i < r1; i++) debris.parts[i].start = Infinity;
+        const f = flashOf.get(m);
+        if (f != null) flashHidden.add(f);
+        for (const idx of ringsOf.get(m) ?? []) {
+          const ring = rings[idx];
+          if (--ring.alive > 0) continue;
+          for (let i = ring.first; i < ring.end; i++) dust.puffs[i].start = Infinity;
+        }
+      }
+      if (touched) body.demoAttr.needsUpdate = true;
+    },
+  };
+}
+
 // ── Controller ────────────────────────────────────────────────────────────
 
 interface PlayGroup {
@@ -1022,20 +1422,33 @@ interface PlayGroup {
   onComplete?: () => void;
 }
 
+type Kind = DemolitionVariant | 'bulk';
+
 interface Running {
-  id: string;
-  variant: DemolitionVariant;
+  kind: Kind;
+  /** Buildings this animation still shows: one for a single building, many for the bulk group. */
+  ids: Set<string>;
   scene: Scene;
-  /** performance.now() at which this building's animation starts. */
+  /** performance.now() at which this animation starts. */
   t0: number;
   last: number;
   group: PlayGroup;
 }
 
+/** Rings worth drawing: 3+ finite points and some area. */
+const cleanRings = (rings: XY[][]) =>
+  rings.filter((r) => r.length >= 3 && r.every((p) => Number.isFinite(p[0]) && Number.isFinite(p[1])) && Math.abs(ringArea(r)) > 0.5);
+
 export function createDemolitionController(three: ThreeLayer): DemolitionController {
   const running = new Set<Running>();
   let raf = 0;
   let forced: DemolitionVariant | null = null;
+
+  const activeOf = (kind: Kind) => {
+    let n = 0;
+    for (const r of running) if (r.kind === kind) n++;
+    return n;
+  };
 
   const finish = (r: Running, completed: boolean, silent = false) => {
     if (!running.delete(r)) return;
@@ -1064,7 +1477,19 @@ export function createDemolitionController(three: ThreeLayer): DemolitionControl
 
   const cancel = (ids?: readonly string[]) => {
     const only = ids ? new Set(ids) : null;
-    for (const r of [...running]) if (!only || only.has(r.id)) finish(r, false, !only);
+    for (const r of [...running]) {
+      if (!only) {
+        finish(r, false, true);
+        continue;
+      }
+      const hit = [...r.ids].filter((id) => only.has(id));
+      if (!hit.length) continue;
+      if (hit.length === r.ids.size) finish(r, false);
+      else {
+        for (const id of hit) r.ids.delete(id);
+        r.scene.drop?.(hit);
+      }
+    }
     if (!running.size && raf) {
       cancelAnimationFrame(raf);
       raf = 0;
@@ -1073,39 +1498,100 @@ export function createDemolitionController(three: ThreeLayer): DemolitionControl
   };
 
   const play: DemolitionController['play'] = (buildings, theme, onComplete, roadHint) => {
-    const valid = buildings.filter((b) => b.rings.some((r) => r.length >= 3 && Math.abs(ringArea(r)) > 0.5));
+    // Drawable rings only, one entry per id.
+    const seen = new Set<string>();
+    const valid: OnSiteBuilding[] = [];
+    for (const b of buildings) {
+      if (seen.has(b.id)) continue;
+      const rings = cleanRings(b.rings);
+      if (!rings.length) continue;
+      seen.add(b.id);
+      valid.push(rings.length === b.rings.length ? b : { ...b, rings });
+    }
     if (!valid.length) {
       onComplete?.();
       return;
     }
     // A building already coming down starts over.
     cancel(valid.map((b) => b.id));
-    const centres = valid.map((b) => footprintCentre(b.rings).centre);
-    const groupCentre: XY = [
-      centres.reduce((s, c) => s + c[0], 0) / centres.length,
-      centres.reduce((s, c) => s + c[1], 0) / centres.length,
-    ];
+    const fps = new Map(valid.map((b) => [b, footprintCentre(b.rings)]));
+    const groupCentre: XY = [0, 0];
+    for (const { centre } of fps.values()) {
+      groupCentre[0] += centre[0] / valid.length;
+      groupCentre[1] += centre[1] / valid.length;
+    }
+    // One building alone gets a crane parked away from the plot origin (the plot's first vertex area).
+    const away: XY = valid.length > 1 ? groupCentre : [0, 0];
     const group: PlayGroup = { remaining: 0, completed: 0, onComplete };
     const now = performance.now();
-    // The tallest goes first: it reads as the main event.
-    const order = valid.slice().sort((a, b) => b.height - a.height);
-    order.forEach((b, i) => {
-      const variant = forced ?? DEMOLITION_VARIANTS[Math.floor(Math.random() * 3)];
-      const { centre, radius } = footprintCentre(b.rings);
-      const road = typeof roadHint === 'function' ? roadHint(centre, radius) : (roadHint ?? null);
-      // One building alone gets a crane parked away from the plot origin (the plot's first vertex area).
-      const away: XY = valid.length > 1 ? groupCentre : [0, 0];
-      const scene = BUILDERS[variant](b, {
-        theme,
-        rnd: mulberry32(hashString(`${b.id}|${variant}`)),
-        road,
-        groupCentre: away,
-      });
+    const start = (scene: Scene, kind: Kind, ids: string[], delayS: number) => {
       scene.update(0, 0);
       three.root.add(scene.root);
       group.remaining++;
-      running.add({ id: b.id, variant, scene, t0: now + i * STAGGER_S * 1000, last: 0, group });
-    });
+      running.add({ kind, ids: new Set(ids), scene, t0: now + delayS * 1000, last: 0, group });
+    };
+    const hero = (b: OnSiteBuilding, variant: DemolitionVariant, delayS: number, crew?: number) => {
+      const fp = fps.get(b)!;
+      const road = variant !== 'crane' ? null : typeof roadHint === 'function' ? roadHint(fp.centre, fp.radius) : (roadHint ?? null);
+      const rnd = mulberry32(hashString(`${b.id}|${variant}`));
+      start(BUILDERS[variant](b, { theme, rnd, road, groupCentre: away, crew }), variant, [b.id], delayS);
+    };
+    let cranes = activeOf('crane');
+    let crews = activeOf('minions');
+
+    if (valid.length <= BULK_THRESHOLD) {
+      // The tallest goes first: it reads as the main event.
+      const order = valid.slice().sort((a, b) => b.height - a.height);
+      order.forEach((b, i) => {
+        let variant = forced ?? DEMOLITION_VARIANTS[Math.floor(Math.random() * 3)];
+        if ((variant === 'crane' && cranes >= MAX_ACTIVE_CRANES) || (variant === 'minions' && crews >= MAX_ACTIVE_CREWS)) variant = 'implosion';
+        if (variant === 'crane') cranes++;
+        else if (variant === 'minions') crews++;
+        hero(b, variant, i * STAGGER_S);
+      });
+    } else {
+      // Bulk: heroes get the full show (cranes on the outermost, where there is room to park; crews on a random
+      // few of the rest), every other building comes down in the merged implosion.
+      const heroes = pickHeroes(valid, BULK_HEROES);
+      const craneCap = clamp(MAX_ACTIVE_CRANES - cranes, 0, BULK_MAX_CRANES);
+      const crewCap = clamp(MAX_ACTIVE_CREWS - crews, 0, BULK_MAX_CREWS);
+      const out = (b: OnSiteBuilding) => Math.hypot(fps.get(b)!.centre[0] - groupCentre[0], fps.get(b)!.centre[1] - groupCentre[1]);
+      const craneSet = new Set(forced === null || forced === 'crane' ? heroes.slice().sort((a, b) => out(b) - out(a)).slice(0, craneCap) : []);
+      const rest = heroes.filter((b) => !craneSet.has(b));
+      for (let i = rest.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [rest[i], rest[j]] = [rest[j], rest[i]];
+      }
+      const crewSet = new Set(forced === null || forced === 'minions' ? rest.slice(0, crewCap) : []);
+      const size = crewSize(crews + crewSet.size);
+      let slot = 0;
+      for (const b of heroes) if (craneSet.has(b)) hero(b, 'crane', slot++ * BULK_STAGGER_S);
+      for (const b of heroes) if (crewSet.has(b)) hero(b, 'minions', slot++ * BULK_STAGGER_S, size);
+      const heroSet = new Set(heroes);
+      const members: BulkMember[] = [];
+      const member = (b: OnSiteBuilding, start: number, dur: number, featured: boolean) => {
+        const fp = fps.get(b)!;
+        members.push({ b, centre: fp.centre, radius: fp.radius, height: extent(b).height, rings: b.rings, area: ringsArea(b.rings), start, dur, featured });
+      };
+      // Featured implosions keep the hero rhythm; their collapse follows T_RUMBLE of rumble.
+      for (const b of heroes)
+        if (!craneSet.has(b) && !crewSet.has(b)) member(b, slot++ * BULK_STAGGER_S + T_RUMBLE, T_COLLAPSE_END - T_RUMBLE, true);
+      // The rest: a wave rippling out from the middle, collapses starting 0.3–1.05 s, each 0.6–0.75 s long.
+      let reach = 1;
+      for (const b of valid) if (!heroSet.has(b)) reach = Math.max(reach, out(b));
+      for (const b of valid) {
+        if (heroSet.has(b)) continue;
+        const jitter = mulberry32(hashString(b.id))() * 0.05;
+        member(b, 0.3 + 0.7 * (out(b) / reach) + jitter, 0.6 + 0.15 * clamp01(extent(b).height / 60), false);
+      }
+      if (members.length)
+        start(
+          bulkScene(members, theme, hashString(`${members[0].b.id}|${members.length}`)),
+          'bulk',
+          members.map((m) => m.b.id),
+          0,
+        );
+    }
     three.repaint();
     if (!raf) raf = requestAnimationFrame(frame);
   };
@@ -1113,7 +1599,11 @@ export function createDemolitionController(three: ThreeLayer): DemolitionControl
   return {
     play,
     cancel,
-    activeIds: () => [...new Set([...running].map((r) => r.id))],
+    activeIds: () => {
+      const ids = new Set<string>();
+      for (const r of running) for (const id of r.ids) ids.add(id);
+      return [...ids];
+    },
     forceVariant: (v) => {
       forced = v;
     },

@@ -1,11 +1,15 @@
 // Which existing (Overture) buildings stand on the plot, and which neighbours crowd its boundary.
 // Pure geometry in the plot's local metric frame (x east, y north, metres); only `extractMapBuildings`
 // touches MapLibre, to pull the loaded building tiles around the plot.
+// Big plots in dense districts stay fast: whole buildings whose bounding box is farther from the plot's than
+// the search distance are dropped before any Clipper work (merging tile pieces included), a building whose box
+// no plot edge comes near is classified with one point-in-polygon test (no intersection), and clearances only
+// look at plot edges that can come within the search distance.
 import { areaD, FillRule, intersectD, unionD, type PathsD } from 'clipper2-ts';
 import type { Map as MLMap } from 'maplibre-gl';
 import { FLOOR_HEIGHT, heightInfo } from './buildings';
 import type { PlotGeom } from '../geo/plot';
-import { openRing, signedArea, type LngLat, type XY } from '../geo/local';
+import { openRing, pointInRing, signedArea, type LngLat, type XY } from '../geo/local';
 
 export interface ContextBuilding {
   id: string;
@@ -45,14 +49,51 @@ export const ON_SITE_MIN_AREA = 4;
 export const ON_SITE_MIN_RATIO = 0.12;
 /** Overlaps above this (m²) but under the on-site thresholds are an encroachment; smaller ones are digitising noise. */
 export const ENCROACH_MIN_AREA = 0.2;
-/** Extra search radius (m) around the plot when pulling buildings from the map. */
+/** Default search distance (m) for neighbours crowding the plot line. */
+export const NEARBY_M = 3.0;
+/** Extra search margin (m) around the plot's bounding box when pulling buildings from the map. */
 export const EXTRACT_MARGIN_M = 80;
 
 const PREC = 3; // mm
+/** A plot edge closer than this (m) to a building's box sends the building through exact (Clipper) overlap. */
+const EDGE_EPS = 0.01;
 
 const toPath = (r: XY[]) => r.map(([x, y]) => ({ x, y }));
 const fromPath = (p: { x: number; y: number }[]): XY[] => p.map((q) => [q.x, q.y]);
 const pathsArea = (ps: PathsD) => Math.abs(ps.reduce((s, p) => s + areaD(p), 0));
+
+/** Axis-aligned bounding box; empty when x0 > x1. */
+export interface Box {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
+/** Bounding box of the finite points of some rings (empty without any). */
+export function ringsBox(rings: readonly (readonly XY[])[]): Box {
+  let x0 = Infinity;
+  let y0 = Infinity;
+  let x1 = -Infinity;
+  let y1 = -Infinity;
+  for (const r of rings)
+    for (const p of r) {
+      const x = p[0];
+      const y = p[1];
+      if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+      if (x < x0) x0 = x;
+      if (x > x1) x1 = x;
+      if (y < y0) y0 = y;
+      if (y > y1) y1 = y;
+    }
+  return { x0, y0, x1, y1 };
+}
+
+/** Distance between two boxes: 0 when they overlap or touch, Infinity when either is empty. */
+export function boxGap(a: Box, b: Box): number {
+  if (!(a.x0 <= a.x1 && a.y0 <= a.y1 && b.x0 <= b.x1 && b.y0 <= b.y1)) return Infinity;
+  return Math.hypot(Math.max(0, a.x0 - b.x1, b.x0 - a.x1), Math.max(0, a.y0 - b.y1, b.y0 - a.y1));
+}
 
 /** Union of rings (overlapping or edge-sharing tile pieces merge), CCW outer rings only. */
 function unionRings(rings: XY[][]): XY[][] {
@@ -107,70 +148,140 @@ export function ringToRingDistance(r1: XY[], r2: XY[]): number {
   return best;
 }
 
-/** Merge buildings sharing an id (one building split across vector tiles) into one footprint. */
-export function mergeById(buildings: ContextBuilding[]): ContextBuilding[] {
+/** One edge of the plot ring with its bounding box. */
+interface Edge {
+  a: XY;
+  b: XY;
+  box: Box;
+}
+
+const edgesOf = (ring: XY[]): Edge[] =>
+  ring.map((a, j) => {
+    const b = ring[(j + 1) % ring.length];
+    return { a, b, box: { x0: Math.min(a[0], b[0]), y0: Math.min(a[1], b[1]), x1: Math.max(a[0], b[0]), y1: Math.max(a[1], b[1]) } };
+  });
+
+/**
+ * Minimum distance from the building's rings to the plot boundary, exact whenever it is ≤ `limit` (larger
+ * values only mean "farther than `limit`"): plot edges whose box is farther than `limit` are skipped. Same
+ * segment pairs and arithmetic as `ringToRingDistance`.
+ */
+function clearanceWithin(rings: XY[][], box: Box, edges: Edge[], limit: number): number {
+  let best = Infinity;
+  for (const e of edges) {
+    if (!(boxGap(e.box, box) <= limit)) continue;
+    for (const r of rings)
+      for (let i = 0; i < r.length; i++) {
+        const dist = segSegDist(r[i], r[(i + 1) % r.length], e.a, e.b);
+        if (dist < best) best = dist;
+        if (best === 0) return 0;
+      }
+  }
+  return best;
+}
+
+/** Outputs of `mergeById`: already one footprint per id, so `detectCollisions` need not merge them again. */
+const MERGED = new WeakSet<ContextBuilding>();
+
+function groupById(buildings: readonly ContextBuilding[]): Map<string, ContextBuilding[]> {
   const byId = new Map<string, ContextBuilding[]>();
   for (const b of buildings) {
+    if (!b || !Array.isArray(b.rings)) continue;
     const list = byId.get(b.id);
     if (list) list.push(b);
     else byId.set(b.id, [b]);
   }
-  const out: ContextBuilding[] = [];
-  for (const [id, parts] of byId) {
-    if (parts.length === 1) {
-      const rings = unionRings(parts[0].rings);
-      if (rings.length) out.push({ ...parts[0], rings });
-      continue;
+  return byId;
+}
+
+/** One footprint from the pieces of a building split across vector tiles (null if nothing drawable is left). */
+function mergeParts(id: string, parts: ContextBuilding[]): ContextBuilding | null {
+  if (parts.length === 1) {
+    if (MERGED.has(parts[0])) return parts[0];
+    const rings = unionRings(parts[0].rings);
+    return rings.length ? { ...parts[0], rings } : null;
+  }
+  const rings = unionRings(parts.flatMap((p) => p.rings));
+  if (!rings.length) return null;
+  // Attributes come from the largest piece (they are the same feature, but be deterministic).
+  let main = parts[0];
+  let mainArea = footprintArea(main.rings);
+  let height = -Infinity;
+  let base = Infinity;
+  for (const p of parts) {
+    height = Math.max(height, p.height);
+    base = Math.min(base, p.base);
+    if (p === main) continue;
+    const a = footprintArea(p.rings);
+    if (a > mainArea) {
+      main = p;
+      mainArea = a;
     }
-    const rings = unionRings(parts.flatMap((p) => p.rings));
-    if (!rings.length) continue;
-    // Attributes come from the largest piece (they are the same feature, but be deterministic).
-    const main = parts.reduce((m, p) => (footprintArea(p.rings) > footprintArea(m.rings) ? p : m));
-    out.push({
-      ...main,
-      id,
-      name: parts.find((p) => p.name)?.name,
-      height: Math.max(...parts.map((p) => p.height)),
-      base: Math.min(...parts.map((p) => p.base)),
-      rings,
-    });
+  }
+  return { ...main, id, name: parts.find((p) => p.name)?.name, height, base, rings };
+}
+
+/** Merge buildings sharing an id (one building split across vector tiles) into one footprint. */
+export function mergeById(buildings: ContextBuilding[]): ContextBuilding[] {
+  const out: ContextBuilding[] = [];
+  for (const [id, parts] of groupById(buildings)) {
+    let b: ContextBuilding | null = null;
+    try {
+      b = mergeParts(id, parts);
+    } catch {
+      continue; // malformed geometry: skip this building, never the whole scan
+    }
+    if (!b) continue;
+    MERGED.add(b);
+    out.push(b);
   }
   return out;
 }
 
-export function detectCollisions(plotXY: XY[], buildings: ContextBuilding[], nearDistM = 3.0): CollisionReport {
+export function detectCollisions(plotXY: XY[], buildings: ContextBuilding[], nearDistM = NEARBY_M): CollisionReport {
   const report: CollisionReport = { onSite: [], nearby: [] };
   const plot = openRing(plotXY);
-  if (plot.length < 3 || Math.abs(signedArea(plot)) < 1e-6) return report;
+  if (plot.length < 3 || !(Math.abs(signedArea(plot)) >= 1e-6)) return report;
   const plotPaths: PathsD = [toPath(plot)];
-  const xs = plot.map((p) => p[0]);
-  const ys = plot.map((p) => p[1]);
-  const box = { x0: Math.min(...xs), x1: Math.max(...xs), y0: Math.min(...ys), y1: Math.max(...ys) };
+  const plotBox = ringsBox([plot]);
+  const edges = edgesOf(plot);
 
-  for (const b of mergeById(buildings)) {
-    const pts = b.rings.flat();
-    const bx0 = Math.min(...pts.map((p) => p[0]));
-    const bx1 = Math.max(...pts.map((p) => p[0]));
-    const by0 = Math.min(...pts.map((p) => p[1]));
-    const by1 = Math.max(...pts.map((p) => p[1]));
-    // Bounding boxes farther apart than the search distance: no need for exact geometry.
-    if (bx0 > box.x1 + nearDistM || bx1 < box.x0 - nearDistM || by0 > box.y1 + nearDistM || by1 < box.y0 - nearDistM) continue;
+  for (const [id, parts] of groupById(buildings)) {
+    try {
+      // Bounding boxes farther apart than the search distance: no need for exact geometry, or merging.
+      let box = ringsBox(parts.length === 1 ? parts[0].rings : parts.flatMap((p) => p.rings));
+      if (!(boxGap(box, plotBox) <= nearDistM)) continue;
+      const b = mergeParts(id, parts);
+      if (!b) continue;
+      if (b !== parts[0]) box = ringsBox(b.rings);
 
-    const area = footprintArea(b.rings);
-    if (area <= 1e-6) continue;
-    const overlapArea = pathsArea(intersectD(b.rings.map(toPath), plotPaths, FillRule.NonZero, PREC));
-    const overlapRatio = Math.min(1, overlapArea / area);
-    if (overlapArea >= ON_SITE_MIN_AREA || overlapRatio >= ON_SITE_MIN_RATIO) {
-      report.onSite.push({ ...b, overlapArea, overlapRatio });
-      continue;
+      // Overlap. No plot edge near the building's box: it is wholly inside or wholly outside the plot.
+      let overlapArea = 0;
+      let area = 0;
+      if (boxGap(box, plotBox) === 0) {
+        const crossing = edges.some((e) => boxGap(e.box, box) <= EDGE_EPS);
+        if (!crossing && pointInRing(b.rings[0][0], plot)) overlapArea = area = footprintArea(b.rings);
+        else if (crossing) overlapArea = pathsArea(intersectD(b.rings.map(toPath), plotPaths, FillRule.NonZero, PREC));
+      }
+      if (overlapArea > 0) {
+        area ||= footprintArea(b.rings);
+        if (area <= 1e-6) continue;
+        const overlapRatio = Math.min(1, overlapArea / area);
+        if (overlapArea >= ON_SITE_MIN_AREA || overlapRatio >= ON_SITE_MIN_RATIO) {
+          report.onSite.push({ ...b, overlapArea, overlapRatio });
+          continue;
+        }
+        if (overlapArea > ENCROACH_MIN_AREA) {
+          report.nearby.push({ id: b.id, name: b.name, height: b.height, clearanceM: 0, encroaches: true });
+          continue;
+        }
+      }
+      // Clearance (on-site and encroaching buildings never get here).
+      const clearance = clearanceWithin(b.rings, box, edges, nearDistM);
+      if (clearance <= nearDistM) report.nearby.push({ id: b.id, name: b.name, height: b.height, clearanceM: clearance, encroaches: false });
+    } catch {
+      // malformed geometry: skip this building, never the whole scan
     }
-    const near = { id: b.id, name: b.name, height: b.height };
-    if (overlapArea > ENCROACH_MIN_AREA) {
-      report.nearby.push({ ...near, clearanceM: 0, encroaches: true });
-      continue;
-    }
-    const clearance = Math.min(...b.rings.map((r) => ringToRingDistance(r, plot)));
-    if (clearance <= nearDistM) report.nearby.push({ ...near, clearanceM: clearance, encroaches: false });
   }
   report.onSite.sort((a, b) => b.overlapArea - a.overlapArea);
   report.nearby.sort((a, b) => a.clearanceM - b.clearanceM);
@@ -187,13 +298,17 @@ function baseHeight(p: Record<string, unknown>): number {
   return mf != null ? mf * FLOOR_HEIGHT : 0;
 }
 
+const sameRing = (a: XY[], b: XY[]) => a.length === b.length && a.every((p, i) => p[0] === b[i][0] && p[1] === b[i][1]);
+
 /**
- * Overture buildings from the loaded vector tiles within `plotReach + 80 m` of the plot, projected to
- * `plot.frame` and merged by id (tiles clip features at their borders).
+ * Overture buildings from the loaded vector tiles whose bounding box comes within EXTRACT_MARGIN_M of the
+ * plot's, projected to `plot.frame` and merged by id (tiles clip features at their borders; a piece loaded
+ * twice is kept once). Malformed features are skipped.
  */
 export function extractMapBuildings(map: MLMap, plot: PlotGeom): ContextBuilding[] {
   if (!map.getSource('overture-buildings')) return [];
-  const reach = Math.max(...plot.xy.map(([x, y]) => Math.hypot(x, y))) + EXTRACT_MARGIN_M;
+  const plotBox = ringsBox([plot.xy]);
+  if (!(plotBox.x0 <= plotBox.x1)) return [];
   let feats: ReturnType<MLMap['querySourceFeatures']>;
   try {
     feats = map.querySourceFeatures('overture-buildings', { sourceLayer: 'building' });
@@ -201,38 +316,44 @@ export function extractMapBuildings(map: MLMap, plot: PlotGeom): ContextBuilding
     return [];
   }
   const out: ContextBuilding[] = [];
+  const seen = new Map<string, XY[][]>();
   let anon = 0;
   for (const f of feats) {
-    const g = f.geometry;
-    let polys: LngLat[][][];
-    if (g.type === 'Polygon') polys = [g.coordinates as LngLat[][]];
-    else if (g.type === 'MultiPolygon') polys = g.coordinates as LngLat[][][];
-    else continue;
-    const rings: XY[][] = [];
-    for (const poly of polys) {
-      if (!poly[0] || poly[0].length < 4) continue;
-      const r = openRing(poly[0]).map(plot.frame.toXY);
-      // Keep it if its bounding box comes within reach of the plot origin.
-      const xs = r.map((p) => p[0]);
-      const ys = r.map((p) => p[1]);
-      const dx = Math.max(Math.min(...xs), 0, -Math.max(...xs));
-      const dy = Math.max(Math.min(...ys), 0, -Math.max(...ys));
-      if (Math.hypot(dx, dy) <= reach) rings.push(r);
+    try {
+      const g = f.geometry;
+      let polys: LngLat[][][];
+      if (g.type === 'Polygon') polys = [g.coordinates as LngLat[][]];
+      else if (g.type === 'MultiPolygon') polys = g.coordinates as LngLat[][][];
+      else continue;
+      const p = (f.properties ?? {}) as Record<string, unknown>;
+      const id = p.id != null ? String(p.id) : f.id != null ? `f${f.id}` : `anon-${anon++}`;
+      const known = seen.get(id);
+      const rings: XY[][] = [];
+      for (const poly of polys) {
+        const outer = poly?.[0];
+        if (!Array.isArray(outer) || outer.length < 4) continue;
+        const r = openRing(outer).map(plot.frame.toXY);
+        if (!(boxGap(ringsBox([r]), plotBox) <= EXTRACT_MARGIN_M)) continue;
+        if (known?.some((k) => sameRing(k, r)) || rings.some((k) => sameRing(k, r))) continue; // same piece from another tile
+        rings.push(r);
+      }
+      if (!rings.length) continue;
+      if (known) for (const r of rings) known.push(r);
+      else seen.set(id, rings.slice());
+      const h = heightInfo(p);
+      const name = p['@name'] ?? p.name;
+      const base = baseHeight(p);
+      out.push({
+        id,
+        name: name != null && name !== '' ? String(name) : undefined,
+        height: Math.max(h.height, base + 0.5),
+        base,
+        estimated: h.estimated,
+        rings,
+      });
+    } catch {
+      // malformed feature: skip it, never the whole scan
     }
-    if (!rings.length) continue;
-    const p = (f.properties ?? {}) as Record<string, unknown>;
-    const h = heightInfo(p);
-    const id = p.id != null ? String(p.id) : f.id != null ? `f${f.id}` : `anon-${anon++}`;
-    const name = p['@name'] ?? p.name;
-    const base = baseHeight(p);
-    out.push({
-      id,
-      name: name != null && name !== '' ? String(name) : undefined,
-      height: Math.max(h.height, base + 0.5),
-      base,
-      estimated: h.estimated,
-      rings,
-    });
   }
   return mergeById(out);
 }
