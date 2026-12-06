@@ -45,6 +45,7 @@ import {
   type Plane,
 } from './envelope';
 import { isResidential, type BuildingType, type Regime, type SiteInput } from './types';
+import type { CustomBuildingSpec } from './customSpec';
 
 const PREC = 3;
 const DECK_MAX = HIGH_RISE_H - 0.1; // roof deck strictly below 23.00 m, with a 10 cm margin
@@ -65,6 +66,8 @@ export interface Floor {
   /** Street-front shops (condo over shops, ground floor only); 0 for every other type and floor. */
   retailArea: number;
   part: 'podium' | 'tower' | 'block';
+  /** Custom AI design: carved-out open landscaped sky-garden deck floor partway up a tower. */
+  skyGarden?: boolean;
 }
 
 export type CheckStatus = 'pass' | 'fail' | 'warn' | 'info';
@@ -114,7 +117,7 @@ export interface SiteRings {
 }
 
 export interface Design {
-  id: 'midrise' | 'tower' | 'eialight';
+  id: 'midrise' | 'tower' | 'eialight' | 'custom';
   name: string;
   tagline: string;
   regime: Regime;
@@ -127,6 +130,10 @@ export interface Design {
   site?: SiteRings;
   /** Outward unit normals of the plot edges on roads: the street faces (shopfronts face these). */
   street?: XY[];
+  /** Custom AI building specification (drives custom 3D facades, crowns, sky-bridge & open-area amenities). */
+  customSpec?: CustomBuildingSpec;
+  /** Custom plural label for units (e.g. "suites", "lofts", "clinics"). */
+  unitLabel?: string;
 }
 
 const fmt = (n: number, d = 0) => n.toLocaleString('en-US', { maximumFractionDigits: d, minimumFractionDigits: d });
