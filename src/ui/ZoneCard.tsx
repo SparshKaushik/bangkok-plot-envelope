@@ -2,7 +2,11 @@ import { EXAMPLE_SITES, SUPPORTED_ZONE, type ZoneLookup } from '../data/zones';
 import { IconPin } from './icons';
 
 /** Short chip labels for the example plots. */
-export const EXAMPLE_CHIP: Record<string, string> = { pridi: 'Pridi Banomyong', bearing: 'BTS Bearing', ekkamai: 'Ekkamai' };
+export const EXAMPLE_CHIP: Record<string, string> = {
+  'chaloem-r9': 'Chaloem Phrakiat R.9',
+  bearing: 'BTS Bearing',
+  'sam-thahan': 'Soi Sam Thahan',
+};
 export const exampleChip = (id: string) => EXAMPLE_CHIP[id] ?? EXAMPLE_SITES.find((s) => s.id === id)?.short ?? id;
 
 /** Zone header: coloured code chip + English / Thai name. */

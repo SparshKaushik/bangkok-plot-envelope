@@ -39,6 +39,8 @@ import { DesignDock, PlotMenu, type PlotActions } from './ui/DesignDock';
 import { Modal, Tabs, DISCLAIMER } from './ui/Modal';
 import { StreetViewBar } from './ui/StreetViewBar';
 import { StreetMenu } from './ui/StreetMenu';
+import { CollisionBanner } from './ui/CollisionBanner';
+import type { CollisionReport } from './map/collision';
 import {
   fitPlot,
   flyStreet,
@@ -111,6 +113,9 @@ export function App() {
   const [rulesTab, setRulesTab] = useState<'rules' | 'env'>('rules');
   const [street, setStreet] = useState<{ edge: number; saved: CameraState } | null>(null);
   const [googleSV, setGoogleSV] = useState(false);
+  const [collisions, setCollisions] = useState<CollisionReport>({ onSite: [], nearby: [] });
+  const [demolished, setDemolished] = useState(false);
+  const [demolishing, setDemolishing] = useState(false);
 
   // Theme: <html data-theme> drives the CSS variables; the `bkk-theme` event lets the map restyle itself.
   const [theme, setTheme] = useState<Theme>(initialTheme);
@@ -158,7 +163,7 @@ export function App() {
       if (!timer) timer = window.setTimeout(() => ((timer = 0), setTilesTick((t) => t + 1)), 400);
     };
     const onData = (e: { sourceId?: string; tile?: unknown; isSourceLoaded?: boolean }) => {
-      if (e.sourceId === 'openmaptiles' && (e.tile || e.isSourceLoaded)) bump();
+      if ((e.sourceId === 'openmaptiles' || e.sourceId === 'overture-buildings') && (e.tile || e.isSourceLoaded)) bump();
     };
     map.on('sourcedata', onData);
     map.on('moveend', bump);
@@ -348,6 +353,29 @@ export function App() {
     );
   }, [plot, rows, selectedEdge, ready, drawing, edgeAnchors]);
 
+  // Scan Overture buildings overlapping or bordering the plot for collision warnings & demolition simulation.
+  useEffect(() => {
+    if (!plot || !ready || drawing) {
+      setCollisions({ onSite: [], nearby: [] });
+      return;
+    }
+    const report = mapRef.current?.scanCollisions(plot);
+    if (report) setCollisions(report);
+  }, [plot, ready, tilesTick, drawing]);
+
+  const resetDemolition = useCallback(() => {
+    mapRef.current?.restoreBuildings();
+    setDemolished(false);
+    setDemolishing(false);
+  }, []);
+
+  const handleDemolish = useCallback(() => {
+    if (!collisions.onSite.length || demolishing) return;
+    setDemolishing(true);
+    setDemolished(true);
+    mapRef.current?.demolishBuildings(collisions.onSite, () => setDemolishing(false));
+  }, [collisions.onSite, demolishing]);
+
   // 3D scene: plot outline + envelopes + selected design.
   useEffect(() => {
     const three = mapRef.current?.three();
@@ -360,8 +388,10 @@ export function App() {
         if (showMassing && design?.floors.length) group.add(designObject(design, type, plot.xy));
         const massing = showMassing && !!design?.floors.length;
         const fade = (st: typeof ENV_STYLE.B, k: 'B' | 'C') => (massing ? { ...st, opacity: design!.regime === k ? 0.1 : 0.05 } : st);
+        // When massing is visible, clip the soaring 2:1 high-rise prism cleanly above the building with an open-sky rim.
+        const capC = massing && envelopes.C.maxHeight > 70 ? { visualCapZ: Math.max((design?.totals?.highest ?? 45) + 20, 70) } : undefined;
         if (show.B && envelopes.B.available) group.add(envelopeObject(envelopes.B, fade(ENV_STYLE.B, 'B')));
-        if (show.C && envelopes.C.available) group.add(envelopeObject(envelopes.C, fade(ENV_STYLE.C, 'C')));
+        if (show.C && envelopes.C.available) group.add(envelopeObject(envelopes.C, fade(ENV_STYLE.C, 'C'), capC));
       }
     }
     three.root.add(group);
@@ -434,6 +464,7 @@ export function App() {
   const jumpTo = (id: string) => {
     const s = EXAMPLE_SITES.find((x) => x.id === id)!;
     closeAll();
+    resetDemolition();
     setOverrides({});
     if (s.plot) loadPlot(s.plot);
     else {
@@ -477,6 +508,7 @@ export function App() {
   }, []);
   // Leave street view if the plot goes away, is redrawn, or loses that edge.
   useEffect(() => {
+    if (!plot) resetDemolition();
     if (!plot || drawing) setGoogleSV(false);
     if (!street) return;
     if (!plot || drawing || street.edge >= plot.edges.length) {
@@ -603,6 +635,7 @@ export function App() {
     <div className={`app${phone ? ' phone' : ''}${drawing ? ' is-drawing' : ''}${street ? ' is-street' : ''}`}>
       <MapView
         ref={mapRef}
+        theme={theme}
         initialCenter={EXAMPLE_SITES[0].center}
         initialZoom={16.3}
         onPlotChange={onPlotChange}
@@ -873,6 +906,18 @@ export function App() {
             </div>
           )}
 
+          {plot && !street && !googleSV && (collisions.onSite.length > 0 || collisions.nearby.length > 0) && (
+            <CollisionBanner
+              onSiteCount={collisions.onSite.length}
+              onSiteNames={collisions.onSite.map((b) => b.name).filter((n): n is string => !!n)}
+              nearbyCount={collisions.nearby.length}
+              demolished={demolished}
+              animating={demolishing}
+              onDemolish={handleDemolish}
+              onRestore={resetDemolition}
+            />
+          )}
+
           {edgeOpen != null && plot && (
             <EdgePopover
               key={edgeOpen}
@@ -955,8 +1000,7 @@ export function App() {
               <span className={`pill-badge ${designBadge(design).tone}`} title={designBadge(design).title}>
                 {designBadge(design).text}
               </span>{' '}
-              {typeInfo.label} ·{' '}
-              {plot ? `${fmt(plot.area)} m² site` : ''}
+              {typeInfo.label} · {plot ? `${fmt(plot.area)} m² site` : ''}
             </>
           }
           onClose={() => setModal(null)}

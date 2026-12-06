@@ -19,8 +19,8 @@ const SW = {
     water: '#38bdf8',
   },
   light: {
-    mapped: { background: '#d5dbe4', borderColor: '#94a3b8' },
-    est: { background: '#eef1f5', borderColor: '#94a3b8' },
+    mapped: { background: '#c9c4bb', borderColor: '#94a3b8' },
+    est: { background: '#e3e0da', borderColor: '#94a3b8' },
     envB: { background: 'rgba(16,185,129,.28)', borderColor: '#059669' },
     envC: { background: 'rgba(139,92,246,.24)', borderColor: '#7c3aed' },
     osr: { background: '#cfe9d7', borderColor: '#4d9a66' },
