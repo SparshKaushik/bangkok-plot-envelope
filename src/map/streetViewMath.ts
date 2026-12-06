@@ -266,8 +266,10 @@ export const EARTH_RADIUS = R;
 // is still the OLD panorama); two "scene ready" steps around the new panorama's zoom-0 tile; the
 // first frame of the new panorama; then its detail tiles. Click-to-go and the arrow keys fly first
 // and change panorama at the end. Every fly frame and scene step re-emits pov_changed with an
-// unchanged POV. Google prefetches only zoom-0 tiles of neighbouring panoramas and requests detail
-// (zoom >= 1) once a panorama is on screen, which makes a detail request the "it is showing" signal.
+// unchanged POV — and so does a drag whose pointer holds still, which is why isMoveStep() ignores
+// repeats while a pointer is down. Google prefetches only zoom-0 tiles of neighbouring panoramas and
+// requests detail (zoom >= 1) once a panorama is on screen, which makes a detail request the "it is
+// showing" signal.
 
 /** After a move the overlay returns once the new panorama's detail was requested and no step came for this long, ms. */
 export const FLY_SETTLE_MS = 300;
@@ -293,6 +295,55 @@ export const TRANSITION_MAX_MS = 8000;
  * panorama change is a fly-through frame (Google may start the fly ~0.3 s after pano_changed), ms.
  */
 export const NAV_INTENT_MS = 2500;
+/** A press that moves less than this before release is a click (click-to-go); more is a drag (looking around), CSS px. */
+export const CLICK_SLOP_PX = 8;
+/** ...and is released within this long, ms. */
+export const CLICK_MAX_MS = 800;
+
+/** Whether a press–release on the photo was a click (Google's click-to-go) rather than a drag. */
+export function isClick(dx: number, dy: number, ms: number): boolean {
+  return Math.hypot(dx, dy) < CLICK_SLOP_PX && ms < CLICK_MAX_MS;
+}
+
+/** One pov_changed event, as the overlay sees it. */
+export interface PovEvent {
+  /** The rendered view (heading, pitch, focal length) equals the previous event's. */
+  same: boolean;
+  /** A pointer is pressed on the panorama: the user is dragging the view. */
+  dragging: boolean;
+  /** The overlay is hidden for a move in progress. */
+  hidden: boolean;
+  /**
+   * ms since the pending navigation intent: a click on the photo, ArrowUp / ArrowDown or a panorama
+   * change, until the move it started has settled or a drag shows the user is only looking around
+   * (Infinity when none is pending).
+   */
+  sinceIntent: number;
+}
+
+/**
+ * Whether a pov_changed is a step of a move (a fly-through frame or scene step) that hides, or keeps
+ * hiding, the overlay. Google re-emits the unchanged POV on every fly-through frame — but it does the
+ * same whenever a dragging pointer holds still (measured: one per held-still pointer move, desktop and
+ * touch) and at the end of a zoom animation. Those are the user looking around, so a repeated POV
+ * counts only with no pointer down, and only while a move is in progress or one was just asked for.
+ */
+export function isMoveStep(e: PovEvent): boolean {
+  if (!e.same || e.dragging) return false;
+  return e.hidden || e.sinceIntent < NAV_INTENT_MS;
+}
+
+/** Re-query the panorama only when the viewpoint moves farther than this (another frontage), metres. */
+export const VIEWPOINT_REQUERY_M = 5;
+
+/**
+ * Whether two viewpoints lead to the same Street View session. Road data refining while the viewer is
+ * open (a width arriving moves the near-side query by at most 4 m) must not tear down the panorama the
+ * user is walking around in; a different frontage edge or plot must.
+ */
+export function sameViewpoint(a: StreetPoint, b: StreetPoint, tolM = VIEWPOINT_REQUERY_M): boolean {
+  return a.edgeIndex === b.edgeIndex && distanceMeters(a.queryPos, b.queryPos) <= tolM && distanceMeters(a.target, b.target) <= tolM;
+}
 
 /** Panorama id and zoom level of a Street View tile request URL (`…?panoid=…&zoom=…`), else null. */
 export function parseStreetViewTileUrl(url: string): { pano: string; zoom: number } | null {

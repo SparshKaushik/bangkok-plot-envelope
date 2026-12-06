@@ -32,17 +32,19 @@ import { designObject } from './designMesh';
 import { envelopeObject, type EnvelopeStyle } from './envelopeMesh';
 import { disposeGroup } from './meshes';
 import {
-  NAV_INTENT_MS,
   STREET_VIEW_EYE_HEIGHT,
   alignmentShift,
   applyStreetViewPov,
   bearingDeg,
   distanceToRings,
+  isClick,
+  isMoveStep,
   latLngOffsetMeters,
   panoramaSettled,
   parseStreetViewTileUrl,
   pickNearSideViewpoint,
   pointSegmentDistance,
+  sameViewpoint,
   streetViewFocalPx,
   streetViewUrl,
 } from './streetViewMath';
@@ -231,6 +233,17 @@ function eachMaterial(o: THREE.Object3D, f: (m: OpacityMat) => void) {
   });
 }
 
+/** A material this overlay may fade: designObject() hands out cached materials shared with the map's
+ *  3D view, which must not inherit the overlay's opacity (and disposeGroup() frees this copy). */
+function ownMaterial<M extends THREE.Material | THREE.Material[]>(mat: M): M {
+  const own = (x: THREE.Material) => {
+    const c = x.clone();
+    delete c.userData.shared; // textures stay shared (and flagged): only the material is ours
+    return c;
+  };
+  return (Array.isArray(mat) ? mat.map(own) : own(mat)) as M;
+}
+
 /** Design massing whose opacity can be faded cleanly: a depth-only pre-pass keeps only the
  *  nearest surface visible, so a see-through tower doesn't show its own back walls. */
 function ghostableDesign(d: Design, type: BuildingType): THREE.Group {
@@ -240,11 +253,18 @@ function ghostableDesign(d: Design, type: BuildingType): THREE.Group {
     if ((c as THREE.Mesh).isMesh) meshes.push(c as THREE.Mesh);
   });
   for (const m of meshes) {
-    const pre = new THREE.Mesh(m.geometry, new THREE.MeshBasicMaterial({ colorWrite: false, side: THREE.DoubleSide }));
+    m.material = ownMaterial(m.material);
+    const preMat = new THREE.MeshBasicMaterial({ colorWrite: false, side: THREE.DoubleSide });
+    // Same geometry, placement and instances (trees are instanced) as the mesh it masks.
+    const inst = (m as THREE.InstancedMesh).isInstancedMesh ? (m as THREE.InstancedMesh) : null;
+    const pre = inst ? new THREE.InstancedMesh(m.geometry, preMat, inst.count) : new THREE.Mesh(m.geometry, preMat);
+    if (inst) (pre as THREE.InstancedMesh).instanceMatrix = inst.instanceMatrix;
+    pre.position.copy(m.position);
+    pre.quaternion.copy(m.quaternion);
+    pre.scale.copy(m.scale);
     pre.renderOrder = m.renderOrder - 1;
-    g.add(pre);
-    const mat = m.material as OpacityMat;
-    mat.userData.ghost = true;
+    (m.parent ?? g).add(pre);
+    eachMaterial(m, (mat) => (mat.userData.ghost = true));
   }
   eachMaterial(g, (m) => {
     if (m.colorWrite === false) return;
@@ -383,7 +403,7 @@ export function GoogleStreetViewAR(props: GoogleStreetViewARProps) {
   // Keyed by value so a parent passing a fresh array each render doesn't re-query the panorama.
   const roadKey = roadEdgeIndices.join(',');
   const widthKey = props.roadWidths ? JSON.stringify(props.roadWidths) : '';
-  const start = useMemo(
+  const viewpoint = useMemo(
     () =>
       pickNearSideViewpoint(
         plot,
@@ -392,6 +412,11 @@ export function GoogleStreetViewAR(props: GoogleStreetViewARProps) {
       ),
     [plot, roadKey, widthKey],
   );
+  // The panorama effect depends on `start`: keep it while road data that keeps arriving underneath
+  // (basemap tiles, the BMA register) only nudges the query point, or the panorama the user is
+  // walking around in would be torn down and re-opened at the start.
+  const [start, setStart] = useState(viewpoint);
+  if (start !== viewpoint && !sameViewpoint(start, viewpoint)) setStart(viewpoint);
   const design = designs[selectedDesign];
 
   // --- DOM + render refs ------------------------------------------------------------------------
@@ -483,8 +508,12 @@ export function GoogleStreetViewAR(props: GoogleStreetViewARProps) {
       requestRender();
     });
     ro.observe(canvas);
+    // A GPU context lost under memory pressure (phones) comes back blank: three.js restores its state
+    // in its own listener, registered first; draw again right away instead of at the next POV change.
+    canvas.addEventListener('webglcontextrestored', requestRender);
     return () => {
       ro.disconnect();
+      canvas.removeEventListener('webglcontextrestored', requestRender);
       disposeGroup(anchor);
       renderer.dispose();
       three.current = null;
@@ -577,10 +606,10 @@ export function GoogleStreetViewAR(props: GoogleStreetViewARProps) {
 
     /**
      * Keeps the overlay locked while the user rotates / zooms (render in the same frame) and hides it
-     * while they walk to another panorama: hide on pano_changed, or on a repeated POV (a fly-through
-     * frame) soon after a click / key / move; show again, re-anchored at the new position, once
-     * panoramaSettled() says Google is showing the new panorama (measured sequence in
-     * streetViewMath.ts). Returns a cleanup function.
+     * while they walk to another panorama: hide on pano_changed, or on a fly-through frame (a repeated
+     * POV with no pointer down, isMoveStep()) soon after a click / key / move; show again,
+     * re-anchored at the new position, once panoramaSettled() says Google is showing the new
+     * panorama (measured sequence in streetViewMath.ts). Returns a cleanup function.
      */
     const trackPanoramaMoves = (P: GPanorama, el: HTMLElement, firstPano: string, out: GListener[]) => {
       const canvas = canvasRef.current;
@@ -589,7 +618,10 @@ export function GoogleStreetViewAR(props: GoogleStreetViewARProps) {
       let hiddenAt = 0;
       let lastStep = -Infinity; // last fly-through frame / scene step (a repeated, unchanged POV)
       let movedSinceHide = false; // a position_changed arrived since we hid
-      let intentAt = -Infinity; // last click on the photo / navigation key / panorama change
+      // Pending navigation intent: a click on the photo / navigation key / panorama change. Consumed
+      // when that move has settled or when the user starts dragging the view instead.
+      let intentAt = -Infinity;
+      const pressed = new Set<number>(); // pointers down on the panorama (dragging the view)
       let lastView: { h: number; p: number; f: number } | null = null;
       let timer = 0;
       // Animation frames rendered since lastStep, counted while hidden: during a GPU stall timers
@@ -638,6 +670,7 @@ export function GoogleStreetViewAR(props: GoogleStreetViewARProps) {
         if (settled) {
           syncPosition();
           settledPano = pano;
+          intentAt = -Infinity; // this move is over: a later repeated POV is the user, not a fly
           setHidden(false);
           requestRender();
         } else timer = window.setTimeout(settle, 50);
@@ -678,35 +711,59 @@ export function GoogleStreetViewAR(props: GoogleStreetViewARProps) {
           const last = lastView;
           const same = !!last && Math.abs(view.h - last.h) < 1e-6 && Math.abs(view.p - last.p) < 1e-6 && Math.abs(view.f - last.f) < 1e-3;
           lastView = view;
-          // Google re-emits an unchanged POV on every fly-through frame (it moves the camera, not the
-          // view direction). The end of a zoom animation does the same, hence the intent gate.
-          if (same && (hidden || performance.now() - intentAt < NAV_INTENT_MS)) beginTransition();
+          const now = performance.now();
+          if (isMoveStep({ same, dragging: pressed.size > 0, hidden, sinceIntent: now - intentAt })) beginTransition();
           requestRender();
         }),
         P.addListener('zoom_changed', requestRender),
       );
-      let down: { x: number; y: number; t: number } | null = null;
+      // The press that may become a click (click-to-go); null once it moved into a drag.
+      let down: { id: number; x: number; y: number; t: number } | null = null;
       const onDown = (e: PointerEvent) => {
-        down = { x: e.clientX, y: e.clientY, t: performance.now() };
+        pressed.add(e.pointerId);
+        down = pressed.size === 1 ? { id: e.pointerId, x: e.clientX, y: e.clientY, t: performance.now() } : null;
+      };
+      const onMove = (e: PointerEvent) => {
+        const d = down;
+        if (!d || d.id !== e.pointerId || isClick(e.clientX - d.x, e.clientY - d.y, 0)) return;
+        down = null; // a drag: the user is looking around, so no click-to-go is coming
+        intentAt = -Infinity;
       };
       const onUp = (e: PointerEvent) => {
+        pressed.delete(e.pointerId);
         const d = down;
+        if (!d || d.id !== e.pointerId) return;
         down = null;
-        if (!d || !(e.target instanceof HTMLCanvasElement)) return; // controls are DOM buttons
-        if (Math.hypot(e.clientX - d.x, e.clientY - d.y) < 8 && performance.now() - d.t < 800) intentAt = performance.now();
+        if (!(e.target instanceof HTMLCanvasElement)) return; // controls are DOM buttons
+        if (isClick(e.clientX - d.x, e.clientY - d.y, performance.now() - d.t)) intentAt = performance.now();
+      };
+      const onCancel = (e: PointerEvent) => {
+        pressed.delete(e.pointerId);
+        if (down?.id === e.pointerId) down = null;
+      };
+      const onBlur = () => {
+        pressed.clear(); // a release outside the window never reaches us
+        down = null;
       };
       const onKey = (e: KeyboardEvent) => {
         if (e.key === 'ArrowUp' || e.key === 'ArrowDown') intentAt = performance.now();
       };
+      // Releases are tracked on the window: a drag may end outside the panorama.
       el.addEventListener('pointerdown', onDown, true);
-      el.addEventListener('pointerup', onUp, true);
+      window.addEventListener('pointermove', onMove, true);
+      window.addEventListener('pointerup', onUp, true);
+      window.addEventListener('pointercancel', onCancel, true);
+      window.addEventListener('blur', onBlur);
       el.addEventListener('keydown', onKey, true);
       return () => {
         window.clearTimeout(timer);
         cancelAnimationFrame(raf);
         stopTiles();
         el.removeEventListener('pointerdown', onDown, true);
-        el.removeEventListener('pointerup', onUp, true);
+        window.removeEventListener('pointermove', onMove, true);
+        window.removeEventListener('pointerup', onUp, true);
+        window.removeEventListener('pointercancel', onCancel, true);
+        window.removeEventListener('blur', onBlur);
         el.removeEventListener('keydown', onKey, true);
         setHidden(false);
       };

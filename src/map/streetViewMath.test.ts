@@ -4,11 +4,14 @@ import { buildPlot } from '../geo/plot';
 import type { LngLat } from '../geo/local';
 import {
   BLIND_SETTLE_MS,
+  CLICK_MAX_MS,
+  CLICK_SLOP_PX,
   EARTH_RADIUS,
   FLY_SETTLE_MS,
   IMAGERY_SETTLE_MS,
   MAX_VFOV,
   MIN_VFOV,
+  NAV_INTENT_MS,
   NO_MOVE_SETTLE_MS,
   SETTLE_MIN_FRAMES,
   STREET_NEAR_OFFSET,
@@ -19,12 +22,15 @@ import {
   STREET_VIEW_MIN_VFOV,
   STREET_VIEW_MIN_ZOOM,
   TRANSITION_MAX_MS,
+  VIEWPOINT_REQUERY_M,
   alignmentShift,
   applyStreetViewPov,
   bearingDeg,
   distanceMeters,
   distanceToRings,
   frontageEdge,
+  isClick,
+  isMoveStep,
   latLngOffsetMeters,
   nearSideOffset,
   panoramaSettled,
@@ -33,6 +39,7 @@ import {
   pickNearSideViewpoint,
   pointSegmentDistance,
   povDirection,
+  sameViewpoint,
   streetViewEffectiveZoom,
   streetViewFocalPx,
   streetViewFov,
@@ -593,5 +600,71 @@ describe('panoramaSettled (when the overlay may return after a move)', () => {
     expect(panoramaSettled({ ...moved, tilesObservable: false, imagery: false, now: 1000 + BLIND_SETTLE_MS - 1, lastStep: 1000 })).toBe(false);
     expect(panoramaSettled({ ...moved, tilesObservable: false, imagery: false, now: 1000 + BLIND_SETTLE_MS, lastStep: 1000 })).toBe(true);
     expect(panoramaSettled({ ...moved, locationSynced: false, imagery: false, now: TRANSITION_MAX_MS, lastStep: TRANSITION_MAX_MS })).toBe(true);
+  });
+});
+
+describe('isClick (click-to-go vs looking around)', () => {
+  it('a press released in place, quickly, is a click', () => {
+    expect(CLICK_SLOP_PX).toBe(8);
+    expect(CLICK_MAX_MS).toBe(800);
+    expect(isClick(0, 0, 70)).toBe(true);
+    expect(isClick(5, -5, 300)).toBe(true); // 7.07 px of hand jitter
+  });
+  it('moving past the slop or holding too long is not', () => {
+    expect(isClick(8, 0, 70)).toBe(false);
+    expect(isClick(-300, 0, 70)).toBe(false); // a flick
+    expect(isClick(0, 0, 800)).toBe(false); // a long press
+  });
+});
+
+describe('isMoveStep (which repeated POVs are fly-through frames)', () => {
+  // Recorded on Chaloem Phrakiat R.9 (1440x900 / 960x600 desktop, 390x844 touch): every held-still
+  // pointer move of a drag re-emits pov_changed with an unchanged POV, exactly like a fly frame. The
+  // overlay hid for 2-5 s whenever such a drag came within 2.5 s of a step (or of a tap).
+  const ev = { same: true, dragging: false, hidden: false, sinceIntent: Infinity };
+
+  it('a repeated POV right after a click / arrow key / panorama change starts the move', () => {
+    expect(isMoveStep({ ...ev, sinceIntent: 300 })).toBe(true);
+    expect(isMoveStep({ ...ev, sinceIntent: NAV_INTENT_MS - 1 })).toBe(true);
+  });
+
+  it('every repeated POV keeps a move in progress hidden', () => {
+    expect(isMoveStep({ ...ev, hidden: true })).toBe(true);
+  });
+
+  it('never while a pointer is down: a drag holding still is the user looking around', () => {
+    expect(isMoveStep({ ...ev, dragging: true, sinceIntent: 300 })).toBe(false); // look around right after a step
+    expect(isMoveStep({ ...ev, dragging: true, hidden: true })).toBe(false); // looking around while hidden must not extend it
+  });
+
+  it('not without a pending intent (zoom-animation ends, drags long after any click, settled moves)', () => {
+    expect(isMoveStep(ev)).toBe(false); // intent consumed: intentAt = -Infinity, so sinceIntent = Infinity
+    expect(isMoveStep({ ...ev, sinceIntent: NAV_INTENT_MS })).toBe(false);
+  });
+
+  it('a changed view is never a step', () => {
+    expect(isMoveStep({ ...ev, same: false, hidden: true, sinceIntent: 10 })).toBe(false);
+  });
+});
+
+describe('sameViewpoint (when the viewer may re-query Street View)', () => {
+  const kx = mPerDegLat * Math.cos(BKK[1] * DEG);
+  const ll = (x: number, y: number): LngLat => [BKK[0] + x / kx, BKK[1] + y / mPerDegLat];
+  const plot = buildPlot([ll(-20, -15), ll(20, -15), ll(20, 15), ll(-20, 15)]);
+
+  it('a road width arriving later keeps the session (the near-side query moves at most 4 m)', () => {
+    expect(VIEWPOINT_REQUERY_M).toBe(5);
+    const unknown = pickNearSideViewpoint(plot, [2]); // 8 m default offset
+    for (const w of [6, 16, 24, 29.3, 40, 80]) expect(sameViewpoint(unknown, pickNearSideViewpoint(plot, [2], { 2: w }))).toBe(true);
+    // a fresh plot object for the same outline (a parent re-render)
+    expect(sameViewpoint(unknown, pickNearSideViewpoint(buildPlot(plot.ringLngLat), [2]))).toBe(true);
+  });
+
+  it('another frontage or another plot re-queries', () => {
+    const north = pickNearSideViewpoint(plot, [2]);
+    expect(sameViewpoint(north, pickNearSideViewpoint(plot, [1]))).toBe(false); // the east road
+    expect(sameViewpoint(north, pickNearSideViewpoint(plot, []))).toBe(false); // roads unknown yet: longest edge
+    const moved = buildPlot(plot.ringLngLat.map(([x, y]) => [x + 0.0002, y] as LngLat)); // ~22 m east
+    expect(sameViewpoint(north, pickNearSideViewpoint(moved, [2]))).toBe(false);
   });
 });
