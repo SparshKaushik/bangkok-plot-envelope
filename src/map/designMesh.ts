@@ -11,7 +11,9 @@
 // `userData.shared` so disposeGroup (meshes.ts) leaves them alive for the next rebuild.
 import * as THREE from 'three';
 import earcut from 'earcut';
-import { differenceD, EndType, FillRule, inflatePathsD, intersectD, JoinType, type PathsD } from 'clipper2-ts';
+import { differenceD, EndType, FillRule, inflatePathsD, intersectD, JoinType, unionD, type PathsD } from 'clipper2-ts';
+import { bridgeRingIndices } from '../engine/customDesign';
+import type { CustomBuildingSpec } from '../engine/customSpec';
 import type { Design, Floor, FloorUse } from '../engine/designs';
 import type { BuildingType } from '../engine/types';
 import { fromPath, pathsArea, toPath } from '../engine/envelope';
@@ -554,6 +556,14 @@ class Buf {
     this.idx.push(o, o + 1, o + 2, o, o + 2, o + 3);
   }
 
+  /** Triangle a-b-c (counter-clockwise seen from the front). */
+  tri(a: number[], b: number[], c: number[]) {
+    const o = this.pos.length / 3;
+    this.pos.push(...a, ...b, ...c);
+    this.uv.push(0, 0, 1, 0, 0.5, 1);
+    this.idx.push(o, o + 1, o + 2);
+  }
+
   /** Horizontal cap at height z (outer ring + holes), UVs in metres / `uvScale`. */
   cap(outer: XY[], holes: XY[][], z: number, uvScale = 1, uvOrigin: XY = [0, 0], uvAxis: XY = [1, 0]) {
     const flat: number[] = [];
@@ -616,6 +626,8 @@ interface TreeI {
   tint: number;
   palm: boolean;
   planter: number;
+  /** Canopy colour instead of the tint palette (custom landscapes: olive, maple, sculptural pines). */
+  color?: THREE.Color;
 }
 interface ShrubI {
   x: number;
@@ -623,6 +635,7 @@ interface ShrubI {
   z: number;
   s: number;
   tint: number;
+  color?: THREE.Color;
 }
 
 const MAX_TREES = 900;
@@ -1032,7 +1045,7 @@ function plantMeshes(group: THREE.Group, trees: TreeI[], shrubs: ShrubI[]) {
     const canopy = new THREE.InstancedMesh(g, MAT.canopy(), broad.length);
     broad.forEach((t, k) => {
       canopy.setMatrixAt(k, m.compose(P.set(t.x, t.y, t.z + 3.6 * t.s * t.h), spin(k), S.set(t.s * t.w, t.s * t.w, t.s * t.h)));
-      canopy.setColorAt(k, CANOPY_TINTS[t.tint % CANOPY_TINTS.length]);
+      canopy.setColorAt(k, t.color ?? CANOPY_TINTS[t.tint % CANOPY_TINTS.length]);
     });
     add(canopy);
   }
@@ -1045,7 +1058,7 @@ function plantMeshes(group: THREE.Group, trees: TreeI[], shrubs: ShrubI[]) {
     palms.forEach((t, k) => {
       const top = t.z + 2.6 * 2.3 * t.s * t.h;
       crown.setMatrixAt(k, m.compose(P.set(t.x, t.y, top - 0.15), spin(k * 3), S.set(t.s, t.s, t.s)));
-      crown.setColorAt(k, PALM_TINTS[t.tint % PALM_TINTS.length]);
+      crown.setColorAt(k, t.color ?? PALM_TINTS[t.tint % PALM_TINTS.length]);
     });
     add(crown);
   }
@@ -1065,7 +1078,7 @@ function plantMeshes(group: THREE.Group, trees: TreeI[], shrubs: ShrubI[]) {
     const sh = new THREE.InstancedMesh(g, MAT.shrub(), shrubs.length);
     shrubs.forEach((s, k) => {
       sh.setMatrixAt(k, m.compose(P.set(s.x, s.y, s.z + 0.4 * s.s), spin(k), S.set(s.s, s.s, s.s)));
-      sh.setColorAt(k, SHRUB_TINTS[s.tint % SHRUB_TINTS.length]);
+      sh.setColorAt(k, s.color ?? SHRUB_TINTS[s.tint % SHRUB_TINTS.length]);
     });
     add(sh);
   }
@@ -1513,8 +1526,20 @@ function shopAwnings(kit: Kit, ring: XY[], street: readonly XY[], z: number) {
   }
 }
 
+interface PortalLook {
+  frame: THREE.Material;
+  glow: THREE.Material;
+  /** Ground-floor glazing recess and slab band (m). */
+  recess: number;
+  band: number;
+  /** The lit lobby glass this far behind the outline. */
+  glowInset: number;
+  /** A lit soffit under the canopy blade. */
+  canopyGlow?: THREE.Material;
+}
+
 /** Hotel arrival: a double-height champagne portal with a lit soffit on the street side of the ground floor. */
-function arrivalPortal(kit: Kit, floors: Floor[]) {
+function arrivalPortal(kit: Kit, floors: Floor[], look?: PortalLook) {
   const ground = floors.find((f) => f.level === 1);
   const top = floors[floors.length - 1];
   if (!ground || !top) return;
@@ -1555,21 +1580,22 @@ function arrivalPortal(kit: Kit, floors: Floor[]) {
   const tt: XY = [(b[0] - a[0]) / L, (b[1] - a[1]) / L];
   const w = Math.min(16, 0.5 * L);
   const at = (s: number): XY => [a[0] + tt[0] * (L / 2 + s), a[1] + tt[1] * (L / 2 + s)];
-  const frame = kit.buf(MAT.crown('hotel'));
-  const zTop = ground.z1 - ARTIC.ground.band - 0.25;
+  const frame = kit.buf(look?.frame ?? MAT.crown('hotel'));
+  const zTop = ground.z1 - (look?.band ?? ARTIC.ground.band) - 0.25;
   const zLintel = zTop - 0.75;
-  const R = ARTIC.ground.recess;
+  const R = look?.recess ?? ARTIC.ground.recess;
   // champagne pylons and lintel framing a double-height entrance (their backs run into the lobby)
   for (const s of [-w / 2, w / 2 - 0.9]) edgeBox(frame, at(s), at(s + 0.9), n, 0.03, R + 0.4, 0, zTop);
   edgeBox(frame, at(-w / 2), at(w / 2), n, 0.03, R + 0.4, zLintel, zTop);
   // a slim canopy blade across the opening
   edgeBox(frame, at(-w / 2 + 0.9), at(w / 2 - 0.9), n, 0.03, R, 3.1, 3.24);
+  if (look?.canopyGlow) edgeBox(kit.buf(look.canopyGlow), at(-w / 2 + 0.9), at(w / 2 - 0.9), n, 0.03, R, 3.04, 3.1);
   // the lit lobby glass inside the frame, just in front of the recessed glazing
   const p = at(-w / 2 + 0.9);
   const q = at(w / 2 - 0.9);
-  const g0 = R - 0.02;
+  const g0 = look?.glowInset ?? R - 0.02;
   kit
-    .buf(MAT.glowWarm())
+    .buf(look?.glow ?? MAT.glowWarm())
     .quad([p[0] - n[0] * g0, p[1] - n[1] * g0, 0.05], [q[0] - n[0] * g0, q[1] - n[1] * g0, 0.05], [q[0] - n[0] * g0, q[1] - n[1] * g0, zLintel], [p[0] - n[0] * g0, p[1] - n[1] * g0, zLintel]);
 }
 
@@ -1582,7 +1608,8 @@ function siteRing(d: Design, plot?: XY[]): XY[] | null {
   return null;
 }
 
-function siteGround(group: THREE.Group, kit: Kit, d: Design, site: XY[] | null, ground: XY[][]) {
+/** The plot's fire road and planted ground: the engine's site rings, else derived from the plot and the ground floor. */
+function siteAreas(d: Design, site: XY[] | null, ground: XY[][]): { road: PathsD; planted: PathsD } {
   let road: PathsD = [];
   let planted: PathsD = [];
   if (d.site) {
@@ -1600,39 +1627,1841 @@ function siteGround(group: THREE.Group, kit: Kit, d: Design, site: XY[] | null, 
       planted = minus(open, band);
     }
   }
-  if (road.length) {
-    const rb = new Buf();
-    for (const p of polygons(road)) rb.cap(p.outer, p.holes, 0.18);
-    if (!rb.empty) {
-      const mesh = new THREE.Mesh(rb.geometry(), MAT.fireRoad());
-      mesh.renderOrder = 1;
-      group.add(mesh);
-      for (const p of polygons(road)) {
-        const line = new THREE.LineLoop(
-          new THREE.BufferGeometry().setFromPoints(p.outer.map((q) => new THREE.Vector3(q[0], q[1], 0.22))),
-          new THREE.LineBasicMaterial({ color: 0x64748b, transparent: true, opacity: 0.7 }),
-        );
-        group.add(line);
+  return { road, planted };
+}
+
+/** The paved fire road on the ground, with its outline. */
+function fireRoadMesh(group: THREE.Group, road: PathsD) {
+  if (!road.length) return;
+  const rb = new Buf();
+  for (const p of polygons(road)) rb.cap(p.outer, p.holes, 0.18);
+  if (rb.empty) return;
+  const mesh = new THREE.Mesh(rb.geometry(), MAT.fireRoad());
+  mesh.renderOrder = 1;
+  group.add(mesh);
+  for (const p of polygons(road)) {
+    const line = new THREE.LineLoop(
+      new THREE.BufferGeometry().setFromPoints(p.outer.map((q) => new THREE.Vector3(q[0], q[1], 0.22))),
+      new THREE.LineBasicMaterial({ color: 0x64748b, transparent: true, opacity: 0.7 }),
+    );
+    group.add(line);
+  }
+}
+
+/** Planted ground over a polygon set at height z; false when there is nothing to draw. */
+function lawnMesh(group: THREE.Group, ps: PathsD, z: number): boolean {
+  if (!ps.length) return false;
+  const pb = new Buf();
+  for (const p of polygons(ps)) pb.cap(p.outer, p.holes, z);
+  if (pb.empty) return false;
+  const mesh = new THREE.Mesh(pb.geometry(), MAT.planted());
+  mesh.renderOrder = 1;
+  group.add(mesh);
+  return true;
+}
+
+function siteGround(group: THREE.Group, kit: Kit, d: Design, site: XY[] | null, ground: XY[][]) {
+  const { road, planted } = siteAreas(d, site, ground);
+  fireRoadMesh(group, road);
+  if (lawnMesh(group, planted, 0.12)) {
+    // canopies (radius ≤ 2.4 m) stay clear of facades: trunks ≥ 2.6 m in from the building / fire road edge
+    scatterTrees(kit, inset(planted, 2.6), 0.12, { spacing: 6, max: 260, salt: 'site', palms: 0.18 });
+    scatterShrubs(kit, minus(inset(planted, 0.6), inset(planted, 1.4)), 0.14, 2.6, 420, 'site:edge', 1, true);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Custom designs (a builder's CustomBuildingSpec): cladding, balconies, fins, green walls, street level, the
+// mid-tower sky garden, the sky-bridge, crowns, roof amenities, and the podium sky-park and planted ground with
+// their landscape theme, water, sports and pavilions. The rules above still hold: everything on or inside the
+// legal outlines, roof items under the 1.45 m allowance, and no coplanar overlaps (flat finishes partition their
+// surface; raised items stand clear of what they sit on). Facade canvases are cached on the CPU (least recently
+// used out, keyed by every spec field they paint), but their textures and the spec-coloured materials belong to
+// the group (no `userData.shared`), so disposeGroup frees them with it.
+
+type Spec = CustomBuildingSpec;
+type FacadeSpec = Spec['facade'];
+
+const hexNum = (s: string, fallback = 0x9a9a9a): number => (/^#[0-9a-fA-F]{6}$/.test(s) ? parseInt(s.slice(1), 16) : fallback);
+const hexCss = (n: number) => `#${(n & 0xffffff).toString(16).padStart(6, '0')}`;
+const mixHex = (a: number, b: number, t: number) => new THREE.Color(a).lerp(new THREE.Color(b), t).getHex();
+/** A CSS colour at `k` of its brightness. */
+const shade = (css: string, k: number) => hexCss(mixHex(hexNum(css, 0x808080), 0x000000, 1 - k));
+
+/** Window glow per palette: lit-window colours, the lamp colour of bollards and soffits, and the facade glow strength. */
+const GLOWS: Record<FacadeSpec['glow'], { win: string[]; light: number; strength: number }> = {
+  'warm-amber': { win: ['#ffb565', '#ffc77e', '#ffd49a', '#f7a85a'], light: 0xffc27a, strength: 1.05 },
+  'sunset-gold': { win: ['#ffcd6b', '#ffb347', '#ffd98c', '#f2a03d'], light: 0xffc25a, strength: 1.1 },
+  'cool-office': { win: ['#d6ecff', '#bfe0ff', '#e6f3ff', '#a8d4f7'], light: 0xd2ebff, strength: 0.95 },
+  'crisp-white': { win: ['#f6f2ea', '#fffaf0', '#eef2f5', '#fbf5ea'], light: 0xfff4e2, strength: 1.0 },
+  'neon-accent': { win: ['#ff6ad5', '#6ae4ff', '#ffd36a', '#9d7bff'], light: 0xff8ad8, strength: 1.2 },
+};
+
+function archPath(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number) {
+  const r = w / 2;
+  ctx.beginPath();
+  ctx.moveTo(x, y + h);
+  ctx.lineTo(x, y + r);
+  ctx.arc(x + r, y + r, r, Math.PI, 0);
+  ctx.lineTo(x + w, y + h);
+  ctx.closePath();
+}
+
+/** An arched opening in all three layers (round head at the top of the storey band). */
+function archFill(p: Painter, x: number, y: number, w: number, h: number, color: string | CanvasGradient, rough: number, glow: string | CanvasGradient = '#000') {
+  archPath(p.c, x, y, w, h);
+  p.c.fillStyle = color;
+  p.c.fill();
+  const g = Math.round(rough * 255);
+  archPath(p.r, x, y, w, h);
+  p.r.fillStyle = `rgb(${g},${g},${g})`;
+  p.r.fill();
+  archPath(p.e, x, y, w, h);
+  p.e.fillStyle = glow;
+  p.e.fill();
+}
+
+/** Typical-floor facade for a cladding: `windowBays` bays per 12 m tile, four storeys a tile, lit in the glow palette. */
+function paintCladding(p: Painter, rand: () => number, rowH: number, f: FacadeSpec, glow: string[]) {
+  const bays = f.windowBays;
+  const bw = TEX / bays;
+  const prim = f.primaryHex;
+  const pick = (xs: string[]) => xs[Math.floor(rand() * xs.length)];
+  const pane = (x: number, y: number, w: number, h: number, share: number, dark: [string, string] = ['#2b3a49', '#1a232d']) => {
+    const lit = rand() < share;
+    const gl = pick(glow);
+    rect(p, x, y, w, h, lit ? vgrad(p.c, y, y + h, shade(gl, 0.55), shade(gl, 0.3)) : vgrad(p.c, y, y + h, dark[0], dark[1]), 0.1);
+    if (lit) {
+      p.e.fillStyle = vgrad(p.e, y, y + h, gl, shade(gl, 0.35));
+      p.e.fillRect(x, y, w, h);
+    }
+    return lit;
+  };
+  switch (f.cladding) {
+    case 'tropical-teak': {
+      // teak slat screens over golden-lit glazing
+      rect(p, 0, 0, TEX, TEX, '#6b4729', 0.78);
+      for (let row = 0; row < STOREYS; row++) {
+        const y0 = row * rowH;
+        for (let b = 0; b < bays; b++) {
+          const x = b * bw + 8;
+          const w = bw - 16;
+          const lit = pane(x, y0 + 8, w, rowH - 16, 0.55, ['#33302a', '#1f1c18']);
+          for (let lx = x + 3; lx < x + w - 4; lx += 12) rect(p, lx, y0 + 8, 5, rowH - 16, '#a3723f', 0.62, lit ? '#3a2208' : '#000');
+        }
+        rect(p, 0, y0 + rowH - 6, TEX, 6, prim, 0.7);
+      }
+      break;
+    }
+    case 'terracotta-breeze': {
+      // perforated breeze-block panels beside each window, sandstone bands at the floor lines
+      rect(p, 0, 0, TEX, TEX, '#b4643c', 0.86);
+      for (let row = 0; row < STOREYS; row++) {
+        const y0 = row * rowH;
+        const wy = y0 + 10;
+        const wh = rowH - 26;
+        for (let b = 0; b < bays; b++) {
+          const x0 = b * bw;
+          const wx = x0 + bw * 0.07;
+          const ww = bw * 0.46;
+          pane(wx, wy, ww, wh, 0.5);
+          rect(p, wx - 3, wy + wh, ww + 6, 4, '#e2cfa4', 0.6);
+          const px = wx + ww + bw * 0.06;
+          const pw = x0 + bw * 0.95 - px;
+          rect(p, px, wy, pw, wh, '#c98458', 0.9);
+          const through = rand() < 0.45 ? shade(pick(glow), 0.4) : '#000';
+          for (let yy = wy + 4; yy + 6 < wy + wh; yy += 10) for (let xx = px + 4; xx + 6 < px + pw; xx += 10) rect(p, xx, yy, 6, 6, '#3a2418', 0.95, through);
+        }
+        rect(p, 0, y0 + rowH - 14, TEX, 14, '#dcc69c', 0.72);
+        rect(p, 0, y0 + rowH - 15, TEX, 1, '#9c7e56', 0.8);
+      }
+      break;
+    }
+    case 'raw-concrete': {
+      // board-formed concrete: board lines, tie-holes, deep-set windows and shadow reveals
+      rect(p, 0, 0, TEX, TEX, '#8b8e93', 0.92);
+      for (let y = 0; y < TEX; y += 9) {
+        const g = 128 + Math.floor(rand() * 22);
+        rect(p, 0, y, TEX, 8, `rgb(${g},${g + 2},${g + 6})`, 0.93);
+        rect(p, 0, y + 8, TEX, 1, '#6b6e73', 0.95);
+      }
+      for (let row = 0; row < STOREYS; row++) {
+        const y0 = row * rowH;
+        for (let b = 0; b < bays; b++) {
+          const x = b * bw + bw * 0.16;
+          const w = bw * 0.68;
+          const wy = y0 + 12;
+          const wh = rowH - 30;
+          rect(p, x - 5, wy - 5, w + 10, wh + 10, '#4a4d52', 0.9);
+          pane(x, wy, w, wh, 0.45, ['#28303a', '#161b21']);
+          rect(p, x + w * 0.5 - 1, wy, 3, wh, '#2b2e33', 0.5);
+          for (const tx of [b * bw + bw * 0.07, b * bw + bw * 0.93]) for (let ty = y0 + 14; ty < y0 + rowH - 16; ty += 22) rect(p, tx - 2, ty, 4, 4, '#3f4246', 0.95);
+        }
+        rect(p, 0, y0 + rowH - 7, TEX, 5, '#45484d', 0.95);
+      }
+      for (let b = 0; b <= bays; b++) rect(p, b * bw - 2, 0, 4, TEX, '#55585d', 0.95);
+      break;
+    }
+    case 'curtain-glass': {
+      // reflective blue-silver glazing, lit office floors, dark spandrels, metallic mullions
+      rect(p, 0, 0, TEX, TEX, vgrad(p.c, 0, TEX, '#7390ad', '#1b2a40'), 0.06);
+      p.c.fillStyle = 'rgba(225,238,255,0.10)';
+      for (let i = 0; i < 5; i++) {
+        const x = rand() * TEX * 1.4;
+        p.c.beginPath();
+        p.c.moveTo(x, 0);
+        p.c.lineTo(x + 60, 0);
+        p.c.lineTo(x - 80, TEX);
+        p.c.lineTo(x - 140, TEX);
+        p.c.closePath();
+        p.c.fill();
+      }
+      for (let row = 0; row < STOREYS; row++) {
+        const y0 = row * rowH;
+        for (let b = 0; b < bays * 2; b++) {
+          if (rand() > 0.45) continue;
+          const gl = pick(glow);
+          p.e.fillStyle = vgrad(p.e, y0 + 6, y0 + rowH - 22, shade(gl, 0.8), shade(gl, 0.25));
+          p.e.fillRect((b * bw) / 2 + 3, y0 + 6, bw / 2 - 6, rowH - 28);
+        }
+        rect(p, 0, y0 + rowH - 20, TEX, 20, vgrad(p.c, y0 + rowH - 20, y0 + rowH, '#2b3543', '#1d242e'), 0.35);
+        rect(p, 0, y0 + rowH - 21, TEX, 2, '#c9d4de', 0.25);
+      }
+      for (let b = 0; b <= bays * 2; b++) rect(p, (b * bw) / 2 - 2, 0, 4, TEX, '#c3ced8', 0.22);
+      break;
+    }
+    case 'neo-arches': {
+      // limestone with recessed arched windows, keystones and cornices
+      rect(p, 0, 0, TEX, TEX, '#d6c9ae', 0.82);
+      for (let row = 0; row < STOREYS; row++) {
+        const y0 = row * rowH;
+        for (let b = 0; b < bays; b++) {
+          const w = bw * 0.5;
+          const x = b * bw + (bw - w) / 2;
+          const wy = y0 + 14;
+          const wh = rowH - 34;
+          archFill(p, x - 5, wy - 5, w + 10, wh + 9, '#8c7c60', 0.8);
+          const lit = rand() < 0.5;
+          const gl = pick(glow);
+          archFill(
+            p,
+            x,
+            wy,
+            w,
+            wh,
+            lit ? vgrad(p.c, wy, wy + wh, shade(gl, 0.55), shade(gl, 0.3)) : vgrad(p.c, wy, wy + wh, '#2b3440', '#1a2028'),
+            0.12,
+            lit ? vgrad(p.e, wy, wy + wh, gl, shade(gl, 0.35)) : '#000',
+          );
+          rect(p, x + w / 2 - 1, wy + w / 2, 3, wh - w / 2, '#5a4f3e', 0.5);
+          rect(p, x + w / 2 - 5, wy - 9, 10, 9, f.accentHex, 0.5);
+          rect(p, x - 6, wy + wh, w + 12, 5, '#efe6d2', 0.6);
+        }
+        rect(p, 0, y0 + rowH - 16, TEX, 6, '#efe7d6', 0.6);
+        rect(p, 0, y0 + rowH - 10, TEX, 10, '#c4b596', 0.78);
+      }
+      break;
+    }
+    default: {
+      // biophilic-green: warm stone, windows over a planted strip at every sill
+      rect(p, 0, 0, TEX, TEX, '#c7ab86', 0.84);
+      for (let row = 0; row < STOREYS; row++) {
+        const y0 = row * rowH;
+        const wh = rowH * 0.62;
+        for (let b = 0; b < bays; b++) {
+          const x = b * bw + 10;
+          const w = bw - 20;
+          pane(x, y0 + 8, w, wh, 0.5);
+          rect(p, x + w * 0.5 - 1, y0 + 8, 3, wh, '#4a3b2a', 0.5);
+        }
+        const gy = y0 + 10 + wh;
+        const gh = rowH - (gy - y0) - 7;
+        rect(p, 0, gy, TEX, gh, '#355f2f', 0.95);
+        for (let i = 0; i < 170; i++)
+          rect(p, rand() * TEX, gy + rand() * Math.max(1, gh - 4), 4 + rand() * 7, 3 + rand() * 5, pick(['#4f8a3e', '#2f5d2c', '#6aa14a', '#3d7a3a', '#b8326f', '#d97a2b']), 0.95);
+        rect(p, 0, y0 + rowH - 6, TEX, 6, prim, 0.7);
       }
     }
   }
-  if (planted.length) {
-    const pb = new Buf();
-    for (const p of polygons(planted)) pb.cap(p.outer, p.holes, 0.12);
-    if (!pb.empty) {
-      const mesh = new THREE.Mesh(pb.geometry(), MAT.planted());
-      mesh.renderOrder = 1;
-      group.add(mesh);
-      // canopies (radius ≤ 2.4 m) stay clear of facades: trunks ≥ 2.6 m in from the building / fire road edge
-      scatterTrees(kit, inset(planted, 2.6), 0.12, { spacing: 6, max: 260, salt: 'site', palms: 0.18 });
-      scatterShrubs(kit, minus(inset(planted, 0.6), inset(planted, 1.4)), 0.14, 2.6, 420, 'site:edge', 1, true);
+}
+
+/** Ground-floor lobby glazing (one storey a tile): tall lit panes, mullions in the accent (glass lobby: silver), transom. */
+function paintLobby(p: Painter, rand: () => number, glow: string[], f: FacadeSpec) {
+  rect(p, 0, 0, TEX, TEX, '#3c3a36', 0.6);
+  const glassy = f.streetLevel === 'glass-lobby';
+  const panes = glassy ? 6 : 4;
+  const pw = TEX / panes;
+  const top = TEX * 0.08;
+  const bottom = TEX - 12;
+  const mull = glassy ? '#c9d4de' : f.accentHex;
+  for (let i = 0; i < panes; i++) {
+    const x = i * pw + 4;
+    const w = pw - 8;
+    const gl = glow[Math.floor(rand() * glow.length)];
+    rect(p, x, top, w, bottom - top, vgrad(p.c, top, bottom, shade(gl, 0.5), shade(gl, 0.22)), 0.08);
+    p.e.fillStyle = vgrad(p.e, top, bottom, gl, shade(gl, 0.35));
+    p.e.fillRect(x, top, w, bottom - top);
+    if (rand() < 0.55) rect(p, x + w * 0.2, bottom - 64, w * 0.6, 40, '#5a4530', 0.6, shade(gl, 0.55));
+  }
+  for (let i = 0; i <= panes; i++) rect(p, i * pw - 3, top, 6, bottom - top, mull, 0.3);
+  rect(p, 0, top - 6, TEX, 8, '#2e2c29', 0.5);
+  rect(p, 0, top + (bottom - top) * 0.62, TEX, 4, mull, 0.3);
+  rect(p, 0, TEX - 12, TEX, 12, '#55504a', 0.8);
+}
+
+/** Podium parking: a screen in the cladding's material (slats, breeze blocks, louvres, frit, arcades or greenery). */
+function paintScreen(p: Painter, rand: () => number, rowH: number, f: FacadeSpec) {
+  rect(p, 0, 0, TEX, TEX, '#15181c', 0.9);
+  for (let row = 0; row < STOREYS; row++) {
+    const y0 = row * rowH;
+    const ys = y0 + 6;
+    const h = rowH - 14;
+    switch (f.cladding) {
+      case 'tropical-teak':
+        for (let x = 2; x < TEX; x += 10) rect(p, x, ys, 6, h, '#7a5130', 0.7);
+        break;
+      case 'terracotta-breeze':
+        rect(p, 0, ys, TEX, h, '#a85a36', 0.9);
+        for (let yy = ys + 3; yy + 7 < ys + h; yy += 12) for (let xx = 3; xx + 7 < TEX; xx += 12) rect(p, xx, yy, 7, 7, '#1c1410', 0.95, rand() < 0.06 ? '#3a2208' : '#000');
+        break;
+      case 'raw-concrete':
+        for (let yy = ys; yy < ys + h; yy += 12) rect(p, 0, yy, TEX, 7, '#7d8085', 0.9);
+        break;
+      case 'curtain-glass':
+        rect(p, 0, ys, TEX, h, vgrad(p.c, ys, ys + h, '#4a5d75', '#26313f'), 0.15);
+        for (let yy = ys + 4; yy < ys + h; yy += 8) rect(p, 0, yy, TEX, 2, '#8796a8', 0.3);
+        break;
+      case 'neo-arches': {
+        rect(p, 0, ys - 6, TEX, h + 12, '#cbbfa6', 0.8);
+        const n = f.windowBays * 2;
+        const w = TEX / n;
+        for (let i = 0; i < n; i++) archFill(p, i * w + w * 0.18, ys + 4, w * 0.64, h - 6, '#1b1d20', 0.9);
+        break;
+      }
+      default:
+        for (let i = 0; i < 260; i++)
+          rect(p, rand() * TEX, ys + rand() * (h - 4), 5 + rand() * 8, 4 + rand() * 6, ['#2f5d2c', '#4f8a3e', '#3d6b35', '#6aa14a'][Math.floor(rand() * 4)], 0.95);
+    }
+    rect(p, 0, y0 + rowH - 8, TEX, 8, f.primaryHex, 0.7);
+  }
+}
+
+/** Painted custom facade canvases (albedo, roughness, emissive), shared between builds, least recently used out. */
+interface FacadeCanvases {
+  c: HTMLCanvasElement;
+  r: HTMLCanvasElement;
+  e: HTMLCanvasElement;
+}
+const customCanvases = new Map<string, FacadeCanvases>();
+const CUSTOM_CANVAS_MAX = 24;
+
+function facadeCanvases(key: string, storeys: number, paint: (p: Painter, rand: () => number, rowH: number) => void): FacadeCanvases {
+  const hit = customCanvases.get(key);
+  if (hit) {
+    customCanvases.delete(key);
+    customCanvases.set(key, hit);
+    return hit;
+  }
+  const layer = () => {
+    const cv = document.createElement('canvas');
+    cv.width = cv.height = TEX;
+    return cv;
+  };
+  const set: FacadeCanvases = { c: layer(), r: layer(), e: layer() };
+  paint({ c: set.c.getContext('2d')!, r: set.r.getContext('2d')!, e: set.e.getContext('2d')! }, rng(hashStr(key)), TEX / storeys);
+  customCanvases.set(key, set);
+  while (customCanvases.size > CUSTOM_CANVAS_MAX) customCanvases.delete(customCanvases.keys().next().value!);
+  return set;
+}
+
+/** Fin finishes: colour (null: the slab colour), roughness, metalness and fin width. */
+const FIN_LOOK: Record<FacadeSpec['finFinish'], { color: number | null; rough: number; metal: number; w: number }> = {
+  slab: { color: null, rough: 0.72, metal: 0.05, w: 0.2 },
+  bronze: { color: 0x8d6b43, rough: 0.35, metal: 0.75, w: 0.12 },
+  gold: { color: 0xc9a54a, rough: 0.3, metal: 0.85, w: 0.12 },
+  aluminium: { color: 0xc6d1db, rough: 0.28, metal: 0.65, w: 0.1 },
+  'dark-steel': { color: 0x30353b, rough: 0.4, metal: 0.6, w: 0.12 },
+  teak: { color: 0x8a5a32, rough: 0.7, metal: 0.02, w: 0.16 },
+  terracotta: { color: 0xb0613d, rough: 0.85, metal: 0.02, w: 0.18 },
+};
+
+/** Balconies: glazing recess behind the slab edge, a glass balustrade at the edge, and how far in the fins start. */
+const BALCONY: Record<FacadeSpec['balcony'], { recess: number; glass: boolean; finSetback: number }> = {
+  deep: { recess: 1.15, glass: true, finSetback: 0.18 },
+  staggered: { recess: 1.15, glass: true, finSetback: 0.18 },
+  juliet: { recess: 0.35, glass: false, finSetback: 0.02 },
+  'brise-soleil': { recess: 0.6, glass: false, finSetback: 0.02 },
+  none: { recess: 0.28, glass: false, finSetback: 0.02 },
+};
+
+/** Slab-edge band per cladding (curtain wall: a deep spandrel; arches: a cornice). */
+const CLAD_BAND: Record<FacadeSpec['cladding'], number> = {
+  'tropical-teak': 0.3,
+  'terracotta-breeze': 0.34,
+  'raw-concrete': 0.36,
+  'curtain-glass': 0.5,
+  'neo-arches': 0.42,
+  'biophilic-green': 0.3,
+};
+
+/** This group's materials, coloured by the spec: one per key per build, never shared, so disposeGroup frees them. */
+class Look {
+  readonly spec: Spec;
+  readonly glow: (typeof GLOWS)[keyof typeof GLOWS];
+  private readonly mats = new Map<string, THREE.Material>();
+
+  constructor(spec: Spec) {
+    this.spec = spec;
+    this.glow = GLOWS[spec.facade.glow] ?? GLOWS['warm-amber'];
+  }
+
+  mat<T extends THREE.Material>(key: string, make: () => T): T {
+    let m = this.mats.get(key) as T | undefined;
+    if (!m) this.mats.set(key, (m = make()));
+    return m;
+  }
+
+  std(key: string, color: number, roughness = 0.8, extra: THREE.MeshStandardMaterialParameters = {}) {
+    return this.mat(key, () => new THREE.MeshStandardMaterial({ color, roughness, metalness: 0.05, side: THREE.DoubleSide, ...extra }));
+  }
+
+  facade(kind: 'main' | 'lobby' | 'parking'): THREE.MeshStandardMaterial {
+    const f = this.spec.facade;
+    return this.mat(`facade:${kind}`, () => {
+      const key =
+        kind === 'main'
+          ? `main|${f.cladding}|${f.windowBays}|${f.glow}|${f.primaryHex}|${f.accentHex}`
+          : kind === 'lobby'
+            ? `lobby|${f.streetLevel}|${f.glow}|${f.accentHex}`
+            : `screen|${f.cladding}|${f.windowBays}|${f.primaryHex}`;
+      const cv = facadeCanvases(key, kind === 'lobby' ? 1 : STOREYS, (p, rand, rowH) =>
+        kind === 'main' ? paintCladding(p, rand, rowH, f, this.glow.win) : kind === 'lobby' ? paintLobby(p, rand, this.glow.win, f) : paintScreen(p, rand, rowH, f),
+      );
+      const tex = (c: HTMLCanvasElement, srgb: boolean) => {
+        const t = new THREE.CanvasTexture(c);
+        t.wrapS = t.wrapT = THREE.RepeatWrapping;
+        t.anisotropy = 8;
+        if (srgb) t.colorSpace = THREE.SRGBColorSpace;
+        return t;
+      };
+      const glass = f.cladding === 'curtain-glass' && kind === 'main';
+      return new THREE.MeshStandardMaterial({
+        map: tex(cv.c, true),
+        roughnessMap: tex(cv.r, false),
+        emissiveMap: tex(cv.e, true),
+        color: 0xffffff,
+        emissive: 0xffffff,
+        emissiveIntensity: (kind === 'parking' ? 0.55 : kind === 'lobby' ? 1.15 : 1) * this.glow.strength,
+        metalness: glass ? 0.38 : kind === 'lobby' ? 0.15 : 0.08,
+        roughness: 1,
+        side: THREE.DoubleSide,
+      });
+    });
+  }
+
+  get slab() {
+    return this.std('slab', hexNum(this.spec.facade.primaryHex, 0xc9bda8), 0.72);
+  }
+  get accent() {
+    return this.std('accent', hexNum(this.spec.facade.accentHex, 0x8d6b43), 0.45, { metalness: 0.35 });
+  }
+  get stone() {
+    return this.std('stone', mixHex(hexNum(this.spec.facade.primaryHex, 0xc9bda8), 0xf2eadc, 0.45), 0.8);
+  }
+  get crownFrame() {
+    return this.std('crown', hexNum(this.spec.crown.accentHex, 0xe2be7b), 0.35, { metalness: 0.55 });
+  }
+  get crownGlow() {
+    const c = hexNum(this.spec.crown.glowHex, 0xffd384);
+    return this.std('crown-glow', c, 0.4, { emissive: c, emissiveIntensity: 1.15 });
+  }
+  /** Lamps: bollards, soffits, the lobby behind the arrival portal. */
+  get light() {
+    return this.std('light', this.glow.light, 0.5, { emissive: this.glow.light, emissiveIntensity: 1.25 });
+  }
+  get awning() {
+    const c = hexNum(this.spec.facade.awningHex, 0xb85d3b);
+    return this.std('awning', c, 0.8, { emissive: c, emissiveIntensity: 0.12 });
+  }
+  get bridgeGlass() {
+    return this.std('bridge-glass', 0x5d7f99, 0.12, { metalness: 0.6, emissive: hexNum(this.spec.crown.glowHex, 0xffd384), emissiveIntensity: 0.32 });
+  }
+}
+
+/** Generic landscape finishes (a fixed set: cached and shared like the other deck textures). */
+const gravelTexture = () =>
+  canvasTexture('gravel', 256, (c, s) => {
+    const rand = rng(23);
+    c.fillStyle = '#c9c4b8';
+    c.fillRect(0, 0, s, s);
+    for (let i = 0; i < 1400; i++) {
+      const k = 0.85 + rand() * 0.25;
+      c.fillStyle = `rgb(${Math.round(196 * k)},${Math.round(191 * k)},${Math.round(180 * k)})`;
+      c.fillRect(rand() * s, rand() * s, 2, 2);
+    }
+    // raked lines
+    c.fillStyle = 'rgba(90,86,78,0.35)';
+    for (let y = 4; y < s; y += 10) c.fillRect(0, y, s, 2);
+  });
+const slateTexture = () =>
+  canvasTexture('slate', 256, (c, s) => {
+    const rand = rng(31);
+    c.fillStyle = '#2f3338';
+    c.fillRect(0, 0, s, s);
+    const n = 4;
+    const w = s / n;
+    for (let i = 0; i < n; i++)
+      for (let j = 0; j < n * 2; j++) {
+        const k = 0.85 + rand() * 0.3;
+        c.fillStyle = `rgb(${Math.round(78 * k)},${Math.round(84 * k)},${Math.round(92 * k)})`;
+        c.fillRect(i * w + ((j % 2) * w) / 2 + 1.5, (j * w) / 2 + 1.5, w - 3, w / 2 - 3);
+      }
+  });
+const sandstoneTexture = () =>
+  canvasTexture('sandstone', 256, (c, s) => {
+    const rand = rng(37);
+    c.fillStyle = '#9c8463';
+    c.fillRect(0, 0, s, s);
+    const n = 6;
+    const w = s / n;
+    for (let i = 0; i < n; i++)
+      for (let j = 0; j < n; j++) {
+        const k = 0.88 + rand() * 0.2;
+        c.fillStyle = `rgb(${Math.round(222 * k)},${Math.round(196 * k)},${Math.round(156 * k)})`;
+        c.fillRect(i * w + 1.5, j * w + 1.5, w - 3, w - 3);
+      }
+  });
+const flatMat = (key: string, map: () => THREE.CanvasTexture, factor: number) =>
+  shared(
+    key,
+    () =>
+      new THREE.MeshStandardMaterial({
+        map: map(),
+        roughness: 0.9,
+        metalness: 0.02,
+        polygonOffset: true,
+        polygonOffsetFactor: factor,
+        polygonOffsetUnits: factor,
+        side: THREE.DoubleSide,
+      }),
+  );
+/** Landscape textures tile every 4 m. */
+const LAND_UV = 4;
+const LAND = {
+  gravel: (factor = -1) => flatMat(`gravel:${factor}`, gravelTexture, factor),
+  slate: (factor = -1) => flatMat(`slate:${factor}`, slateTexture, factor),
+  sandstone: (factor = -1) => flatMat(`sandstone:${factor}`, sandstoneTexture, factor),
+  track: () => plain('track', 0xb5553a, 0.9, { polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }),
+  lane: () => plain('lane', 0xf2efe8, 0.7, { polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }),
+  court: (k: 'pickle' | 'hoop') =>
+    plain(`court:${k}`, k === 'pickle' ? 0x2f6f9f : 0xb4633a, 0.75, { polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }),
+  surround: () => plain('court-surround', 0x2f6a4a, 0.85, { polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }),
+  net: () => plain('net', 0x1f2933, 0.9),
+  stoneDark: () => plain('stone-dark', 0x4b4f52, 0.85),
+  rock: () => plain('rock', 0x5b5d58, 0.95, { flatShading: true }),
+  pond: () =>
+    plain('koi', 0x1f8f86, 0.08, { emissive: 0x0c6f6a, emissiveIntensity: 0.6, metalness: 0.15, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }),
+  jet: () => plain('jet', 0xd8f6ff, 0.2, { emissive: 0x9fe8ff, emissiveIntensity: 1.2, transparent: true, opacity: 0.85 }),
+  white: () => plain('white', 0xf3f1ec, 0.6),
+  orange: () => plain('hoop', 0xe0662a, 0.5, { metalness: 0.4 }),
+};
+
+const OLIVE = [0x7d8f6a, 0x8a9a75, 0x6f7f5e].map((h) => new THREE.Color(h));
+const SCULPTED = [0x1f3a2a, 0x2b3d26, 0x5a1f24, 0x22332a].map((h) => new THREE.Color(h));
+const LAVENDER = [0x7b6aa8, 0x6d7f5a, 0x8a9a75, 0x9b86c4].map((h) => new THREE.Color(h));
+const MOSS = [0x24402c, 0x2e4a2a, 0x1f3a26].map((h) => new THREE.Color(h));
+
+interface TreeStyle {
+  palms: number;
+  sMin: number;
+  sMax: number;
+  hMin: number;
+  hMax: number;
+  colors?: THREE.Color[];
+  planter?: boolean;
+  /** No tree top above this height (absolute z): taller trees are drawn shorter, or left out. */
+  ceil?: number;
+}
+
+/**
+ * Height of a tree's top above its base, as `plantMeshes` draws it: a broadleaf canopy (radius 1.7, ×1.2 tall)
+ * centred 3.6·s·h up; a palm trunk 2.6·2.3·s·h tall under a frond cone 1·s tall, dropped 0.15.
+ */
+const treeTop = (s: number, h: number, palm: boolean) => (palm ? 5.98 * s * h + Math.max(0, 0.5 * s - 0.15) : 5.64 * s * h);
+
+/** `t` cut shorter to keep its top under `ceil` (under a soffit, or near the top roof), or null if it would be squat. */
+function underCeil(t: TreeI, ceil: number): TreeI | null {
+  if (t.z + treeTop(t.s, t.h, t.palm) <= ceil) return t;
+  // the top is linear in h
+  const h = (ceil - t.z - treeTop(t.s, 0, t.palm)) / (treeTop(t.s, 1, t.palm) - treeTop(t.s, 0, t.palm));
+  return h >= 0.6 ? { ...t, h } : null;
+}
+
+/** Trees on a grid of stable cells over `region` (see scatterTrees), sized and coloured by `st`. */
+function themedTrees(kit: Kit, region: PathsD, z: number, spacing: number, max: number, salt: string, st: TreeStyle) {
+  const polys = polygons(region);
+  if (!polys.length) return;
+  const { sp, cells } = gridCells(polys, spacing, pathsArea(region), max);
+  const base = z + (st.planter ? 0.45 : 0);
+  for (const [i, j] of cells) {
+    if (kit.trees.length >= MAX_TREES) return;
+    const r = rng(hashStr(`${salt}:${i}:${j}`));
+    if (r() < 0.16) continue;
+    const p: XY = [i * sp + (r() - 0.5) * sp * 0.62, j * sp + (r() - 0.5) * sp * 0.62];
+    if (!inside(p, polys)) continue;
+    const s = st.sMin + r() * (st.sMax - st.sMin);
+    const t = underCeil(
+      {
+        x: p[0],
+        y: p[1],
+        z: base,
+        s,
+        h: st.hMin + r() * (st.hMax - st.hMin),
+        w: Math.min(0.8 + r() * 0.42, 1.4 / s),
+        tint: Math.floor(r() * 15),
+        palm: r() < st.palms,
+        planter: st.planter ? 1.2 + r() * 0.35 : 0,
+        color: st.colors ? st.colors[Math.floor(r() * st.colors.length)] : undefined,
+      },
+      st.ceil ?? Infinity,
+    );
+    if (t) kit.trees.push(t);
+  }
+}
+
+/** Shrubs on stable cells; `flowering` share in bougainvillea / ixora tints, the rest green or in `colors`. */
+function themedShrubs(kit: Kit, region: PathsD, z: number, spacing: number, max: number, salt: string, flowering: number, colors?: THREE.Color[], thin = false) {
+  const polys = polygons(region);
+  if (!polys.length) return;
+  const { sp, cells } = gridCells(polys, spacing, pathsArea(region), max, thin);
+  for (const [i, j] of cells) {
+    if (kit.shrubs.length >= MAX_SHRUBS) return;
+    const r = rng(hashStr(`${salt}:${i}:${j}`));
+    const p: XY = [i * sp + (r() - 0.5) * sp * 0.7, j * sp + (r() - 0.5) * sp * 0.7];
+    if (!inside(p, polys)) continue;
+    const f = r();
+    kit.shrubs.push({
+      x: p[0],
+      y: p[1],
+      z,
+      s: 0.55 + r() * 0.45,
+      tint: f < flowering * 0.7 ? 5 : f < flowering ? 6 : Math.floor(r() * 5),
+      color: colors && f >= flowering ? colors[Math.floor(r() * colors.length)] : undefined,
+    });
+  }
+}
+
+/** Landscape theme: tree style, flowering share and shrub colours for the planted ground and the decks. */
+function themeTrees(theme: Spec['openArea']['landscape']): { tree: TreeStyle; flowering: number; shrubColors?: THREE.Color[]; spacing: number } {
+  switch (theme) {
+    case 'zen-courtyard':
+      return { tree: { palms: 0, sMin: 0.7, sMax: 0.92, hMin: 0.85, hMax: 1.05, colors: SCULPTED }, flowering: 0, shrubColors: MOSS, spacing: 9 };
+    case 'mediterranean':
+      return { tree: { palms: 0, sMin: 0.66, sMax: 0.86, hMin: 0.8, hMax: 1.0, colors: OLIVE }, flowering: 0.05, shrubColors: LAVENDER, spacing: 7 };
+    case 'urban-plaza':
+      return { tree: { palms: 0, sMin: 0.9, sMax: 1.05, hMin: 1.0, hMax: 1.2 }, flowering: 0.08, spacing: 7 };
+    default:
+      return { tree: { palms: 0.45, sMin: 0.8, sMax: 1.2, hMin: 0.9, hMax: 1.35 }, flowering: 0.35, spacing: 6 };
+  }
+}
+
+const circle = (c: XY, r: number, n = 24): XY[] => Array.from({ length: n }, (_, k) => [c[0] + r * Math.cos((2 * Math.PI * k) / n), c[1] + r * Math.sin((2 * Math.PI * k) / n)] as XY);
+const disc = (c: XY, r: number, n = 24): PathsD => [toPath(circle(c, r, n))];
+const P3 = (q: XY, z: number) => [q[0], q[1], z];
+
+/** A landscaped surface: the podium sky-park, a courtyard deck or the planted ground beyond the fire road. */
+interface Area {
+  kind: 'ground' | 'deck';
+  region: PathsD;
+  z: number;
+  /** Where features may still go. */
+  free: PathsD;
+  /** Flat finishes laid by features: cut from the area's own surface so nothing is coplanar. */
+  claims: PathsD;
+  /** Feature footprints with their clearance: no trees there. */
+  busy: PathsD;
+  fr: Frame;
+  salt: string;
+  /** No tree top above this height: the soffit over a deck, or the roof envelope near the top. */
+  ceil: number;
+}
+
+function areaOf(kind: Area['kind'], region: PathsD, z: number, margin: number, salt: string, ceil = Infinity): Area | null {
+  const polys = polygons(region);
+  if (!polys.length) return null;
+  const largest = [...polys].sort((a, b) => Math.abs(signedArea(b.outer)) - Math.abs(signedArea(a.outer)))[0];
+  return { kind, region, z, free: inset(region, margin), claims: [], busy: [], fr: frameOf(largest.outer), salt, ceil };
+}
+
+/** Reserve `ring` (+ `gap`) in an area: no more features or trees there, and (surface) no area finish under it. */
+function claim(a: Area, ring: XY[], gap: number, surface = true) {
+  a.free = minus(a.free, grow(ring, gap));
+  a.busy.push(...grow(ring, gap + 1.5));
+  if (surface) a.claims.push(toPath(ring));
+}
+
+/**
+ * The first l × w rectangle (frame axes) inside `allowed`, best `score` first. Unlike `place` it tries every
+ * candidate of a finer grid, cheaply ruling out most by their corners, so a site ring with the building in its
+ * middle still finds its corners.
+ */
+function placeIn(allowed: PathsD, f: Frame, l: number, w: number, score: (x: number, y: number) => number): Placed | null {
+  if (!allowed.length) return null;
+  const polys = polygons(allowed);
+  let x0 = Infinity;
+  let x1 = -Infinity;
+  let y0 = Infinity;
+  let y1 = -Infinity;
+  for (const p of allowed)
+    for (const q of p) {
+      const [x, y] = toFrame(f, [q.x, q.y]);
+      x0 = Math.min(x0, x);
+      x1 = Math.max(x1, x);
+      y0 = Math.min(y0, y);
+      y1 = Math.max(y1, y);
+    }
+  const ax = x0 + l / 2;
+  const bx = x1 - l / 2;
+  const ay = y0 + w / 2;
+  const by = y1 - w / 2;
+  if (bx < ax || by < ay) return null;
+  const step = Math.max(1.5, Math.min(l, w) / 3);
+  const nx = Math.min(48, Math.max(2, Math.ceil((bx - ax) / step)));
+  const ny = Math.min(48, Math.max(2, Math.ceil((by - ay) / step)));
+  const cands: [number, number][] = [];
+  for (let i = 0; i <= nx; i++) for (let j = 0; j <= ny; j++) cands.push([ax + ((bx - ax) * i) / nx, ay + ((by - ay) * j) / ny]);
+  cands.sort((p, q) => score(p[0], p[1]) - score(q[0], q[1]));
+  let tries = 0;
+  for (const [cx, cy] of cands) {
+    // corners a few cm in (a snug fit touches the boundary), then the exact test
+    if (!inside(toWorld(f, cx, cy), polys) || !rectAt(f, cx, cy, l - 0.1, w - 0.1).every((q) => inside(q, polys))) continue;
+    const ring = rectAt(f, cx, cy, l, w);
+    if (fits(ring, allowed)) return { ring, cx, cy };
+    if (++tries >= 40) break;
+  }
+  return null;
+}
+
+/**
+ * `placeShrinking` over every candidate (`placeIn`), optionally trying the rectangle turned at each size: finds the
+ * free end of a roof whose middle the core or the crown's pavilion already takes.
+ */
+function fitShrinking(allowed: PathsD, f: Frame, l: number, w: number, minL: number, minW: number, score: (x: number, y: number) => number, turn = false): Placed | null {
+  for (let k = 0; k < 4; k++) {
+    const L = Math.max(minL, l);
+    const W = Math.max(minW, w);
+    const r = placeIn(allowed, f, L, W, score) ?? (turn ? placeIn(allowed, f, W, L, score) : null);
+    if (r) return r;
+    if (l <= minL && w <= minW) break;
+    l *= 0.75;
+    w *= 0.8;
+  }
+  return null;
+}
+
+/** The first area (by kind in `order`, most free space first) where an l × w rectangle fits, trying `scales`. */
+function placeFeature(areas: Area[], order: Area['kind'][], l: number, w: number, scales: number[], score?: (a: Area) => (x: number, y: number) => number) {
+  for (const kind of order)
+    for (const a of areas.filter((x) => x.kind === kind && x.free.length).sort((x, y) => pathsArea(y.free) - pathsArea(x.free)))
+      for (const k of scales) {
+        const at = placeIn(a.free, a.fr, l * k, w * k, score ? score(a) : (x, y) => Math.hypot(x, y));
+        if (at) return { area: a, at, k };
+      }
+  return null;
+}
+
+// ---- water features
+
+/** Resort or lap pool: coping rim, water below its top, a timber sun-deck around it with loungers. */
+function resortPool(kit: Kit, a: Area, at: Placed, lap: boolean) {
+  const { fr, z } = a;
+  const { L, W } = sizeOf(at.ring);
+  const band = lap ? 1.6 : 2.6;
+  const inner = rectAt(fr, at.cx, at.cy, L - 0.6, W - 0.6);
+  const deckPs = minus(meet(grow(at.ring, band), a.free), [toPath(at.ring)]);
+  slabOf(kit.buf(MAT.deck()), deckPs, z, z + 0.26);
+  slabOf(kit.buf(MAT.coping()), minus([toPath(at.ring)], [toPath(inner)]), z, z + 0.5);
+  kit.buf(MAT.water()).cap(inner, [], z + 0.42);
+  const lounger = kit.buf(MAT.cushion());
+  for (const side of [-1, 1])
+    for (let x = -L / 2 + 1; x <= L / 2 - 1; x += 1.6) {
+      const r = rectAt(fr, at.cx + x, at.cy + side * (W / 2 + 0.25 + 1.05), 0.75, 1.9);
+      if (fits(r, deckPs)) lounger.box(r, z + 0.26, z + 0.6);
+    }
+  a.claims.push(...meet(grow(at.ring, band), a.free), toPath(at.ring));
+  claim(a, at.ring, band + 1.2, false);
+}
+
+/** Koi pond: a chamfered basin with a dark stone rim, teal water, stepping stones across and a few boulders. */
+function koiPond(kit: Kit, a: Area, at: Placed) {
+  const { fr, z } = a;
+  const { L, W } = sizeOf(at.ring);
+  const c = Math.min(L, W) * 0.28;
+  const oct: XY[] = (
+    [
+      [-L / 2 + c, -W / 2],
+      [L / 2 - c, -W / 2],
+      [L / 2, -W / 2 + c],
+      [L / 2, W / 2 - c],
+      [L / 2 - c, W / 2],
+      [-L / 2 + c, W / 2],
+      [-L / 2, W / 2 - c],
+      [-L / 2, -W / 2 + c],
+    ] as XY[]
+  ).map(([x, y]) => toWorld(fr, at.cx + x, at.cy + y));
+  const pond: PathsD = [toPath(oct)];
+  const water = inset(pond, 0.45);
+  slabOf(kit.buf(LAND.stoneDark()), minus(pond, water), z, z + 0.32);
+  caps(kit.buf(LAND.pond()), water, z + 0.22);
+  const stones = kit.buf(MAT.coping());
+  const n = Math.max(3, Math.floor((L - 1.2) / 1.1));
+  for (let i = 0; i < n; i++) {
+    const x = -L / 2 + 0.9 + ((i + 0.5) * (L - 1.8)) / n;
+    const y = Math.sin(i * 1.3) * Math.min(0.9, W * 0.15);
+    stones.box(rectAt(fr, at.cx + x, at.cy + y, 0.62, 0.5), z + 0.1, z + 0.34);
+  }
+  const rock = kit.buf(LAND.rock());
+  for (const [x, y] of [
+    [-L / 2 + 0.4, 0],
+    [L / 2 - 0.5, W * 0.2],
+  ] as XY[])
+    rock.box(rectAt(fr, at.cx + x, at.cy + y, 0.55, 0.5), z + 0.32, z + 0.75);
+  a.claims.push(...pond);
+  claim(a, oct, 1.2, false);
+}
+
+/** Fountain plaza: sandstone ring, a round basin, a two-tier fountain and a lit jet (≤ 2.6 m). */
+function fountainPlaza(kit: Kit, a: Area, at: Placed) {
+  const { z } = a;
+  const R = sizeOf(at.ring).L / 2;
+  const c = toWorld(a.fr, at.cx, at.cy);
+  const rb = Math.max(2.4, R - 2);
+  caps(kit.buf(LAND.sandstone(-2)), minus(disc(c, R, 32), disc(c, rb, 32)), z, LAND_UV);
+  slabOf(kit.buf(MAT.coping()), minus(disc(c, rb, 32), disc(c, rb - 0.35, 32)), z, z + 0.55);
+  const water = kit.buf(MAT.water());
+  water.cap(circle(c, rb - 0.35, 32), [], z + 0.45);
+  const stone = kit.buf(MAT.coping());
+  stone.sides(circle(c, 0.5, 12), z + 0.45, z + 1.0);
+  slabOf(stone, minus(disc(c, 1.6, 20), disc(c, 1.4, 20)), z + 1.0, z + 1.2);
+  stone.cap(circle(c, 1.6, 20), [], z + 1.0);
+  water.cap(circle(c, 1.4, 20), [], z + 1.14);
+  stone.sides(circle(c, 0.25, 10), z + 1.14, z + 1.75);
+  slabOf(stone, minus(disc(c, 0.8, 16), disc(c, 0.65, 16)), z + 1.75, z + 1.9);
+  stone.cap(circle(c, 0.8, 16), [], z + 1.75);
+  water.cap(circle(c, 0.65, 16), [], z + 1.85);
+  kit.buf(LAND.jet()).box(circle(c, 0.12, 8), z + 1.85, z + 2.6);
+  a.claims.push(...disc(c, R, 32));
+  claim(a, circle(c, R, 16), 0.8, false);
+}
+
+// ---- sports and social
+
+/** A court l × w centred at (cx, cy) in the area frame inside the `outer` surround; lines [x, y, l, w] relative to its centre. */
+function courtSurface(
+  kit: Kit,
+  a: Area,
+  outer: XY[],
+  cx: number,
+  cy: number,
+  l: number,
+  w: number,
+  kind: 'pickle' | 'hoop',
+  lines: [number, number, number, number][],
+  extra: PathsD = [],
+) {
+  const { fr, z } = a;
+  const courtR = rectAt(fr, cx, cy, l, w);
+  const ln: PathsD = [...lines.map(([x, y, ll, ww]) => toPath(rectAt(fr, cx + x, cy + y, ll, ww))), ...extra];
+  const lineU = ln.length ? meet(unionD(ln, FillRule.NonZero, PREC), [toPath(courtR)]) : [];
+  caps(kit.buf(LAND.surround()), minus([toPath(outer)], [toPath(courtR)]), z);
+  caps(kit.buf(LAND.court(kind)), minus([toPath(courtR)], lineU), z);
+  caps(kit.buf(LAND.lane()), lineU, z);
+  a.claims.push(toPath(outer));
+  claim(a, outer, 0.8, false);
+}
+
+/** Pickleball: a 13.4 × 6.1 m court (scaled by k) with its kitchen lines, net and posts. */
+function pickleball(kit: Kit, a: Area, at: Placed, k: number) {
+  const l = 13.4 * k;
+  const w = 6.1 * k;
+  const t = 0.06;
+  const nvz = 2.13 * k;
+  courtSurface(kit, a, at.ring, at.cx, at.cy, l, w, 'pickle', [
+    [0, -w / 2 + t / 2, l, t],
+    [0, w / 2 - t / 2, l, t],
+    [-l / 2 + t / 2, 0, t, w],
+    [l / 2 - t / 2, 0, t, w],
+    [-nvz, 0, t, w],
+    [nvz, 0, t, w],
+    [-(nvz + l / 2) / 2, 0, l / 2 - nvz, t],
+    [(nvz + l / 2) / 2, 0, l / 2 - nvz, t],
+  ]);
+  const { fr, z } = a;
+  kit.buf(LAND.net()).box(rectAt(fr, at.cx, at.cy, 0.04, w + 0.4), z, z + 0.88);
+  for (const s of [-1, 1]) kit.buf(MAT.rail()).box(rectAt(fr, at.cx, at.cy + s * (w / 2 + 0.3), 0.1, 0.1), z, z + 0.95);
+}
+
+/** Half basketball court (14 × 11 m, scaled by k) in a 15.5 × 12 m surround: key, arcs, pole, backboard and hoop. */
+function halfCourt(kit: Kit, a: Area, at: Placed, k: number) {
+  const l = 14 * k;
+  const w = 11 * k;
+  const t = 0.06;
+  const { fr, z } = a;
+  const cx = at.cx + 0.45 * k; // 1.2 m behind the baseline for the pole
+  const cy = at.cy;
+  const base = -l / 2;
+  const key = 5.8 * k;
+  const keyW = 4.9 * k;
+  const hoop = base + 1.575 * k;
+  const arcBand = (ax: number, r: number) => {
+    const pts: XY[] = [];
+    const n = 28;
+    for (let i = 0; i <= n; i++) {
+      const th = -Math.PI / 2 + (Math.PI * i) / n;
+      pts.push(toWorld(fr, cx + ax + (r + t / 2) * Math.cos(th), cy + (r + t / 2) * Math.sin(th)));
+    }
+    for (let i = n; i >= 0; i--) {
+      const th = -Math.PI / 2 + (Math.PI * i) / n;
+      pts.push(toWorld(fr, cx + ax + (r - t / 2) * Math.cos(th), cy + (r - t / 2) * Math.sin(th)));
+    }
+    return toPath(pts);
+  };
+  courtSurface(
+    kit,
+    a,
+    at.ring,
+    cx,
+    cy,
+    l,
+    w,
+    'hoop',
+    [
+      [0, -w / 2 + t / 2, l, t],
+      [0, w / 2 - t / 2, l, t],
+      [base + t / 2, 0, t, w],
+      [l / 2 - t / 2, 0, t, w],
+      [base + key / 2, -keyW / 2, key, t],
+      [base + key / 2, keyW / 2, key, t],
+      [base + key, 0, t, keyW],
+    ],
+    [arcBand(base + key, 1.8 * k), arcBand(hoop, 6.75 * k)],
+  );
+  // pole behind the baseline, arm into the backboard, backboard, hoop at 3.05 m
+  const bb = base + 1.2 * k;
+  const pole = base - 0.45 * k;
+  kit.buf(MAT.rail()).box(rectAt(fr, cx + pole, cy, 0.2, 0.2), z, z + 3.4);
+  kit.buf(MAT.rail()).box(rectAt(fr, cx + (pole + bb) / 2, cy, bb - pole, 0.12), z + 3.28, z + 3.4);
+  kit.buf(LAND.white()).box(rectAt(fr, cx + bb, cy, 0.05, 1.8), z + 2.9, z + 3.95);
+  const hc = toWorld(fr, cx + hoop, cy);
+  slabOf(kit.buf(LAND.orange()), minus(disc(hc, 0.25 * k, 16), disc(hc, 0.21 * k, 16)), z + 3.03, z + 3.07);
+}
+
+/** Café terrace: a timber deck with tables, chairs and umbrellas in the awning colour. */
+function cafeTerrace(kit: Kit, look: Look, a: Area, at: Placed) {
+  const { fr, z } = a;
+  const { L, W } = sizeOf(at.ring);
+  kit.buf(MAT.deck()).box(at.ring, z, z + 0.18);
+  const zt = z + 0.18;
+  const umbrella = kit.buf(look.awning);
+  const pole = kit.buf(MAT.rail());
+  const table = kit.buf(MAT.timber());
+  const chair = kit.buf(MAT.cushion());
+  const nx = Math.max(1, Math.floor(L / 3.4));
+  const ny = Math.max(1, Math.floor(W / 3.4));
+  for (let i = 0; i < nx; i++)
+    for (let j = 0; j < ny; j++) {
+      const x = -L / 2 + ((i + 0.5) * L) / nx;
+      const y = -W / 2 + ((j + 0.5) * W) / ny;
+      table.box(rectAt(fr, at.cx + x, at.cy + y, 0.8, 0.8), zt + 0.68, zt + 0.74);
+      pole.box(rectAt(fr, at.cx + x, at.cy + y, 0.07, 0.07), zt, zt + 2.3);
+      for (const [dx, dy] of [
+        [-0.75, 0],
+        [0.75, 0],
+        [0, -0.75],
+        [0, 0.75],
+      ] as XY[])
+        chair.box(rectAt(fr, at.cx + x + dx, at.cy + y + dy, 0.42, 0.42), zt, zt + 0.46);
+      // umbrella canopy: a low eight-sided cone, apex 2.65 m
+      const c = toWorld(fr, at.cx + x, at.cy + y);
+      const rim = circle(c, 1.35, 8);
+      for (let m = 0; m < 8; m++) umbrella.tri(P3(rim[m], zt + 2.25), P3(rim[(m + 1) % 8], zt + 2.25), P3(c, zt + 2.65));
+    }
+  a.claims.push(toPath(at.ring));
+  claim(a, at.ring, 1.2, false);
+}
+
+/** Amphitheatre lawn: a timber stage and three grass tiers in a half-ring facing it, a paved apron between. */
+function amphitheatre(kit: Kit, a: Area, at: Placed, k: number) {
+  const { fr, z } = a;
+  const { L, W } = sizeOf(at.ring);
+  const R0 = 3.2 * k;
+  const gap = 0.6;
+  const rMax = Math.min(L / 2, W - 0.6) - 0.2;
+  const step = (rMax - R0 - gap) / 3;
+  if (step < 0.7) return;
+  const cy = -W / 2 + 0.3;
+  const arc = (r: number, rev: boolean) => {
+    const pts: XY[] = [];
+    const n = 20;
+    for (let i = 0; i <= n; i++) {
+      const th = (Math.PI * (rev ? n - i : i)) / n;
+      pts.push(toWorld(fr, at.cx + r * Math.cos(th), at.cy + cy + r * Math.sin(th)));
+    }
+    return pts;
+  };
+  kit.buf(MAT.deck()).box(arc(R0, false), z, z + 0.3);
+  kit.buf(MAT.paving()).cap([...arc(R0 + gap, false), ...arc(R0, true)], [], z);
+  const riser = kit.buf(MAT.coping());
+  const turf = kit.buf(MAT.green());
+  for (let i = 0; i < 3; i++) {
+    const r0 = R0 + gap + i * step;
+    const r1 = r0 + step;
+    const h0 = i * 0.45;
+    const h1 = h0 + 0.45;
+    const outer = arc(r1, false);
+    const inner = arc(r0, true);
+    turf.cap([...outer, ...inner], [], z + h1);
+    // the step's face on its inner arc, its two ends, and the back of the top tier
+    const ia = arc(r0, false);
+    for (let j = 0; j + 1 < ia.length; j++) riser.quad(P3(ia[j], z + h0), P3(ia[j + 1], z + h0), P3(ia[j + 1], z + h1), P3(ia[j], z + h1));
+    for (const [p, q] of [
+      [outer[0], inner[inner.length - 1]],
+      [outer[outer.length - 1], inner[0]],
+    ] as [XY, XY][])
+      riser.quad(P3(p, z), P3(q, z), P3(q, z + h1), P3(p, z + h1));
+    if (i === 2) for (let j = 0; j + 1 < outer.length; j++) riser.quad(P3(outer[j], z), P3(outer[j + 1], z), P3(outer[j + 1], z + h1), P3(outer[j], z + h1));
+  }
+  a.claims.push(toPath(arc(R0 + gap + 3 * step, false)));
+  claim(a, at.ring, 1.0, false);
+}
+
+/** A 1.8 m running track with a lane line, along the plot boundary (or the deck edge), clipped to the area. */
+function joggingLoop(kit: Kit, a: Area, plot: PathsD | null): boolean {
+  const ref = plot ?? a.region;
+  const o = a.kind === 'ground' ? 0.8 : 0.7;
+  const track = meet(minus(inset(ref, o), inset(ref, o + 1.8)), a.kind === 'ground' ? inset(a.region, 0.3) : a.region);
+  if (pathsArea(track) < 40) return false;
+  const lane = meet(minus(inset(ref, o + 0.86), inset(ref, o + 0.94)), track);
+  caps(kit.buf(LAND.track()), minus(track, lane), a.z);
+  caps(kit.buf(LAND.lane()), lane, a.z);
+  a.claims.push(...track);
+  a.free = minus(a.free, inflatePathsD(track, 0.8, JoinType.Miter, EndType.Polygon, 2, PREC));
+  a.busy.push(...inflatePathsD(track, 1.5, JoinType.Miter, EndType.Polygon, 2, PREC));
+  return true;
+}
+
+/** Open timber gazebo: platform, four posts, a terracotta pyramid roof and a warm soffit. */
+function gazebo(kit: Kit, look: Look, a: Area, at: Placed) {
+  const { fr, z } = a;
+  const { L } = sizeOf(at.ring);
+  const h = L / 2;
+  const e = h + 0.2;
+  const eave = z + 2.45;
+  const apex = z + 3.5;
+  kit.buf(MAT.deck()).box(at.ring, z, z + 0.3);
+  // posts reach the roof at their outer face
+  const pc = h - 0.35;
+  const postTop = eave + ((apex - eave) * (e - pc - 0.09)) / e;
+  const post = kit.buf(MAT.timber());
+  for (const sx of [-1, 1]) for (const sy of [-1, 1]) post.box(rectAt(fr, at.cx + sx * pc, at.cy + sy * pc, 0.18, 0.18), z + 0.3, postTop);
+  const roof = kit.buf(MAT.terracotta());
+  const ring = (
+    [
+      [-e, -e],
+      [e, -e],
+      [e, e],
+      [-e, e],
+    ] as XY[]
+  ).map(([x, y]) => toWorld(fr, at.cx + x, at.cy + y));
+  const top = toWorld(fr, at.cx, at.cy);
+  for (let m = 0; m < 4; m++) roof.tri(P3(ring[m], eave), P3(ring[(m + 1) % 4], eave), P3(top, apex));
+  kit.buf(look.light).cap(rectAt(fr, at.cx, at.cy, L - 1.1, L - 1.1), [], z + 2.4);
+  claim(a, at.ring, 1.0);
+}
+
+// ---- theme patches
+
+/** Zen garden: raked gravel in a dark stone border, rocks and one sculptural tree. */
+function zenGarden(kit: Kit, a: Area, at: Placed) {
+  const { fr, z } = a;
+  const ring: PathsD = [toPath(at.ring)];
+  const gravel = inset(ring, 0.35);
+  slabOf(kit.buf(LAND.stoneDark()), minus(ring, gravel), z, z + 0.2);
+  caps(kit.buf(LAND.gravel(-2)), gravel, z, LAND_UV);
+  const { L, W } = sizeOf(at.ring);
+  const rock = kit.buf(LAND.rock());
+  for (const [x, y, s] of [
+    [-L * 0.25, -W * 0.15, 1.0],
+    [L * 0.18, W * 0.2, 0.7],
+    [L * 0.3, -W * 0.22, 0.5],
+  ])
+    rock.box(rectAt(fr, at.cx + x, at.cy + y, 1.1 * s, 0.8 * s), z, z + 0.7 * s);
+  const t = toWorld(fr, at.cx - L * 0.32, at.cy + W * 0.22);
+  const tree = underCeil({ x: t[0], y: t[1], z, s: 0.75, h: 0.9, w: 1.2, tint: 0, palm: false, planter: 0, color: SCULPTED[2] }, a.ceil);
+  if (tree) kit.trees.push(tree);
+  a.claims.push(...ring);
+  claim(a, at.ring, 1.5, false);
+}
+
+/** Mediterranean terrace: sandstone paving, a timber pergola and terracotta pots of lavender. */
+function sandstoneTerrace(kit: Kit, a: Area, at: Placed) {
+  const { fr, z } = a;
+  caps(kit.buf(LAND.sandstone(-2)), [toPath(at.ring)], z, LAND_UV);
+  const { L, W } = sizeOf(at.ring);
+  const pg: Placed = { ring: rectAt(fr, at.cx - L * 0.18, at.cy, L * 0.5, W * 0.7), cx: at.cx - L * 0.18, cy: at.cy };
+  pergola(kit.buf(MAT.timber()), fr, pg, z, 2.8);
+  const pot = kit.buf(MAT.terracotta());
+  const soil = kit.buf(MAT.green());
+  for (const [x, y] of [
+    [L / 2 - 0.8, W / 2 - 0.8],
+    [L / 2 - 0.8, -W / 2 + 0.8],
+    [L * 0.18, W / 2 - 0.8],
+    [L * 0.18, -W / 2 + 0.8],
+  ] as XY[]) {
+    const c = toWorld(fr, at.cx + x, at.cy + y);
+    pot.sides(circle(c, 0.45, 10), z, z + 0.6);
+    soil.cap(circle(c, 0.42, 10), [], z + 0.55);
+    kit.shrubs.push({ x: c[0], y: c[1], z: z + 0.55, s: 0.55, tint: 0, color: LAVENDER[0] });
+  }
+  a.claims.push(toPath(at.ring));
+  claim(a, at.ring, 1.2, false);
+}
+
+/** Urban plaza: slate paving with a bosque of trees in raised planters. */
+function slatePlaza(kit: Kit, a: Area, at: Placed) {
+  const { fr, z } = a;
+  caps(kit.buf(LAND.slate(-2)), [toPath(at.ring)], z, LAND_UV);
+  const { L, W } = sizeOf(at.ring);
+  const nx = Math.max(2, Math.floor(L / 4.5));
+  const ny = Math.max(2, Math.floor(W / 4.5));
+  for (let i = 0; i < nx; i++)
+    for (let j = 0; j < ny; j++) {
+      if (kit.trees.length >= MAX_TREES) break;
+      const p = toWorld(fr, at.cx - L / 2 + ((i + 0.5) * L) / nx, at.cy - W / 2 + ((j + 0.5) * W) / ny);
+      const t = underCeil({ x: p[0], y: p[1], z: z + 0.45, s: 0.85, h: 1.05, w: 1.0, tint: i + j, palm: false, planter: 1.1 }, a.ceil);
+      if (t) kit.trees.push(t);
+    }
+  a.claims.push(toPath(at.ring));
+  claim(a, at.ring, 1.2, false);
+}
+
+/** Warm bollards every `every` m along the edges of `region`, clear of `avoid`, at most `max`. */
+function bollards(kit: Kit, look: Look, region: PathsD, z: number, every: number, max: number, avoid: PathsD) {
+  const avoidP = polygons(avoid);
+  const post = kit.buf(MAT.rail());
+  const lamp = kit.buf(look.light);
+  let n = 0;
+  for (const p of polygons(region))
+    for (const r of [p.outer, ...p.holes])
+      for (let i = 0; i < r.length && n < max; i++) {
+        const a = r[i];
+        const b = r[(i + 1) % r.length];
+        const L = Math.hypot(b[0] - a[0], b[1] - a[1]);
+        const k = Math.floor(L / every);
+        for (let j = 1; j <= k && n < max; j++) {
+          const q: XY = [a[0] + ((b[0] - a[0]) * j) / (k + 1), a[1] + ((b[1] - a[1]) * j) / (k + 1)];
+          if (avoidP.length && inside(q, avoidP)) continue;
+          const sq: XY[] = [
+            [q[0] - 0.07, q[1] - 0.07],
+            [q[0] + 0.07, q[1] - 0.07],
+            [q[0] + 0.07, q[1] + 0.07],
+            [q[0] - 0.07, q[1] + 0.07],
+          ];
+          post.box(sq, z, z + 0.78);
+          lamp.box(sq, z + 0.78, z + 0.94);
+          n++;
+        }
+      }
+}
+
+// ---- roofs and crowns
+
+/** Crown along a roof's parapet, in the spec's frame and glow colours (≤ 1.45 m above the deck). */
+function customCrown(kit: Kit, look: Look, style: Spec['crown']['style'], ring: XY[], floor: PathsD, z: number) {
+  const frame = kit.buf(look.crownFrame);
+  const glow = kit.buf(look.crownGlow);
+  if (style === 'illuminated-halo') {
+    // a floating LED halo on slim posts over the parapet
+    slabOf(glow, edgeBand(ring, floor, 0.05, 0.17), z + 1.3, z + PLANT_H);
+    for (const [a, b, n] of outerEdges(ring, floor, 1)) {
+      const L = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      const t: XY = [(b[0] - a[0]) / L, (b[1] - a[1]) / L];
+      const k = Math.max(1, Math.round(L / 2.4));
+      for (let j = 0; j <= k; j++) {
+        const s = Math.min(L - 0.3, Math.max(0.3, (j * L) / k));
+        const m: XY = [a[0] + t[0] * s, a[1] + t[1] * s];
+        edgeBox(frame, [m[0] - t[0] * 0.05, m[1] - t[1] * 0.05], [m[0] + t[0] * 0.05, m[1] + t[1] * 0.05], n, 0.06, 0.16, z + PARAPET_H, z + 1.3);
+      }
+    }
+  } else if (style === 'vertical-fins') {
+    // accent fins on the parapet under a lit rail
+    const zr = z + PLANT_H - 0.1;
+    slabOf(glow, edgeBand(ring, floor, 0.03, 0.17), zr, z + PLANT_H);
+    for (const [a, b, n] of outerEdges(ring, floor, 1)) {
+      const L = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      const t: XY = [(b[0] - a[0]) / L, (b[1] - a[1]) / L];
+      const k = Math.max(1, Math.round(L / 1.1));
+      for (let j = 0; j < k; j++) {
+        const s = ((j + 0.5) * L) / k;
+        if (s < 0.3 || s > L - 0.3) continue;
+        const m: XY = [a[0] + t[0] * s, a[1] + t[1] * s];
+        edgeBox(frame, [m[0] - t[0] * 0.04, m[1] - t[1] * 0.04], [m[0] + t[0] * 0.04, m[1] + t[1] * 0.04], n, 0.05, 0.15, z + PARAPET_H, zr);
+      }
+    }
+  } else if (style === 'timber-trellis') {
+    // a timber trellis 1.4 m deep along the roof edge, on posts, with a warm light line under its inner beam
+    const timber = kit.buf(MAT.timber());
+    for (const [a, b, n] of outerEdges(ring, floor, 3.4)) {
+      const L = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      const t: XY = [(b[0] - a[0]) / L, (b[1] - a[1]) / L];
+      const at = (s: number): XY => [a[0] + t[0] * s, a[1] + t[1] * s];
+      const a2 = at(1.5);
+      const b2 = at(L - 1.5);
+      edgeBox(timber, a2, b2, n, 0.08, 0.2, z + 1.23, z + 1.33);
+      edgeBox(timber, a2, b2, n, 1.25, 1.37, z + 1.23, z + 1.33);
+      edgeBox(glow, a2, b2, n, 1.25, 1.31, z + 1.17, z + 1.23);
+      for (let s = 1.6; s <= L - 1.6; s += 2.4) {
+        edgeBox(timber, at(s - 0.06), at(s + 0.06), n, 0.08, 0.2, z + PARAPET_H, z + 1.23);
+        edgeBox(timber, at(s - 0.06), at(s + 0.06), n, 1.25, 1.37, z, z + 1.17);
+      }
+      for (let s = 1.7; s <= L - 1.7; s += 0.5) edgeBox(timber, at(s - 0.03), at(s + 0.03), n, 0.06, 1.4, z + 1.33, z + 1.43);
     }
   }
+  // thai-pavilion, stepped-lantern and minimal: the parapet in the accent colour, a structure over the core
+}
+
+/** Thai pavilion over the roof core: posts, a hipped roof with a gilded ridge (≤ 1.45 m) and a warm soffit. */
+function thaiPavilion(kit: Kit, look: Look, fr: Frame, at: Placed, z: number) {
+  const { L, W } = sizeOf(at.ring);
+  const frame = kit.buf(look.crownFrame);
+  const eave = z + 0.95;
+  const ridge = z + PLANT_H;
+  kit.buf(MAT.deck()).box(rectAt(fr, at.cx, at.cy, L - 0.5, W - 0.5), z, z + 0.15);
+  for (const sx of [-1, 0, 1]) for (const sy of [-1, 1]) frame.box(rectAt(fr, at.cx + sx * (L / 2 - 0.55), at.cy + sy * (W / 2 - 0.55), 0.2, 0.2), z + 0.15, eave);
+  const roof = kit.buf(look.std('thai-roof', mixHex(hexNum(look.spec.crown.accentHex, 0xd8b272), 0x7a2e1e, 0.55), 0.55, { metalness: 0.2 }));
+  const q = (x: number, y: number, zz: number) => P3(toWorld(fr, at.cx + x, at.cy + y), zz);
+  const hx = L / 2;
+  const hy = W / 2;
+  const r = Math.min(hy, 0.6 * hx);
+  roof.quad(q(-hx, -hy, eave), q(hx, -hy, eave), q(hx - r, 0, ridge), q(-hx + r, 0, ridge));
+  roof.quad(q(hx, hy, eave), q(-hx, hy, eave), q(-hx + r, 0, ridge), q(hx - r, 0, ridge));
+  roof.tri(q(-hx, hy, eave), q(-hx, -hy, eave), q(-hx + r, 0, ridge));
+  roof.tri(q(hx, -hy, eave), q(hx, hy, eave), q(hx - r, 0, ridge));
+  frame.box(rectAt(fr, at.cx, at.cy, 2 * (hx - r), 0.14), ridge - 0.1, ridge);
+  kit.buf(look.crownGlow).cap(rectAt(fr, at.cx, at.cy, L - 1.0, W - 1.0), [], eave - 0.05);
+}
+
+/** Stepped lantern over the core: a louvred plinth and two glowing tiers (top at 1.45 m). */
+function lantern(kit: Kit, look: Look, fr: Frame, at: Placed, z: number) {
+  const { L, W } = sizeOf(at.ring);
+  const t2 = rectAt(fr, at.cx, at.cy, L - 1.2, W - 1.2);
+  const t3 = rectAt(fr, at.cx, at.cy, L - 2.6, W - 2.6);
+  walls(kit.buf(look.facade('parking')), at.ring, z, z + 0.7, 0, 0.18);
+  kit.buf(look.crownFrame).cap(at.ring, [[...t2].reverse()], z + 0.7);
+  const glow = kit.buf(look.crownGlow);
+  glow.sides(t2, z + 0.7, z + 1.1);
+  glow.cap(t2, [[...t3].reverse()], z + 1.1);
+  glow.box(t3, z + 1.1, z + PLANT_H);
+}
+
+interface RoofPlan {
+  kit: Kit;
+  look: Look;
+  spec: Spec;
+  /** The roof amenity goes on the top floor's roofs; lower roofs get a roof garden. */
+  amenity: boolean;
+  salt: string;
+}
+
+/**
+ * A custom roof island: parapet (crowned: in the crown colour), crown, core / Thai pavilion / lantern, then the
+ * roof amenity (or a roof garden), and the roof finish around whatever lies flat on it.
+ */
+function customRoof(c: RoofPlan, mine: PathsD, floorPs: PathsD, z: number, crowned: boolean) {
+  const { kit, look, spec } = c;
+  const isles = polygons(mine);
+  if (!isles.length) return;
+  const edge = kit.buf(crowned ? look.crownFrame : look.slab);
+  for (const p of isles) parapets(edge, p.outer, floorPs, z, PARAPET_H, PARAPET_T);
+  if (crowned) for (const p of isles) customCrown(kit, look, spec.crown.style, p.outer, floorPs, z);
+  const claims: PathsD = [];
+  const trellis = crowned && spec.crown.style === 'timber-trellis';
+  let allowed = inset(mine, trellis ? 1.6 : PARAPET_T + 0.8);
+  const largest = [...isles].sort((a, b) => Math.abs(signedArea(b.outer)) - Math.abs(signedArea(a.outer)))[0];
+  const fr = frameOf(largest.outer);
+  const take = (r: XY[], gap: number) => {
+    allowed = minus(allowed, grow(r, gap));
+  };
+  const amenity = c.amenity ? spec.roof.amenity : null;
+  // a jogging loop runs round the roof edge, inside the crown: everything else goes inside it
+  if (amenity === 'jogging-loop') {
+    const o = trellis ? 1.6 : PARAPET_T + 0.35;
+    const inner = inset(mine, o + 1.8);
+    if (inner.length && pathsArea(inner) > 30) {
+      const track = minus(inset(mine, o), inner);
+      const lane = minus(inset(mine, o + 0.86), inset(mine, o + 0.94));
+      caps(kit.buf(LAND.track()), minus(track, lane), z);
+      caps(kit.buf(LAND.lane()), lane, z);
+      claims.push(...track);
+      allowed = inset(inner, 0.5);
+    }
+  }
+  const centre = (x: number, y: number) => Math.hypot(x, y);
+  // core: plant overrun, or the crown's pavilion / lantern standing over it
+  if (crowned && allowed.length) {
+    if (spec.crown.style === 'thai-pavilion') {
+      const pv = placeShrinking(allowed, fr, 12, 7, 5, 4, centre);
+      if (pv) {
+        thaiPavilion(kit, look, fr, pv, z);
+        take(pv.ring, 1.0);
+      }
+    } else if (spec.crown.style === 'stepped-lantern') {
+      const ln = placeShrinking(allowed, fr, 9, 7, 4.2, 4.2, centre);
+      if (ln) {
+        lantern(kit, look, fr, ln, z);
+        take(ln.ring, 1.0);
+      }
+    } else {
+      const core = placeShrinking(allowed, fr, 8, 6, 3, 3, centre);
+      if (core) {
+        walls(kit.buf(look.facade('parking')), core.ring, z, z + PLANT_H, 0, 0.25);
+        kit.buf(look.slab).cap(core.ring, [], z + PLANT_H);
+        take(core.ring, 1.0);
+      }
+    }
+  }
+  const pavilion = spec.roof.pavilion;
+  const shadedDeck = (l: number, w: number, minL: number, minW: number) => {
+    const pg = fitShrinking(allowed, fr, l, w, minL, minW, centre, true);
+    if (!pg) return;
+    const s = sizeOf(pg.ring);
+    kit.buf(MAT.deck()).box(pg.ring, z, z + 0.16);
+    shadeFrame(kit.buf(MAT.timber()), fr, pg, s.L, s.W, z);
+    take(pg.ring, 0.5);
+  };
+  if (!allowed.length) {
+    // nothing more fits
+  } else if (!amenity) {
+    roofGarden(kit, allowed, fr, z, false, c.salt);
+  } else if (amenity === 'infinity-pool') {
+    const pool = fitShrinking(allowed, fr, 16, 4.2, 6, 2.8, (x, y) => -Math.abs(y) * 2 + Math.abs(x) * 0.3);
+    if (pool) {
+      const { L, W } = sizeOf(pool.ring);
+      const side = pool.cy > 0 ? 1 : -1;
+      const inner = rectAt(fr, pool.cx, pool.cy, L - 0.5, W - 0.5);
+      // the infinity edge: a glowing lip just over the water on the side facing out
+      const lip: PathsD = [toPath(rectAt(fr, pool.cx, pool.cy + side * (W / 2 - 0.125), L - 0.5, 0.25))];
+      slabOf(kit.buf(MAT.coping()), minus(minus([toPath(pool.ring)], [toPath(inner)]), lip), z, z + 0.5);
+      slabOf(kit.buf(look.crownGlow), lip, z, z + 0.46);
+      kit.buf(MAT.water()).cap(inner, [], z + 0.44);
+      take(pool.ring, 0.2);
+      const dy = pool.cy - side * (W / 2 + 0.2 + 1.3);
+      const deck: Placed = { ring: rectAt(fr, pool.cx, dy, L, 2.6), cx: pool.cx, cy: dy };
+      if (fits(deck.ring, allowed)) {
+        kit.buf(MAT.deck()).box(deck.ring, z, z + 0.22);
+        for (let x = -L / 2 + 0.9; x <= L / 2 - 0.9; x += 1.5) kit.buf(MAT.cushion()).box(rectAt(fr, pool.cx + x, dy, 0.75, 1.9), z + 0.22, z + 0.52);
+        if (pavilion) shadeFrame(kit.buf(MAT.timber()), fr, deck, L, 2.6, z);
+        take(deck.ring, 0.6);
+      }
+    }
+  } else if (amenity === 'rooftop-bar') {
+    // the bar deck along a long edge, else across a free end (turned: the counter then spans the roof's width)
+    const deck = fitShrinking(allowed, fr, 14, 7, 7, 4.5, (x, y) => Math.hypot(x, y) * 0.5 - Math.abs(y), true);
+    if (deck) {
+      const { L, W } = sizeOf(deck.ring);
+      const zt = z + 0.18;
+      kit.buf(MAT.deck()).box(deck.ring, z, zt);
+      const bl = Math.min(6, L - 2);
+      const by = deck.cy + W / 2 - 1.4;
+      kit.buf(MAT.timber()).box(rectAt(fr, deck.cx, by, bl, 0.7), zt, z + 1.08);
+      kit.buf(look.crownGlow).box(rectAt(fr, deck.cx, by - 0.38, bl - 0.2, 0.04), z + 0.3, z + 0.95);
+      for (let x = -bl / 2 + 0.5; x <= bl / 2 - 0.5; x += 0.9) kit.buf(MAT.bronze()).box(rectAt(fr, deck.cx + x, by - 0.95, 0.34, 0.34), zt, z + 0.82);
+      // lounge seats in rows from the far edge up to the bar stools (one row on a 7 m deck, more on a turned one)
+      if (W >= 6)
+        for (let y = -W / 2 + 1.0; y <= W / 2 - 4.0; y += 2.6)
+          for (let x = -L / 2 + 1.2; x <= L / 2 - 1.2; x += 2.4) kit.buf(MAT.cushion()).box(rectAt(fr, deck.cx + x, deck.cy + y, 1.6, 0.8), zt, z + 0.6);
+      if (pavilion) shadeFrame(kit.buf(MAT.timber()), fr, { ring: rectAt(fr, deck.cx, by - 0.25, bl + 0.6, 2.6), cx: deck.cx, cy: by - 0.25 }, bl + 0.6, 2.6, z);
+      take(deck.ring, 0.6);
+    }
+  } else if (amenity === 'sky-forest') {
+    // a planted roof: beds of compact trees (≤ 1.45 m) and shrubs between paved walks, a shaded deck in it
+    if (pavilion) shadedDeck(7, 4, 4, 3);
+    const free = inset(allowed, 0.3);
+    if (pathsArea(free) >= 30) {
+      const b = uvBoundsFrame(free, fr);
+      const walks: PathsD = [];
+      for (let x = b.x0 + 7; x < b.x1 - 3; x += 7) walks.push(toPath(rectAt(fr, x, (b.y0 + b.y1) / 2, 1.6, b.y1 - b.y0 + 2)));
+      for (let y = b.y0 + 6; y < b.y1 - 3; y += 6) walks.push(toPath(rectAt(fr, (b.x0 + b.x1) / 2, y, b.x1 - b.x0 + 2, 1.6)));
+      const beds = opened(walks.length ? minus(free, walks) : free, 0.6);
+      if (beds.length) {
+        caps(kit.buf(MAT.green()), beds, z);
+        caps(kit.buf(MAT.paving()), minus(free, beds), z, 8);
+        claims.push(...free);
+        themedTrees(kit, inset(beds, 0.6), z, 2.6, 160, `${c.salt}:forest`, { palms: 0, sMin: 0.22, sMax: 0.25, hMin: 0.9, hMax: 1.0, ceil: z + PLANT_H });
+        themedShrubs(kit, minus(beds, inset(beds, 0.6)), z, 1.6, 220, `${c.salt}:forest-edge`, 0.3, undefined, true);
+      }
+    }
+  } else if (amenity === 'solar-chillers') {
+    officeRoof(kit, allowed, fr, z, centre);
+  } else if (amenity === 'pickleball-court') {
+    for (const k of [1, 0.85, 0.7]) {
+      const at = placeIn(allowed, fr, 15.4 * k, 8.1 * k, centre);
+      if (!at) continue;
+      const a: Area = { kind: 'deck', region: [toPath(at.ring)], z, free: [], claims: [], busy: [], fr, salt: c.salt, ceil: z + PLANT_H };
+      pickleball(kit, a, at, k);
+      claims.push(...a.claims);
+      take(at.ring, 0.5);
+      break;
+    }
+    if (pavilion) shadedDeck(6, 3, 3, 2);
+  } else if (pavilion) {
+    // jogging loop or minimal: a shaded deck in the middle
+    shadedDeck(6, 3, 3, 2);
+  }
+  // what the pool, bar, court or track leave free: planted beds between paved walks
+  if (allowed.length && (amenity === 'infinity-pool' || amenity === 'rooftop-bar' || amenity === 'jogging-loop' || amenity === 'pickleball-court'))
+    roofGarden(kit, allowed, fr, z, spec.facade.cladding === 'terracotta-breeze', c.salt);
+  caps(kit.buf(MAT.roof()), claims.length ? minus(mine, claims) : mine, z);
+}
+
+/** Bounds of a polygon set in a frame. */
+function uvBoundsFrame(ps: PathsD, fr: Frame) {
+  let x0 = Infinity;
+  let x1 = -Infinity;
+  let y0 = Infinity;
+  let y1 = -Infinity;
+  for (const p of ps)
+    for (const q of p) {
+      const [x, y] = toFrame(fr, [q.x, q.y]);
+      x0 = Math.min(x0, x);
+      x1 = Math.max(x1, x);
+      y0 = Math.min(y0, y);
+      y1 = Math.max(y1, y);
+    }
+  return { x0, x1, y0, y1 };
+}
+
+/** Shop awnings sloping out from the shop glazing, between the arcade piers (same spacing as `fins`), in the spec's colour. */
+function slopedAwnings(buf: Buf, ring: XY[], street: readonly XY[], z: number, every: number, finW: number, recess: number) {
+  for (let i = 0; i < ring.length; i++) {
+    const a = ring[i];
+    const b = ring[(i + 1) % ring.length];
+    const L = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    if (L < 4) continue;
+    const t: XY = [(b[0] - a[0]) / L, (b[1] - a[1]) / L];
+    const n: XY = [t[1], -t[0]];
+    if (!facesStreet(n, street)) continue;
+    const k = Math.max(1, Math.round(L / every));
+    const piers = L >= Math.max(4, 1.4 * every) ? [0.4, ...Array.from({ length: k - 1 }, (_, j) => ((j + 1) * L) / k), L - 0.4] : [0, L];
+    for (let j = 0; j + 1 < piers.length; j++) {
+      const s0 = Math.max(piers[j] + finW / 2 + 0.12, recess + 0.1);
+      const s1 = Math.min(piers[j + 1] - finW / 2 - 0.12, L - recess - 0.1);
+      if (s1 - s0 < 1.2) continue;
+      const at = (s: number, d: number): XY => [a[0] + t[0] * s - n[0] * d, a[1] + t[1] * s - n[1] * d];
+      const din = recess - 0.1;
+      const dout = 0.1;
+      // the canvas slope: high at the glazing, low at the slab edge, and its front valance
+      buf.quad(P3(at(s0, dout), z), P3(at(s1, dout), z), P3(at(s1, din), z + 0.55), P3(at(s0, din), z + 0.55));
+      buf.quad(P3(at(s0, dout), z - 0.22), P3(at(s1, dout), z - 0.22), P3(at(s1, dout), z), P3(at(s0, dout), z));
+    }
+  }
+}
+
+/** Planter troughs with shrubs and bougainvillea along the outer edges of a floor, behind its balustrade. */
+function greenTroughs(kit: Kit, rings: XY[][], floorPs: PathsD, z: number, d0: number, d1: number, spacing: number, salt: string) {
+  const box = kit.buf(MAT.terracotta());
+  const soil = kit.buf(MAT.green());
+  for (const r of rings) {
+    for (const p of polygons(edgeBand(r, floorPs, d0, d1))) {
+      box.sides(p.outer, z, z + 0.45);
+      for (const h of p.holes) box.sides(h, z, z + 0.45);
+      soil.cap(p.outer, p.holes, z + 0.42);
+    }
+    const mid = (d0 + d1) / 2;
+    for (const [a, b, n] of outerEdges(r, floorPs, 1.5)) {
+      const L = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      const t: XY = [(b[0] - a[0]) / L, (b[1] - a[1]) / L];
+      const rr = rng(hashStr(`${salt}:${a[0].toFixed(1)},${a[1].toFixed(1)}`));
+      for (let s = 0.7; s <= L - 0.7 && kit.shrubs.length < MAX_SHRUBS; s += spacing) {
+        const q: XY = [a[0] + t[0] * s - n[0] * mid, a[1] + t[1] * s - n[1] * mid];
+        if (!pointInRing(q, r)) continue;
+        const f = rr();
+        kit.shrubs.push({ x: q[0], y: q[1], z: z + 0.42, s: Math.min(0.6, (d1 - d0) * 0.9) * (0.75 + rr() * 0.25), tint: f < 0.3 ? 5 : f < 0.4 ? 6 : Math.floor(rr() * 5) });
+      }
+    }
+  }
+}
+
+/** Planters with shrubs along a terrace's open edges (behind the glass balustrade), at most `max` shrubs. */
+function terraceEdge(kit: Kit, region: XY[], floor: PathsD, z: number, salt: string, max: number) {
+  const box = kit.buf(MAT.terracotta());
+  const top = kit.buf(MAT.green());
+  let n = 0;
+  for (const [a, b, nn] of outerEdges(region, floor, 2.2)) {
+    const L = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    const t: XY = [(b[0] - a[0]) / L, (b[1] - a[1]) / L];
+    const trim = 0.75;
+    if (L < 2 * trim + 1) continue;
+    const a2: XY = [a[0] + t[0] * trim, a[1] + t[1] * trim];
+    const b2: XY = [b[0] - t[0] * trim, b[1] - t[1] * trim];
+    const ring: XY[] = [
+      [a2[0] - nn[0] * 0.14, a2[1] - nn[1] * 0.14],
+      [b2[0] - nn[0] * 0.14, b2[1] - nn[1] * 0.14],
+      [b2[0] - nn[0] * 0.64, b2[1] - nn[1] * 0.64],
+      [a2[0] - nn[0] * 0.64, a2[1] - nn[1] * 0.64],
+    ];
+    if (!ring.every((q) => pointInRing(q, region))) continue;
+    box.sides(ring, z, z + 0.5);
+    top.cap(ring, [], z + 0.47);
+    const r = rng(hashStr(`${salt}:${a[0].toFixed(1)},${a[1].toFixed(1)}`));
+    const span = L - 2 * trim;
+    const k = Math.max(1, Math.round(span / 1.1));
+    for (let i = 0; i < k && n < max && kit.shrubs.length < MAX_SHRUBS; i++, n++) {
+      const s = ((i + 0.5) * span) / k;
+      const f = r();
+      kit.shrubs.push({ x: a2[0] + t[0] * s - nn[0] * 0.39, y: a2[1] + t[1] * s - nn[1] * 0.39, z: z + 0.45, s: 0.4 + r() * 0.25, tint: f < 0.2 ? 5 : f < 0.28 ? 6 : Math.floor(r() * 5) });
+    }
+  }
+}
+
+// ---- the design
+
+function customDesignObject(d: Design, spec: Spec, plot?: XY[]): THREE.Group {
+  const group = new THREE.Group();
+  const floors = [...d.floors].sort((a, b) => a.level - b.level);
+  const kit = new Kit();
+  const look = new Look(spec);
+  const F = spec.facade;
+  const street = d.street ?? [];
+  const bal = BALCONY[F.balcony] ?? BALCONY.deep;
+  const band = CLAD_BAND[F.cladding] ?? 0.3;
+  const finLook = FIN_LOOK[F.finFinish] ?? FIN_LOOK.slab;
+  const finMat: THREE.Material = finLook.color == null ? look.slab : look.std('fin', finLook.color, finLook.rough, { metalness: finLook.metal });
+  const greenEvery = F.greenWallEvery >= 2 ? F.greenWallEvery : 0;
+  const ringsOf = (f: Floor) => f.rings.filter((r) => r.length >= 3).map(ccw);
+  const memo = new Map<string, XY[][]>();
+  const insetRings = (key: string, ps: PathsD, dist: number, fallback: XY[][]) => {
+    let r = memo.get(key);
+    if (!r) {
+      r = inset(ps, dist)
+        .map(fromPath)
+        .filter((q) => Math.abs(signedArea(q)) > 0.5)
+        .map(ccw);
+      memo.set(key, r);
+    }
+    return r.length ? r : fallback;
+  };
+  const areas: Area[] = [];
+  /** Clear height over a deck on floor `fi`: up to the first floor above the next one that covers part of it. */
+  const clearAbove = (ps: PathsD, fi: number) => {
+    for (let j = fi + 2; j < floors.length; j++) if (pathsArea(meet(ps, toPaths(ringsOf(floors[j])))) > 1) return floors[j].z0 - floors[fi].z1;
+    return Infinity;
+  };
+  /** Tree tops on a deck stay under its soffit, and under the roof envelope (1.45 m over the top roof deck). */
+  const roofCeil = Math.max(...floors.map((f) => f.z1)) + PLANT_H;
+  const ceilOver = (ps: PathsD, fi: number) => Math.min(roofCeil, floors[fi].z1 + clearAbove(ps, fi) - 0.25);
+
+  // green floors first, so the trough shrubs spread the shrub budget over all of them
+  const green = new Set<number>();
+  let mainCount = 0;
+  let greenLen = 0;
+  floors.forEach((f, fi) => {
+    if (f.level === 1 || f.use !== 'main' || f.parkingArea > 0.5 * f.area) return;
+    if (greenEvery && mainCount % greenEvery === greenEvery - 1) {
+      green.add(fi);
+      for (const r of f.rings) for (let i = 0; i < r.length; i++) greenLen += Math.hypot(r[(i + 1) % r.length][0] - r[i][0], r[(i + 1) % r.length][1] - r[i][1]);
+    }
+    mainCount++;
+  });
+  const shrubSpacing = Math.max(1.0, greenLen / 650);
+
+  // fins run through every stretch of identical floors of one articulation
+  let run: { key: string; rings: XY[][]; z0: number; z1: number; every: number; w: number; depth: number; setback: number; mat: THREE.Material } | null = null;
+  const endRun = () => {
+    if (!run) return;
+    for (const r of run.rings) fins(kit.buf(run.mat), r, run.z0, run.z1, run.every, run.w, run.depth, run.setback);
+    run = null;
+  };
+  const champagne = look.std('champagne', 0xb89a6a, 0.35, { metalness: 0.7 });
+  let groundRecess = 0.6;
+
+  floors.forEach((f: Floor, fi) => {
+    const raw = f.rings.filter((r) => r.length >= 3);
+    if (!raw.length) return;
+    const bridgeSet = new Set(bridgeRingIndices(f).map((i) => f.rings[i]));
+    const isBridge = raw.map((r) => bridgeSet.has(r));
+    const rings = raw.map(ccw);
+    const towerRings = rings.filter((_, i) => !isBridge[i]);
+    const key = ringKey(rings);
+    const tKey = ringKey(towerRings);
+    const floorPs = toPaths(rings);
+    const towerPs = toPaths(towerRings);
+    const prev = fi > 0 ? floors[fi - 1] : undefined;
+    const next = floors[fi + 1];
+
+    // ---- articulation of this floor
+    const ground = f.level === 1;
+    const parking = !ground && (f.use === 'parking' || f.parkingArea > 0.5 * f.area);
+    const shops = ground && f.retailArea > 0.5 && street.length > 0;
+    const isGreen = green.has(fi);
+    let fac: 'main' | 'lobby' | 'parking' = 'main';
+    let recess = bal.recess;
+    let every = F.finSpacing;
+    let finW = finLook.w;
+    let finM: THREE.Material = finMat;
+    let finSetback = bal.finSetback;
+    let bandH = band;
+    if (ground) {
+      fac = 'lobby';
+      const sl = F.streetLevel;
+      recess = shops || sl === 'colonnade' ? 1.2 : sl === 'glass-lobby' ? 0.5 : 0.6;
+      groundRecess = recess;
+      finSetback = 0.02;
+      bandH = 0.42;
+      if (sl === 'colonnade') [every, finW, finM] = [4.5, 0.6, look.stone];
+      else if (sl === 'glass-lobby') [every, finW, finM] = [3, 0.08, MAT.alu()];
+      else if (sl === 'porte-cochere') [every, finW, finM] = [6, 0.3, champagne];
+      else [every, finW, finM] = [6, 0.45, look.slab];
+    } else if (parking) {
+      fac = 'parking';
+      [recess, every, finW, finM, finSetback, bandH] = [0.3, 6, 0.2, look.slab, 0.02, 0.32];
+    } else if (isGreen) recess = Math.max(recess, 0.9);
+    const balcony = !ground && !parking;
+    const glassRail = balcony && bal.glass && (F.balcony !== 'staggered' || f.level % 2 === 0);
+    const staggerPanel = balcony && F.balcony === 'staggered' && f.level % 2 === 1;
+    const storeys = fac === 'lobby' ? 1 : STOREYS;
+    const k = (f.level - 1) % storeys;
+    const zt = f.z1 - bandH;
+
+    // ---- glazing behind the slab edge (towers and blocks; the bridge has its own)
+    if (towerRings.length) {
+      const glazing = insetRings(`${tKey}#${recess}`, towerPs, recess, towerRings);
+      if (shops) {
+        const shopBuf = kit.buf(facadeMaterial('retail'));
+        const lobbyBuf = kit.buf(look.facade('lobby'));
+        for (const g of glazing) wallsByStreet(shopBuf, lobbyBuf, g, f.z0, zt, street);
+        if (F.streetLevel === 'shopfront-awnings') for (const r of towerRings) slopedAwnings(kit.buf(look.awning), r, street, Math.min(3.1, 0.7 * zt), every, finW, recess);
+      } else {
+        const fb = kit.buf(look.facade(fac));
+        for (const g of glazing) walls(fb, g, f.z0, zt, k / storeys, (k + 1) / storeys);
+      }
+    }
+
+    // ---- slab bands, caps and soffits
+    const nextRings = next ? ringsOf(next) : [];
+    const same = !!next && ringKey(nextRings) === key;
+    const nextPs = toPaths(nextRings);
+    const isRoof = rings.map((r) => !next || (!same && pathsArea(meet([toPath(r)], nextPs)) < 1));
+    const crowned = (ri: number) => isRoof[ri] && !isBridge[ri] && f.part !== 'podium';
+    const slab = kit.buf(look.slab);
+    rings.forEach((r, ri) => {
+      if (!isBridge[ri]) (crowned(ri) ? kit.buf(look.crownFrame) : slab).sides(r, zt, f.z1);
+    });
+    const exposed = same ? [] : opened(next ? minus(floorPs, nextPs) : floorPs, 0.6);
+    const hasExposed = exposed.length > 0 && pathsArea(exposed) >= 2;
+    // the slab cap only where no roof / deck finish replaces it (no coplanar faces)
+    caps(slab, hasExposed ? minus(floorPs, exposed) : floorPs, f.z1);
+    // soffit under whatever overhangs the floor below (sky garden, sculpted steps, the sky-bridge)
+    if (prev) {
+      const over = minus(floorPs, toPaths(ringsOf(prev)));
+      if (over.length && pathsArea(over) >= 0.5) caps(slab, over, f.z0);
+    }
+
+    // ---- the sky-bridge: glazed sides along the gap, slab bands and mullions (its ends meet the towers)
+    rings.forEach((r, ri) => {
+      if (!isBridge[ri]) return;
+      const glass = kit.buf(look.bridgeGlass);
+      const mull = kit.buf(MAT.alu());
+      for (const [a, b, n] of outerEdges(r, floorPs, 0.5)) {
+        const L = Math.hypot(b[0] - a[0], b[1] - a[1]);
+        const t: XY = [(b[0] - a[0]) / L, (b[1] - a[1]) / L];
+        const g = (q: XY): XY => [q[0] - n[0] * 0.12, q[1] - n[1] * 0.12];
+        glass.quad(P3(g(a), f.z0), P3(g(b), f.z0), P3(g(b), zt), P3(g(a), zt));
+        slab.quad(P3(a, zt), P3(b, zt), P3(b, f.z1), P3(a, f.z1));
+        const m = Math.max(1, Math.round(L / 1.6));
+        for (let j = 1; j < m; j++) {
+          const s = (j * L) / m;
+          const c: XY = [a[0] + t[0] * s, a[1] + t[1] * s];
+          edgeBox(mull, [c[0] - t[0] * 0.04, c[1] - t[1] * 0.04], [c[0] + t[0] * 0.04, c[1] + t[1] * 0.04], n, 0.0, 0.1, f.z0, zt);
+        }
+      }
+    });
+
+    // ---- balustrades, louvres, rails and green troughs (towers and blocks only)
+    if (towerRings.length && balcony) {
+      if (glassRail) for (const r of insetRings(`${tKey}#bal`, towerPs, 0.04, towerRings)) kit.buf(MAT.glass()).sides(r, f.z0 + 0.05, f.z0 + 1.05);
+      if (staggerPanel) for (const r of towerRings) slabOf(kit.buf(look.accent), edgeBand(r, floorPs, 0.03, 0.09), f.z0 + 0.05, f.z0 + 1.05);
+      if (F.balcony === 'juliet') for (const r of insetRings(`${tKey}#jul${recess}`, towerPs, recess - 0.07, towerRings)) kit.buf(MAT.rail()).sides(r, f.z0 + 0.96, f.z0 + 1.02);
+      if (F.balcony === 'brise-soleil')
+        for (const r of towerRings) {
+          const louvre = edgeBand(r, floorPs, 0.14, recess - 0.06);
+          for (let j = 0; j < 3; j++) slabOf(kit.buf(finMat), louvre, zt - 0.2 - j * 0.24, zt - 0.15 - j * 0.24);
+        }
+      if (isGreen) {
+        const d0 = finSetback + 0.12;
+        const d1 = Math.min(d0 + 0.55, recess - 0.1);
+        if (d1 - d0 >= 0.25) greenTroughs(kit, towerRings, floorPs, f.z0, d0, d1, shrubSpacing, `green:${f.level}`);
+      }
+    }
+
+    // ---- fins through runs of identical floors
+    const runKey = `${tKey}#${recess}#${fac}#${finW}#${every}`;
+    if (run && run.key === runKey) run.z1 = zt;
+    else {
+      endRun();
+      if (towerRings.length) run = { key: runKey, rings: towerRings, z0: f.z0, z1: zt, every, w: finW, depth: recess, setback: finSetback, mat: finM };
+    }
+
+    // ---- exposed roofs and decks
+    if (!hasExposed) return;
+    const podiumTop = f.part === 'podium' && next?.part === 'tower';
+    rings.forEach((r, ri) => {
+      const mine = rings.length > 1 ? meet(exposed, [toPath(r)]) : exposed;
+      if (!mine.length) return;
+      if (pathsArea(mine) < 2) {
+        caps(slab, mine, f.z1);
+        return;
+      }
+      const salt = `custom:${f.level}:${ri}`;
+      if (isBridge[ri]) {
+        // the bridge roof: timber deck, a glowing accent edge and a glass rail
+        const glowBand = edgeBand(r, floorPs, 0.1, 0.22);
+        caps(kit.buf(MAT.deck()), minus(mine, glowBand), f.z1);
+        slabOf(kit.buf(look.crownGlow), glowBand, f.z1, f.z1 + 0.12);
+        parapets(kit.buf(MAT.glass()), r, floorPs, f.z1, 1.05, 0.04);
+        return;
+      }
+      if (isRoof[ri]) {
+        customRoof({ kit, look, spec, amenity: !next, salt }, mine, floorPs, f.z1, crowned(ri));
+        return;
+      }
+      const decks = polygons(mine).sort((a, b) => Math.abs(signedArea(b.outer)) - Math.abs(signedArea(a.outer)));
+      for (const p of decks) {
+        const ps: PathsD = [toPath(p.outer), ...p.holes.map(toPath)];
+        if (next?.skyGarden) {
+          // mid-tower sky garden: turf, planters, compact trees and warm lights under the floor above
+          caps(kit.buf(MAT.green()), ps, f.z1);
+          parapets(kit.buf(MAT.glass()), p.outer, floorPs, f.z1, 1.05, 0.04);
+          terraceEdge(kit, p.outer, floorPs, f.z1, salt, 60);
+          themedTrees(kit, inset(ps, 1.7), f.z1, 4.2, 24, `${salt}:sky`, { palms: 0, sMin: 0.42, sMax: 0.48, hMin: 0.85, hMax: 0.95, ceil: ceilOver(ps, fi) });
+          bollards(kit, look, inset(ps, 0.9), f.z1, 3.5, 40, []);
+          continue;
+        }
+        // a courtyard or a wide setback terrace open to the sky (≥ 8 m across, room for a gazebo or a hoop)
+        const court = !podiumTop && pathsArea(ps) >= 150 && inset(ps, 4).length > 0 && clearAbove(ps, fi) > 4.5;
+        if (podiumTop || court) {
+          // podium sky-park, courtyard or sky terrace: landscaped with the open-area theme once the ground is known
+          parapets(podiumTop ? slab : kit.buf(MAT.glass()), p.outer, floorPs, f.z1, PARAPET_H, podiumTop ? PARAPET_T : 0.04);
+          const ar = areaOf('deck', ps, f.z1, 2, salt, ceilOver(ps, fi));
+          if (ar) areas.push(ar);
+          continue;
+        }
+        // terraces (crown steps, sculpted steps, ziggurat tiers): planted at the balustrade
+        const planted = spec.massing.style === 'terraced-ziggurat';
+        caps(kit.buf(planted ? MAT.green() : MAT.terrace()), ps, f.z1);
+        parapets(kit.buf(MAT.glass()), p.outer, floorPs, f.z1, 1.05, 0.04);
+        terraceEdge(kit, p.outer, floorPs, f.z1, salt, planted ? 80 : 30);
+        if (planted) themedTrees(kit, inset(ps, 1.1), f.z1, 5, 30, `${salt}:tier`, { palms: 0.2, sMin: 0.35, sMax: 0.45, hMin: 0.85, hMax: 1.0, ceil: ceilOver(ps, fi) });
+      }
+    });
+  });
+  endRun();
+
+  // ---- street level: the porte-cochère's double-height portal
+  if (F.streetLevel === 'porte-cochere')
+    arrivalPortal(kit, floors, { frame: champagne, glow: look.light, recess: groundRecess, band: 0.42, glowInset: groundRecess - 0.1, canopyGlow: look.light });
+
+  // ---- the site: fire road, planted ground, and the landscape over it and the decks
+  const site = siteRing(d, plot);
+  const plotPs: PathsD | null = site ? [toPath(ccw(site))] : null;
+  const g0 = floors.find((f) => f.level === 1) ?? floors[0];
+  const { road, planted } = d.site || site ? siteAreas(d, site, g0 ? ringsOf(g0) : []) : { road: [] as PathsD, planted: [] as PathsD };
+  fireRoadMesh(group, road);
+  const groundArea = planted.length ? areaOf('ground', planted, 0.12, 1.2, 'site') : null;
+  if (groundArea) areas.push(groundArea);
+  const O = spec.openArea;
+  const awayFromBuilding = (a: Area) => (x: number, y: number) => (a.kind === 'deck' ? Math.hypot(x, y) : -Math.hypot(x, y));
+  // sports first: courts need the biggest clear rectangles
+  if (O.sportsFeature === 'pickleball-court') {
+    const hit = placeFeature(areas, ['ground', 'deck'], 15.4, 8.1, [1, 0.85, 0.7, 0.6], awayFromBuilding);
+    if (hit) pickleball(kit, hit.area, hit.at, hit.k);
+  } else if (O.sportsFeature === 'half-basketball') {
+    const hit = placeFeature(areas, ['ground', 'deck'], 15.5, 12, [1, 0.85, 0.72, 0.6], awayFromBuilding);
+    if (hit) halfCourt(kit, hit.area, hit.at, hit.k);
+  } else if (O.sportsFeature === 'jogging-loop') {
+    if (!(groundArea && joggingLoop(kit, groundArea, plotPs))) for (const a of areas.filter((x) => x.kind === 'deck')) if (joggingLoop(kit, a, null)) break;
+  } else if (O.sportsFeature === 'amphitheatre-lawn') {
+    const hit = placeFeature(areas, ['ground', 'deck'], 16, 9, [1, 0.8, 0.65], awayFromBuilding);
+    if (hit) amphitheatre(kit, hit.area, hit.at, hit.k);
+  }
+  // water
+  if (O.waterFeature === 'resort-pool') {
+    const hit = placeFeature(areas, ['deck', 'ground'], 22, 9, [1, 0.75, 0.55, 0.42]);
+    if (hit) resortPool(kit, hit.area, hit.at, false);
+  } else if (O.waterFeature === 'lap-pool') {
+    const hit = placeFeature(areas, ['deck', 'ground'], 22, 3.4, [1, 0.8, 0.6, 0.48]);
+    if (hit) resortPool(kit, hit.area, hit.at, true);
+  } else if (O.waterFeature === 'koi-pond') {
+    const hit = placeFeature(areas, ['ground', 'deck'], 12, 7, [1, 0.8, 0.62, 0.5]);
+    if (hit) koiPond(kit, hit.area, hit.at);
+  } else if (O.waterFeature === 'fountain-plaza') {
+    const hit = placeFeature(areas, ['ground', 'deck'], 13, 13, [1, 0.8, 0.62, 0.5]);
+    if (hit) fountainPlaza(kit, hit.area, hit.at);
+  }
+  // a café terrace is social rather than sport: it takes what the water leaves
+  if (O.sportsFeature === 'cafe-terrace') {
+    const hit = placeFeature(areas, ['deck', 'ground'], 11, 7.5, [1, 0.8, 0.65]);
+    if (hit) cafeTerrace(kit, look, hit.area, hit.at);
+  }
+  // the theme's own patch
+  if (O.landscape === 'zen-courtyard') {
+    const hit = placeFeature(areas, ['ground', 'deck'], 12, 8, [1, 0.75, 0.55]);
+    if (hit) zenGarden(kit, hit.area, hit.at);
+  } else if (O.landscape === 'mediterranean') {
+    const hit = placeFeature(areas, ['ground', 'deck'], 12, 8, [1, 0.75, 0.6]);
+    if (hit) sandstoneTerrace(kit, hit.area, hit.at);
+  } else if (O.landscape === 'urban-plaza') {
+    const hit = placeFeature(areas, ['ground', 'deck'], 16, 12, [1, 0.75, 0.55]);
+    if (hit) slatePlaza(kit, hit.area, hit.at);
+  }
+  if (O.pavilions)
+    for (let i = 0; i < 2; i++) {
+      const hit = placeFeature(areas, i === 0 ? ['ground', 'deck'] : ['deck', 'ground'], 4.4, 4.4, [1, 0.85]);
+      if (!hit) break;
+      gazebo(kit, look, hit.area, hit.at);
+    }
+
+  // surfaces, planting and lights
+  const th = themeTrees(O.landscape);
+  for (const a of areas) {
+    const claims = a.claims.length ? unionD(a.claims, FillRule.NonZero, PREC) : [];
+    const busy = a.busy.length ? unionD(a.busy, FillRule.NonZero, PREC) : [];
+    if (a.kind === 'ground') {
+      lawnMesh(group, minus(a.region, claims), a.z);
+      // canopies (radius ≤ 2.4 m) stay clear of facades: trunks ≥ 2.6 m in from the building / fire road edge
+      themedTrees(kit, minus(inset(a.region, 2.6), busy), a.z, th.spacing, 260, 'site', { ...th.tree, ceil: a.ceil });
+      themedShrubs(kit, minus(minus(inset(a.region, 0.6), inset(a.region, 1.4)), busy), a.z + 0.02, 2.6, 380, 'site:edge', th.flowering, th.shrubColors, true);
+      if (O.pathLighting) bollards(kit, look, inset(a.region, 0.7), a.z, 7, 140, busy);
+      continue;
+    }
+    // decks: a paved promenade along the parapets and tower walls, the theme's surface inside it
+    const inner = inset(a.region, 2);
+    const themed = O.landscape === 'zen-courtyard' ? LAND.gravel() : O.landscape === 'mediterranean' ? LAND.sandstone() : O.landscape === 'urban-plaza' ? LAND.slate() : null;
+    caps(kit.buf(MAT.paving()), minus(minus(a.region, inner), claims), a.z, 8);
+    caps(kit.buf(themed ?? MAT.green()), minus(inner, claims), a.z, themed ? LAND_UV : 1);
+    // trees in raised planters, canopies (≤ 1.9 m) clear of parapets and tower walls
+    themedTrees(kit, minus(inset(a.region, 3), busy), a.z, 6.5, 160, a.salt, { ...th.tree, planter: true, sMin: Math.min(th.tree.sMin, 0.7), sMax: Math.min(th.tree.sMax, 0.9), ceil: a.ceil });
+    themedShrubs(kit, minus(minus(inset(a.region, 2.05), inset(a.region, 2.55)), busy), a.z, 2.4, 300, `${a.salt}:edge`, th.flowering, th.shrubColors, true);
+    if (O.pathLighting) bollards(kit, look, inset(a.region, 1.6), a.z, 6, 60, busy);
+  }
+  kit.flush(group);
+  return group;
 }
 
 // ---------------------------------------------------------------------------------------------------
 
 export function designObject(d: Design, type: BuildingType, plot?: XY[]): THREE.Group {
+  if (d.customSpec) return customDesignObject(d, d.customSpec, plot);
   const group = new THREE.Group();
   const floors = [...d.floors].sort((a, b) => a.level - b.level);
   const kit = new Kit();
