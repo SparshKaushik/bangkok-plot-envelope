@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { analyseSite } from './analysis';
 import { buildEnvelope } from './envelope';
-import { generateDesigns, type Design } from './designs';
+import { generateDesigns, MAX_TOWER_FLOORS, TOWER_GAP, type Design } from './designs';
 import { DEFAULT_TOGGLES, type BuildingType, type EdgeSpec, type SiteInput } from './types';
 import { signedArea, type XY } from '../geo/local';
 
@@ -338,5 +338,126 @@ describe('site rings', () => {
   it('infeasible-before-checks designs carry no site rings', () => {
     const { designs } = run(rect(30, 40), [road(8), priv, priv, priv], 'condo', null);
     expect(designs[1].site).toBeUndefined();
+  });
+});
+
+// ------------------------------------------------------------------------------------- tower clusters
+
+/** Roads keyed apart: two roads on one plot must not merge into one frontage. */
+const roadK = (W: number, key: string): EdgeSpec => ({ kind: 'road', roadWidth: W, isPublic: true, roadName: `Rd ${W}`, roadKey: key });
+/** Shortest distance between two rings (they never overlap here). */
+function ringGap(a: XY[], b: XY[]): number {
+  const seg = (p: XY, q: XY, r: XY) => {
+    const dx = r[0] - q[0];
+    const dy = r[1] - q[1];
+    const t = Math.max(0, Math.min(1, ((p[0] - q[0]) * dx + (p[1] - q[1]) * dy) / (dx * dx + dy * dy || 1)));
+    return Math.hypot(p[0] - q[0] - t * dx, p[1] - q[1] - t * dy);
+  };
+  let d = Infinity;
+  for (const [s, o] of [
+    [a, b],
+    [b, a],
+  ])
+    for (const p of s) for (let i = 0; i < o.length; i++) d = Math.min(d, seg(p, o[i], o[(i + 1) % o.length]));
+  return d;
+}
+const towerOf = (designs: Design[]) => designs.find((d) => d.id === 'tower')!;
+/** Floors each tower of a cluster rises, matched by the ring that sits over each base ring. */
+function towerHeights(d: Design): number[] {
+  const tf = d.floors.filter((f) => f.part === 'tower');
+  const centre = (r: XY[]): XY => [r.reduce((s, p) => s + p[0], 0) / r.length, r.reduce((s, p) => s + p[1], 0) / r.length];
+  const inBox = (p: XY, r: XY[]) =>
+    p[0] >= Math.min(...r.map((q) => q[0])) && p[0] <= Math.max(...r.map((q) => q[0])) && p[1] >= Math.min(...r.map((q) => q[1])) && p[1] <= Math.max(...r.map((q) => q[1]));
+  return tf[0].rings.map((base) => tf.filter((f) => f.rings.some((r) => inBox(centre(r), base))).length);
+}
+/** A large irregular hotel plot like the one users report: a pointed east corner, a 24 m road and an 8 m public soi. */
+const bigHotelPlot: XY[] = [
+  [0, 0],
+  [150, -10],
+  [215, 60],
+  [140, 130],
+  [0, 120],
+];
+const bigHotelEdges: EdgeSpec[] = [roadK(24, 'main'), priv, priv, priv, roadK(8, 'soi')];
+const MUST_PASS = ['setbacks', 'plane', 'far', 'osr', 'planted', 'land', 'floor-open', 'parking', 'fireroad', 'r10', 'r11', 'roofpad'];
+
+describe('tower clusters on large plots', () => {
+  const cases: [string, XY[], EdgeSpec[], BuildingType, number | null][] = [
+    ['23,750 m² irregular corner hotel', bigHotelPlot, bigHotelEdges, 'hotel', null],
+    ['15,000 m² condo near a station', rect(150, 100), [roadK(30, 'a'), priv, priv, priv], 'condo', 300],
+  ];
+  for (const [label, plot, edges, type, st] of cases)
+    it(`${label}: separate, staggered towers of realistic height, every check passes`, () => {
+      const { a, designs } = run(plot, edges, type, st);
+      const tower = towerOf(designs);
+      console.log(summary(tower));
+      expect(tower.id).toBe('tower');
+      expect(tower.feasible).toBe(true);
+      expect(tower.name).toMatch(/^(Twin towers|\d-tower cluster) on podium$/);
+      expect(tower.checks.filter((c) => c.status === 'fail')).toEqual([]);
+      for (const id of MUST_PASS) expect(tower.checks.find((c) => c.id === id)?.status, id).toBe('pass');
+      reconcile(tower);
+      const t = tower.totals!;
+      expect(t.floors).toBeLessThanOrEqual(52);
+      expect(t.far).toBeGreaterThan(0.9 * a.far); // the cluster still takes (nearly) the whole FAR
+      const tf = tower.floors.filter((f) => f.part === 'tower');
+      expect(tf.length).toBeLessThanOrEqual(MAX_TOWER_FLOORS);
+      const base = tf[0].rings;
+      expect(base.length).toBeGreaterThanOrEqual(2);
+      for (const r of base) expect(signedArea(r)).toBeGreaterThan(600); // full tower plates, not slivers
+      for (let i = 0; i < base.length; i++)
+        for (let j = i + 1; j < base.length; j++) expect(ringGap(base[i], base[j])).toBeGreaterThan(TOWER_GAP - 0.05);
+      // heights step down from the tallest tower: the top floors carry the primary alone
+      const h = towerHeights(tower);
+      expect(h[0]).toBe(tf.length);
+      expect(Math.max(...h.slice(1))).toBeLessThan(h[0]);
+      expect(tower.floors.at(-1)!.rings.length).toBe(1);
+      // a 3-storey podium base under the cluster
+      expect(tower.floors.filter((f) => f.part === 'podium').length).toBe(3);
+      expect(tower.notes.some((n) => /^Cluster: /.test(n))).toBe(true);
+    });
+
+  it('the reported 92-floor corner needle is gone', () => {
+    const tower = towerOf(run(bigHotelPlot, bigHotelEdges, 'hotel', null).designs);
+    expect(tower.totals!.floors).toBeLessThan(40);
+    expect(tower.totals!.deck).toBeLessThan(130);
+  });
+
+  it('a 10 ha plot caps every tower at 45 floors and the cluster at 4 towers', () => {
+    const tower = towerOf(run(rect(400, 250), [roadK(40, 'a'), priv, priv, priv], 'condo', 100).designs);
+    expect(tower.feasible).toBe(true);
+    const tf = tower.floors.filter((f) => f.part === 'tower');
+    expect(tf.length).toBeLessThanOrEqual(MAX_TOWER_FLOORS);
+    expect(tf[0].rings.length).toBe(4);
+    expect(tower.name).toBe('4-tower cluster on podium');
+    reconcile(tower);
+  });
+
+  it('medium plots keep one tower: a cluster only when one tower would pass ~34 floors', () => {
+    for (const [plot, W, type, st] of [
+      [rect(60, 80), 30, 'condo', 300],
+      [rect(60, 60), 20, 'hotel', 800],
+      [rect(40, 50), 12, 'condo', null],
+    ] as const) {
+      const tower = towerOf(run(plot as XY[], [roadK(W, 'a'), priv, priv, priv], type, st).designs);
+      expect(tower.name).toBe('Tower on podium');
+      for (const f of tower.floors.filter((x) => x.part === 'tower')) expect(f.rings.length).toBe(1);
+    }
+  });
+
+  it('a plot tapering to a point at the back gets a full rectangle, not a needle in the corner', () => {
+    // 3,600 m² triangle, apex at the back: the back strip alone would be a ~300 m² plate stacked 44 floors high
+    const tower = towerOf(run([[0, 0], [90, 0], [45, 80]], [roadK(30, 'a'), priv, priv], 'condo', 300).designs);
+    expect(tower.feasible).toBe(true);
+    reconcile(tower);
+    const tf = tower.floors.filter((f) => f.part === 'tower');
+    expect(tf.length).toBeLessThanOrEqual(34);
+    const plate = tf[0].rings[0];
+    const xs = plate.map((p) => p[0]);
+    const ys = plate.map((p) => p[1]);
+    const box = (Math.max(...xs) - Math.min(...xs)) * (Math.max(...ys) - Math.min(...ys));
+    expect(tf[0].area).toBeGreaterThan(600);
+    expect(tf[0].area / box).toBeGreaterThan(0.97); // a rectangle aligned with the road
+    expect(tower.checks.find((c) => c.id === 'roofpad')?.status).toBe('pass');
   });
 });

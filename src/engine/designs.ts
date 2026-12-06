@@ -14,7 +14,7 @@ import {
   type PathD,
   type PathsD,
 } from 'clipper2-ts';
-import type { XY } from '../geo/local';
+import { interiorPoint, pointInRing, type XY } from '../geo/local';
 import { openSpaceRequired, requiredParking, type SiteAnalysis } from './analysis';
 import { CAR_AREA, DESIGN, EIA, EXTRA_LARGE_GFA, FLOOR, HIGH_RISE_H, PARAPET, PARKING_MODULE_WIDTH, ZONE_Y7 } from './constants';
 import {
@@ -742,6 +742,246 @@ function eiaTerraces(floors: Floor[], n: XY): { floors: Floor[]; count: number; 
   return { floors: out, count, deck };
 }
 
+// ------------------------------------------------------------------------------------------- tower layout
+
+/** Realistic Bangkok high-rise scale: no tower above 45 floors (≈ 150 m); a bigger programme becomes a cluster. */
+export const MAX_TOWER_FLOORS = 45;
+/** One tower that would need more floors than this splits into 2–4 towers when the podium has room for them. */
+export const TOWER_COMFORT_FLOORS = 34;
+/** Clear daylight separation between sibling towers (m), along the road and between rows. */
+export const TOWER_GAP = 16;
+const TOWER_GAP_MAX = 28; // siblings in one row stand at most this far apart, so a cluster reads as one composition
+const MAX_TOWERS = 4;
+const TOWER_LEN = { max: 54, min: 30 } as const;
+const CLUSTER_MIN_FLOORS = 8;
+/** Floors each sibling steps down from the tallest tower (index 0), by tower count: composed, not copy-pasted. */
+const STAGGER: Record<number, readonly number[]> = { 1: [0], 2: [0, 3], 3: [0, 2, 4], 4: [0, 2, 4, 3] };
+/** A tower plate smaller than this, or longer than this aspect ratio, is a sliver rather than a tower. */
+const PLATE = { minArea: 180, maxAspect: 4.5 } as const;
+/** Plots above this area get a 3-storey podium under a tower cluster rather than a 2-storey slab. */
+const LARGE_PLOT = 6000;
+
+/** Plate area and its extents in the road frame (u into the plot, v along the road). */
+function plateShape(ps: PathsD, n: XY) {
+  const b = uvBounds(ps, n);
+  return { area: area(ps), du: b.uMax - b.uMin, dv: b.vMax - b.vMin };
+}
+
+function healthyPlate(ps: PathsD, n: XY): boolean {
+  const s = plateShape(ps, n);
+  return s.area >= PLATE.minArea && Math.max(s.du, s.dv) <= PLATE.maxAspect * Math.max(Math.min(s.du, s.dv), 1e-6);
+}
+
+/**
+ * A polygon set as scanlines across the road frame: the u crossings (into the plot) at evenly spaced v
+ * (along the road). The tower layout tests hundreds of band positions on it without any clipping.
+ */
+interface UVScan {
+  polys: XY[][]; // rings in (u, v)
+  uMin: number;
+  uMax: number;
+  vMin: number;
+  vMax: number;
+  vs: number[]; // scanline positions
+  xs: number[][]; // sorted u crossings per scanline; inside between pairs
+}
+
+function crossings(polys: XY[][], v: number): number[] {
+  const out: number[] = [];
+  for (const r of polys)
+    for (let i = 0, j = r.length - 1; i < r.length; j = i++) {
+      const a = r[j];
+      const b = r[i];
+      if (a[1] <= v !== b[1] <= v) out.push(a[0] + ((v - a[1]) / (b[1] - a[1])) * (b[0] - a[0]));
+    }
+  return out.sort((p, q) => p - q);
+}
+
+function uvScan(ps: PathsD, n: XY): UVScan | null {
+  const polys = ps.filter((q) => q.length >= 3).map((q) => q.map((pt): XY => [n[0] * pt.x + n[1] * pt.y, -n[1] * pt.x + n[0] * pt.y]));
+  if (!polys.length) return null;
+  let uMin = Infinity,
+    uMax = -Infinity,
+    vMin = Infinity,
+    vMax = -Infinity;
+  for (const r of polys)
+    for (const [u, v] of r) {
+      uMin = Math.min(uMin, u);
+      uMax = Math.max(uMax, u);
+      vMin = Math.min(vMin, v);
+      vMax = Math.max(vMax, v);
+    }
+  if (!(uMax - uMin > 1 && vMax - vMin > 1)) return null;
+  const M = Math.min(320, Math.max(8, Math.ceil(vMax - vMin)));
+  const dv = (vMax - vMin) / M;
+  const vs = Array.from({ length: M }, (_, j) => vMin + (j + 0.5) * dv);
+  return { polys, uMin, uMax, vMin, vMax, vs, xs: vs.map((v) => crossings(polys, v)) };
+}
+
+/** Does this scanline cover u ∈ [uA, uB] in one piece? */
+function spans(xs: number[], uA: number, uB: number): boolean {
+  for (let i = 0; i + 1 < xs.length; i += 2) if (xs[i] <= uA + 0.02 && xs[i + 1] >= uB - 0.02) return true;
+  return false;
+}
+
+type Run = [number, number];
+
+/** v intervals where the band u ∈ [uA, uB] lies wholly inside (full tower depth); `exact` bisects their ends. */
+function bandRuns(s: UVScan, uA: number, uB: number, exact = false): Run[] {
+  const edge = (inside: number, outside: number) => {
+    for (let i = 0; i < 10; i++) {
+      const m = (inside + outside) / 2;
+      if (spans(crossings(s.polys, m), uA, uB)) inside = m;
+      else outside = m;
+    }
+    return inside;
+  };
+  const runs: Run[] = [];
+  let start = -1;
+  for (let j = 0; j <= s.vs.length; j++) {
+    const ok = j < s.vs.length && spans(s.xs[j], uA, uB);
+    if (ok && start < 0) start = j;
+    if (ok || start < 0) continue;
+    const lo = exact ? edge(s.vs[start], start > 0 ? s.vs[start - 1] : s.vMin) : s.vs[start];
+    const hi = exact ? edge(s.vs[j - 1], j < s.vs.length ? s.vs[j] : s.vMax) : s.vs[j - 1];
+    runs.push([lo, hi]);
+    start = -1;
+  }
+  return runs;
+}
+
+/** Up to `want` tower lengths in a row's runs: 30–54 m each, ≥ TOWER_GAP apart, the most total length. */
+function rowSlots(runs: Run[], want: number): Run[] {
+  const W = runs.map(([a, b]) => b - a);
+  const cnt = runs.map(() => 0);
+  const total = (w: number, c: number) => (c ? Math.min(c * TOWER_LEN.max, w - (c - 1) * TOWER_GAP) : 0);
+  for (let k = 0; k < want; k++) {
+    let best = -1;
+    let gain = 0;
+    W.forEach((w, i) => {
+      const c = cnt[i] + 1;
+      if ((w - (c - 1) * TOWER_GAP) / c < TOWER_LEN.min) return;
+      const g = total(w, c) - total(w, c - 1);
+      if (g > gain + 1e-9) {
+        gain = g;
+        best = i;
+      }
+    });
+    if (best < 0) break;
+    cnt[best]++;
+  }
+  const out: Run[] = [];
+  runs.forEach(([a], i) => {
+    const c = cnt[i];
+    if (!c) return;
+    const L = Math.min(TOWER_LEN.max, (W[i] - (c - 1) * TOWER_GAP) / c);
+    const gap = c > 1 ? Math.min(TOWER_GAP_MAX, (W[i] - c * L) / (c - 1)) : 0;
+    const v0 = a + (W[i] - c * L - (c - 1) * gap) / 2; // the group is centred in its run
+    for (let k = 0; k < c; k++) out.push([v0 + k * (L + gap), v0 + k * (L + gap) + L]);
+  });
+  return out;
+}
+
+interface Slot {
+  rect: PathD;
+  uA: number;
+  uB: number;
+  v0: number;
+  v1: number;
+  row: number;
+}
+
+/**
+ * Tower slots inside `P` (the plate left under the 2 : 1 plane at the towers' reference height): rows
+ * parallel to the governing road from the back of the plot, each slot `depth` deep and 30–54 m long,
+ * siblings ≥ TOWER_GAP apart both along the road and between rows. The back row sits as far back as it can
+ * while keeping ≥ 92% of the best layout's plate length, so a plot that tapers to a point at the back pulls
+ * its towers forward onto full rectangles instead of jamming one into the corner. Tallest (primary) first.
+ */
+function towerSlotter(P: PathsD, n: XY, depth: number): (want: number) => Slot[] {
+  const s = uvScan(P, n);
+  if (!s) return () => [];
+  const pitch = depth + TOWER_GAP;
+  const cache = new Map<number, Run[]>();
+  const runsAt = (uB: number) => {
+    const key = Math.round(uB * 100);
+    let r = cache.get(key);
+    if (!r) cache.set(key, (r = bandRuns(s, uB - depth, uB)));
+    return r;
+  };
+  /** Slots in rows from `u1` forward, `split[r]` of them in row r (fewer where a row has no room). */
+  const rows = (u1: number, split: number[], exact: boolean) => {
+    const out: Omit<Slot, 'rect'>[] = [];
+    split.forEach((m, r) => {
+      const uB = u1 - r * pitch;
+      const uA = uB - depth;
+      if (uA < s.uMin - 1e-6) return;
+      for (const [v0, v1] of rowSlots(exact ? bandRuns(s, uA, uB, true) : runsAt(uB), m)) out.push({ uA, uB, v0, v1, row: r });
+    });
+    return out;
+  };
+  const du = Math.max(1, (s.uMax - s.uMin) / 160);
+  return (want) => {
+    // every way to spread `want` towers over consecutive rows: 2 = [2] or [1, 1]; 3 = [3], [2, 1], [1, 2], [1, 1, 1] …
+    const splits: number[][] = [];
+    const compose = (left: number, acc: number[]) => {
+      if (!left) splits.push(acc);
+      for (let m = 1; m <= left; m++) compose(left - m, [...acc, m]);
+    };
+    compose(want, []);
+    const cands: { u1: number; split: number[]; count: number; len: number }[] = [];
+    for (let u1 = s.uMax; u1 - depth >= s.uMin - 1e-6; u1 -= du)
+      for (const split of splits) {
+        const sl = rows(u1, split, false);
+        cands.push({ u1, split, count: sl.length, len: sl.reduce((t, x) => t + x.v1 - x.v0, 0) });
+      }
+    const most = Math.max(0, ...cands.map((c) => c.count));
+    if (!most) return [];
+    const pool = cands.filter((c) => c.count === most);
+    const top = Math.max(...pool.map((c) => c.len));
+    const u1 = pool.find((c) => c.len >= 0.92 * top)!.u1;
+    // at that depth: the longest plates, then the fewest rows (side by side reads better than one behind another)
+    const pick = pool
+      .filter((c) => c.u1 === u1)
+      .reduce((b, c) => (c.len > b.len + 1e-6 || (c.len > b.len - 1e-6 && c.split.length < b.split.length) ? c : b));
+    const sl = rows(pick.u1, pick.split, true);
+    if (!sl.length) return [];
+    // primary: the back-row slot nearest the middle of its row; then its row-mates, then the rows in front
+    const mid = (x: { v0: number; v1: number }) => (x.v0 + x.v1) / 2;
+    const r0 = Math.min(...sl.map((x) => x.row));
+    const first = sl.filter((x) => x.row === r0);
+    const centre = (Math.min(...first.map((x) => x.v0)) + Math.max(...first.map((x) => x.v1))) / 2;
+    const prim = first.reduce((b, x) => (Math.abs(mid(x) - centre) < Math.abs(mid(b) - centre) - 1e-6 ? x : b));
+    const rest = sl.filter((x) => x !== prim).sort((p, q) => p.row - q.row || Math.abs(mid(p) - mid(prim)) - Math.abs(mid(q) - mid(prim)));
+    return [prim, ...rest].map((x) => ({ ...x, rect: rectUV(n, x.uA, x.uB, x.v0, x.v1) }));
+  };
+}
+
+/** Which of the tower regions a floor ring belongs to (-1: none). */
+function ownerOf(ring: XY[], regions: PathsD[]): number {
+  const pt = interiorPoint(ring);
+  return regions.findIndex((g) => g.some((path) => pointInRing(pt, fromPath(path))));
+}
+
+/** Floors per tower, tallest first (towers share levels, each ring belongs to one tower's region). */
+function floorsPerTower(floors: Floor[], regions: PathsD[]): number[] {
+  const count = regions.map(() => 0);
+  for (const f of floors) {
+    if (f.part !== 'tower') continue;
+    const here = new Set(f.rings.map((r) => ownerOf(r, regions)));
+    for (const o of here) if (o >= 0) count[o]++;
+  }
+  return count;
+}
+
+/** What a tower layout put on the podium. */
+interface TowerScheme {
+  /** One region per tower (tallest first) holding every plate of that tower: tells towers apart on shared levels. */
+  regions: PathsD[];
+  /** Tower plates per level above the podium (one ring per tower present at that level). */
+  levels: PathsD[];
+}
+
 export function towerDesign(input: SiteInput, a: SiteAnalysis, env: Envelope): Design {
   const name = 'Tower on podium';
   const tagline = 'Parking podium + slender tower, envelope C';
@@ -753,7 +993,7 @@ export function towerDesign(input: SiteInput, a: SiteAnalysis, env: Envelope): D
   const planes21: Plane[] = env.planes;
   const base = ringsToPaths(env.footprint);
   const depth = input.type === 'office' ? 28 : input.type === 'hotel' ? 22 : 24;
-  const maxLen = 54;
+  const maxLen = TOWER_LEN.max;
   const n = plane0.n;
   const t: XY = [-n[1], n[0]];
 
@@ -777,6 +1017,102 @@ export function towerDesign(input: SiteInput, a: SiteAnalysis, env: Envelope): D
     return intersectD(strip, [rectUV(n, uMax - depth, uMax + 1, vc - half, vc + half)], FillRule.NonZero, PREC);
   };
 
+  /** One tower: the floor count that maximises area under the cap, the plate sized at its own top. */
+  const oneTower = (plateAt: (k: number) => PathsD, podiumArea: number) => {
+    let best = { k: 0, plate: [] as PathsD, gfa: 0 };
+    for (let k = 1; k <= MAX_TOWER_FLOORS; k++) {
+      const plate = plateAt(k);
+      const A = area(plate);
+      if (A < 150) break;
+      const g = podiumArea + k * A;
+      if (g > best.gfa) best = { k, plate, gfa: g };
+      if (g >= p.cap + A) break;
+    }
+    return best;
+  };
+
+  /**
+   * A cluster: the tallest tower K floors, siblings stepping down (STAGGER), each plate sized at its own top.
+   * Floors are allocated bottom-up and stop at the cap, so the cap has to fall on the tallest tower's own top
+   * floors: K is the first height that reaches it, and siblings give up surplus floors from the top.
+   */
+  const cluster = (fp: PathsD, slots: Slot[], deck: (k: number) => number, podiumArea: number) => {
+    const Qs = slots.map((sl) => intersectD(fp, [sl.rect], FillRule.NonZero, PREC));
+    const off = STAGGER[slots.length];
+    let best: { K: number; ks: number[]; plates: PathsD[]; gfa: number } | null = null;
+    for (let K = 1; K <= MAX_TOWER_FLOORS; K++) {
+      const ks = off.map((o) => Math.max(0, K - o));
+      const plates = Qs.map((Q, i) => (ks[i] ? clipAbove(Q, planes21, deck(ks[i]) + PARAPET) : []));
+      if (plates.some((pl, i) => ks[i] > 0 && !healthyPlate(pl, n))) break;
+      const g = podiumArea + plates.reduce((s, pl, i) => s + ks[i] * area(pl), 0);
+      if (!best || g > best.gfa) best = { K, ks, plates, gfa: g };
+      if (g >= p.cap) break;
+    }
+    if (!best) return null;
+    const A = best.plates.map(area);
+    for (let changed = true; changed && best.gfa - A[0] >= p.cap; ) {
+      changed = false;
+      for (let i = best.ks.length - 1; i > 0; i--)
+        if (best.ks[i] > CLUSTER_MIN_FLOORS && best.gfa - A[i] >= p.cap) {
+          best.ks[i]--;
+          best.gfa -= A[i];
+          changed = true;
+        }
+    }
+    return Math.min(...best.ks) >= CLUSTER_MIN_FLOORS ? best : null;
+  };
+
+  /**
+   * Towers on a podium footprint `fp` whose roof is at `z`. One tower at the back of the plot (the original
+   * massing) whenever it absorbs the GFA cap within TOWER_COMFORT_FLOORS; otherwise 2–4 towers, the fewest
+   * that get there, each ≤ MAX_TOWER_FLOORS.
+   */
+  const scheme = (fp: PathsD, z: number, podiumArea: number): TowerScheme => {
+    const deck = (k: number) => z + k * F.typical;
+    let one = oneTower((k) => towerPlate(fp, deck(k)), podiumArea);
+    const s = plateShape(one.plate, n);
+    const w = uvBounds(clipAbove(fp, planes21, deck(one.k) + PARAPET), n);
+    if (one.k && (s.area < 0.85 * s.du * s.dv || s.dv < 0.8 * Math.min(maxLen, w.vMax - w.vMin))) {
+      // The back strip tapers into a corner, or is much narrower than the plot: a full rectangle further
+      // forward, laid out at the height a full-size plate would need (and a few taller ones, where the plane
+      // pushes it back), when it holds the floor area in about as many floors.
+      const full = Math.ceil(Math.max(1, p.cap - podiumArea) / (depth * maxLen));
+      const refs = [...new Set([full, Math.round(1.5 * full), 2 * full, TOWER_COMFORT_FLOORS])].filter((k) => k < one.k);
+      for (const k of refs) {
+        const slot = towerSlotter(clipAbove(fp, planes21, deck(k) + PARAPET), n, depth)(1)[0];
+        if (!slot) continue;
+        const Q = intersectD(fp, [slot.rect], FillRule.NonZero, PREC);
+        const alt = oneTower((j) => clipAbove(Q, planes21, deck(j) + PARAPET), podiumArea);
+        const gain = Math.min(alt.gfa, p.cap) - Math.min(one.gfa, p.cap);
+        if (alt.k && alt.k <= one.k + 3 && (gain > 1 || (gain >= -0.03 * Math.min(one.gfa, p.cap) && alt.k < one.k))) one = alt;
+      }
+    }
+    const solo: TowerScheme = { regions: [one.plate], levels: Array.from({ length: one.k }, () => one.plate) };
+    // one tower is enough, or a room cap rather than the FAR limits the programme
+    if (!one.k || (one.gfa >= p.cap - 1 && one.k <= TOWER_COMFORT_FLOORS) || Number.isFinite(mainLimit(p))) return solo;
+    // 2–4 towers, laid out under the plane at the height of a comfortable tower
+    const slotsFor = towerSlotter(clipAbove(fp, planes21, deck(TOWER_COMFORT_FLOORS) + PARAPET), n, depth);
+    let best = solo;
+    let bestGfa = one.gfa;
+    for (let N = 2; N <= MAX_TOWERS; N++) {
+      const slots = slotsFor(N);
+      if (slots.length < N) break;
+      const c = cluster(fp, slots, deck, podiumArea);
+      if (!c) continue;
+      const sch: TowerScheme = {
+        regions: slots.map((sl) => [sl.rect]),
+        levels: Array.from({ length: c.K }, (_, j) => c.plates.flatMap((pl, i) => (c.ks[i] > j ? pl : []))),
+      };
+      if (c.gfa >= p.cap - 1 && c.K <= TOWER_COMFORT_FLOORS) return sch;
+      if (c.gfa > bestGfa * 1.02) {
+        best = sch;
+        bestGfa = c.gfa;
+      }
+    }
+    return best;
+  };
+
+  let lastScheme: TowerScheme | null = null;
   const build = (fp: PathsD, pk: number): Plate[] => {
     const plates: Plate[] = [];
     let z = 0;
@@ -787,31 +1123,21 @@ export function towerDesign(input: SiteInput, a: SiteAnalysis, env: Envelope): D
       plates.push({ rings, z0: z, z1: z + h, part: 'podium' });
       z += h;
     }
-    // tower: extruded plate sized at its own top; pick the floor count that maximises area under the cap
-    const podiumArea = plates.reduce((s, pl) => s + area(pl.rings), 0);
-    let bestN = 0;
-    let bestPlate: PathsD = [];
-    let bestGfa = 0;
-    for (let k = 1; k <= 90; k++) {
-      const plate = towerPlate(fp, z + k * F.typical);
-      const A = area(plate);
-      if (A < 150) break;
-      const g = podiumArea + k * A;
-      if (g > bestGfa) {
-        bestGfa = g;
-        bestN = k;
-        bestPlate = plate;
-      }
-      if (g >= p.cap + A) break;
-    }
-    for (let k = 0; k < bestN; k++) plates.push({ rings: bestPlate, z0: z + k * F.typical, z1: z + (k + 1) * F.typical, part: 'tower' });
+    const sch = scheme(
+      fp,
+      z,
+      plates.reduce((s, pl) => s + area(pl.rings), 0),
+    );
+    lastScheme = sch;
+    sch.levels.forEach((rings, k) => plates.push({ rings, z0: z + k * F.typical, z1: z + (k + 1) * F.typical, part: 'tower' }));
     return plates;
   };
 
-  let chosen: { floors: Floor[]; ok: boolean; pk: number; shortfall: number } | null = null;
-  for (let pk = 1; pk <= 8; pk++) {
+  type Candidate = { floors: Floor[]; ok: boolean; pk: number; shortfall: number; scheme: TowerScheme | null };
+  const solve = (pk: number): Candidate => {
     let ok = false;
     let shortfall = 0;
+    lastScheme = null;
     const stack = (fp: PathsD) => {
       const s = solveStack(p, build(fp, pk));
       ok = s.ok;
@@ -819,9 +1145,19 @@ export function towerDesign(input: SiteInput, a: SiteAnalysis, env: Envelope): D
       return s.floors;
     };
     const r = plantedLimited(input, p, coverageLimited(p, base, stack), stack);
-    const cand = { floors: r.floors, ok, pk, shortfall };
-    if (!chosen || (ok && !chosen.ok) || (!ok && !chosen.ok && shortfall < chosen.shortfall)) chosen = cand;
-    if (ok) break;
+    return { floors: r.floors, ok, pk, shortfall, scheme: lastScheme as TowerScheme | null };
+  };
+  let chosen: Candidate | null = null;
+  for (let pk = 1; pk <= 8; pk++) {
+    const cand = solve(pk);
+    if (!chosen || (cand.ok && !chosen.ok) || (!cand.ok && !chosen.ok && cand.shortfall < chosen.shortfall)) chosen = cand;
+    if (!cand.ok) continue;
+    // a large plot carrying a tower cluster: a 3-storey podium reads as a base rather than a thin slab
+    if (pk === 1 && p.site > LARGE_PLOT && (cand.scheme?.regions.length ?? 0) > 1) {
+      const taller = solve(2);
+      if (taller.ok && taller.floors.some((f) => f.part === 'tower')) chosen = taller;
+    }
+    break;
   }
   if (!chosen || !chosen.floors.some((f) => f.part === 'tower')) {
     const capHit = chosen && chosen.floors.length && totalsOf(p, chosen.floors).gfa >= p.cap - 50;
@@ -835,34 +1171,63 @@ export function towerDesign(input: SiteInput, a: SiteAnalysis, env: Envelope): D
         : 'The 6 m insets and the 2 : 1 plane leave no room for a tower floor plate',
     );
   }
-  const crown = towerCrown(chosen.floors, n);
+  const regions = chosen.scheme?.regions ?? [];
+  const crown = towerCrown(chosen.floors, n, regions);
   const floors = crown?.floors ?? chosen.floors;
   const tt = totalsOf(p, floors);
   const towerFloors = floors.filter((f) => f.part === 'tower');
+  const perTower = regions.length > 1 ? floorsPerTower(floors, regions).filter((c) => c > 0) : [towerFloors.length];
+  const N = perTower.length;
   const lowNote =
     tt.deck < HIGH_RISE_H && tt.grossAll < EXTRA_LARGE_GFA
       ? [
           'This scheme stays below 23 m and 10,000 m² because a cap binds first, so it pays the 6 m setbacks without needing them; the mid-rise block is the better fit here.',
         ]
       : [];
-  const notes = [
-    ...lowNote,
-    `Podium: ground lobby + ${chosen.pk} floor${chosen.pk === 1 ? '' : 's'} (parking first, the rest ${input.type === 'condo' ? 'units' : input.type === 'hotel' ? 'rooms' : 'offices'}); tower ${towerFloors.length} floors × ${fmt(towerFloors[0]?.area ?? 0)} m², ${depth} m deep, set at the back of the plot where the 2 : 1 plane is highest.`,
+  const podiumUse = `parking first, the rest ${input.type === 'condo' ? 'units' : input.type === 'hotel' ? 'rooms' : 'offices'}`;
+  const podiumNote = `Podium: ground lobby + ${chosen.pk} floor${chosen.pk === 1 ? '' : 's'} (${podiumUse})`;
+  const towerArea = towerFloors.reduce((s, f) => s + f.area, 0);
+  const tallest = MAX_TOWER_FLOORS * F.typical;
+  const notes = [...lowNote];
+  if (N > 1) {
+    // the lowest tower level holds every tower of the cluster
+    notes.push(
+      `${podiumNote}; ${N} towers of ${perTower.join(' / ')} floors on ≈ ${fmt(towerFloors[0].area / N)} m² plates, ${depth} m deep and ≥ ${TOWER_GAP} m apart, toward the back of the plot where the 2 : 1 plane is highest.`,
+      `Cluster: on one ${depth} × ${maxLen} m plate the tower floors would stack ${Math.ceil(towerArea / (depth * maxLen))} storeys high; towers here stop at ${MAX_TOWER_FLOORS} floors (≈ ${fmt(tallest)} m), so the floor area splits into ${N} towers stepping down from the tallest, with daylight and views between them.`,
+    );
+  } else {
+    notes.push(
+      `${podiumNote}; tower ${towerFloors.length} floors × ${fmt(towerFloors[0]?.area ?? 0)} m², ${depth} m deep, set at the back of the plot where the 2 : 1 plane is highest.`,
+    );
+    if (towerFloors.length >= MAX_TOWER_FLOORS && tt.gfa < p.cap - 50)
+      notes.push(
+        `The tower stops at ${MAX_TOWER_FLOORS} floors (≈ ${fmt(tallest)} m), a realistic Bangkok high-rise; there is no room for a second tower ≥ ${TOWER_GAP} m away, so ${fmt(p.cap - tt.gfa)} m² of the GFA cap stays unused.`,
+      );
+  }
+  notes.push(
     input.toggles.fireRoadPlanted
       ? 'The 6 m clear band around the building doubles as the fire-engine road, in grass-block counted as planted (Assumptions).'
       : 'The 6 m clear band around the building doubles as the fire-engine road (paved, uncovered); the planted open space lies beyond it, so the podium is pulled in where needed.',
-  ];
+  );
   if (crown)
     notes.splice(
       notes.length - 1,
       0,
-      `Crown: the top ${crown.count} floors step back ${fmt(crown.inset, 1)} m from the street face, giving a ${crown.count}-storey-high ${fmt(crown.terrace)} m² sky terrace; the roof still clears a 10 × 10 m pad.`,
+      N > 1
+        ? `Crowns: the top ${crown.count} floors of ${crown.towers === N ? 'each tower' : `${crown.towers} of the towers`} step back ${fmt(crown.inset, 1)} m from the street face, giving ${fmt(crown.terrace)} m² of sky terraces; the tallest roof still clears a 10 × 10 m pad.`
+        : `Crown: the top ${crown.count} floors step back ${fmt(crown.inset, 1)} m from the street face, giving a ${crown.count}-storey-high ${fmt(crown.terrace)} m² sky terrace; the roof still clears a 10 × 10 m pad.`,
     );
+  const clusterName = N === 2 ? 'Twin towers' : `${N}-tower cluster`;
   return finish(
     {
       id: 'tower',
-      name,
-      tagline: crown ? 'Parking podium + slender tower with a stepped sky-terrace crown, envelope C' : tagline,
+      name: N > 1 ? `${clusterName} on podium` : name,
+      tagline:
+        N > 1
+          ? `Parking podium + ${N === 2 ? 'twin towers' : `${N} towers`} stepping down from ${perTower[0]} floors${crown ? ', sky-terrace crowns' : ''}, envelope C`
+          : crown
+            ? 'Parking podium + slender tower with a stepped sky-terrace crown, envelope C'
+            : tagline,
       regime: 'C',
       feasible: true,
       floors,
@@ -880,8 +1245,14 @@ export function towerDesign(input: SiteInput, a: SiteAnalysis, env: Envelope): D
 /**
  * Tower crown: with ≥ 10 tower floors, the top 2 (3 from 16 floors) step back ~3 m from the street face
  * of the typical plate, as sky terraces. Skipped if the top plate would lose its 10 × 10 m roof pad.
+ * With a cluster (`regions`), every tower of ≥ 10 floors gets its own crown, cut from its own street face.
  */
-function towerCrown(floors: Floor[], n: XY): { floors: Floor[]; count: number; inset: number; terrace: number } | null {
+function towerCrown(
+  floors: Floor[],
+  n: XY,
+  regions: PathsD[] = [],
+): { floors: Floor[]; count: number; inset: number; terrace: number; towers: number } | null {
+  if (regions.length > 1) return clusterCrown(floors, n, regions);
   const idx = floors.flatMap((f, i) => (f.part === 'tower' ? [i] : []));
   if (idx.length < 10 || idx[idx.length - 1] !== floors.length - 1) return null;
   const count = idx.length >= 16 ? 3 : 2;
@@ -903,9 +1274,51 @@ function towerCrown(floors: Floor[], n: XY): { floors: Floor[]; count: number; i
     if (ok) terrace = floors[crown[0]].area - out[crown[0]].area;
     if (!ok || terrace < 1) continue;
     if (inradius(ringsToPaths(out[out.length - 1].rings)) < 5.05) continue;
-    return { floors: out, count, inset, terrace };
+    return { floors: out, count, inset, terrace, towers: 1 };
   }
   return null;
+}
+
+function clusterCrown(floors: Floor[], n: XY, regions: PathsD[]) {
+  const idx = floors.flatMap((f, i) => (f.part === 'tower' ? [i] : []));
+  if (!idx.length || idx[idx.length - 1] !== floors.length - 1) return null;
+  const per = regions.map(() => [] as number[]);
+  for (const i of idx)
+    for (const r of floors[i].rings) {
+      const o = ownerOf(r, regions);
+      if (o < 0) return null;
+      if (per[o][per[o].length - 1] !== i) per[o].push(i);
+    }
+  const out = floors.slice();
+  const mine = (i: number, ti: number) => ringsToPaths(out[i].rings.filter((r) => ownerOf(r, regions) === ti));
+  const others = (i: number, ti: number) => ringsToPaths(out[i].rings.filter((r) => ownerOf(r, regions) !== ti));
+  let terrace = 0;
+  let towers = 0;
+  let count = 0;
+  let inset = 0;
+  per.forEach((fl, ti) => {
+    if (fl.length < 10) return;
+    const c = fl.length >= 16 ? 3 : 2;
+    const crown = fl.slice(-c);
+    const uFront = uvBounds(mine(fl[fl.length - c - 1], ti), n).uMin;
+    for (const d of [3, 2.5]) {
+      const cuts = crown.map((i) => stepBack(mine(i, ti), n, d, uFront, 0.6));
+      if (cuts.some((x) => !x)) continue;
+      const deck = area(mine(crown[0], ti)) - area(cuts[0]!);
+      if (deck < 1) continue;
+      const top = crown[crown.length - 1];
+      if (top === floors.length - 1 && inradius([...others(top, ti), ...cuts[cuts.length - 1]!]) < 5.05) continue;
+      crown.forEach((i, k) => (out[i] = reshapeFloor(out[i], [...others(i, ti), ...cuts[k]!])));
+      terrace += deck;
+      if (!towers) {
+        count = c;
+        inset = d;
+      }
+      towers++;
+      break;
+    }
+  });
+  return towers ? { floors: out, count, inset, terrace, towers } : null;
 }
 
 // ------------------------------------------------------------------------------------------- checks
