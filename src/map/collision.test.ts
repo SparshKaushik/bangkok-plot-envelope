@@ -1,5 +1,18 @@
-import { describe, expect, it } from 'vitest';
-import { detectCollisions, mergeById, ringToRingDistance, type ContextBuilding } from './collision';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as THREE from 'three';
+import { detectCollisions, mergeById, ringToRingDistance, type ContextBuilding, type OnSiteBuilding } from './collision';
+import { buildingLayerState, BUILDING_PALETTE, COLLISION_COLORS, isMapTheme } from './buildings';
+import {
+  craneStation,
+  createDemolitionController,
+  DEMOLITION_VARIANTS,
+  footprintCentre,
+  MINION_COUNT,
+  STAGGER_S,
+  VARIANT_DURATION,
+  type DemolitionVariant,
+} from './demolition';
+import type { ThreeLayer } from './threeLayer';
 import type { XY } from '../geo/local';
 
 const rect = (x0: number, y0: number, x1: number, y1: number): XY[] => [
@@ -196,5 +209,200 @@ describe('ringToRingDistance', () => {
   it('is zero for crossing rings and the gap otherwise', () => {
     expect(ringToRingDistance(rect(0, 0, 10, 10), rect(5, 5, 15, 15))).toBe(0);
     expect(ringToRingDistance(rect(0, 0, 10, 10), rect(12, 0, 20, 10))).toBeCloseTo(2, 9);
+  });
+});
+
+/** The literal id list of an `['in', ['get', 'id'], ['literal', ids]]` filter. */
+const idsOf = (f: unknown): string[] => ((f as unknown[])[2] as unknown[])[1] as string[];
+/** Ids hidden by a base-layer filter (`['all', hasMeasured, ['!', ['in', …]]]`), [] when nothing is hidden. */
+const hiddenOf = (f: unknown): string[] => {
+  const a = f as unknown[];
+  if (a[0] !== 'all') return [];
+  return idsOf((a[2] as unknown[])[1]);
+};
+
+describe('buildingLayerState', () => {
+  it('draws each building in exactly one layer: hover over on-site over nearby, demolished in none', () => {
+    const st = buildingLayerState(['gone'], { onSiteIds: ['a', 'b', 'gone'], nearbyIds: ['b', 'c', 'gone'], hoveredId: 'a' });
+    expect(st.ids).toEqual({ onSite: ['b'], nearby: ['c'], hover: ['a'] });
+    expect(idsOf(st.onSite)).toEqual(['b']);
+    expect(idsOf(st.nearby)).toEqual(['c']);
+    expect(idsOf(st.hover)).toEqual(['a']);
+    expect(hiddenOf(st.measured).sort()).toEqual(['a', 'b', 'c', 'gone']);
+    expect(hiddenOf(st.estimated).sort()).toEqual(['a', 'b', 'c', 'gone']);
+  });
+
+  it('colours the hovered building rose on site and cyan as a neighbour; never highlights a demolished one', () => {
+    expect(buildingLayerState([], { onSiteIds: ['a'], nearbyIds: ['n'], hoveredId: 'a' }).hoverColor).toBe(COLLISION_COLORS.hoverOnSite);
+    expect(buildingLayerState([], { onSiteIds: ['a'], nearbyIds: ['n'], hoveredId: 'n' }).hoverColor).toBe(COLLISION_COLORS.hoverNearby);
+    expect(buildingLayerState(['a'], { onSiteIds: ['a'], nearbyIds: [], hoveredId: 'a' }).ids.hover).toEqual([]);
+  });
+
+  it('hides nothing with no highlights and no demolitions', () => {
+    const st = buildingLayerState([], { onSiteIds: [], nearbyIds: [], hoveredId: null });
+    expect(st.measured).toEqual(['any', ['has', 'height'], ['has', 'num_floors']]);
+    expect(st.ids).toEqual({ onSite: [], nearby: [], hover: [] });
+  });
+});
+
+describe('map themes', () => {
+  it('knows the satellite theme and styles its buildings as translucent glass', () => {
+    expect(isMapTheme('satellite')).toBe(true);
+    expect(isMapTheme('sepia')).toBe(false);
+    expect(BUILDING_PALETTE.satellite).toMatchObject({
+      measured: '#1e293b',
+      measuredOpacity: 0.58,
+      estimated: '#334155',
+      estimatedOpacity: 0.42,
+    });
+  });
+});
+
+describe('craneStation', () => {
+  it('parks on the hinted road beside the building, along the road', () => {
+    // Building centred at (0, 0), radius 10; road along x at y = -25.
+    const s = craneStation([0, 0], 10, { origin: [-50, -25], dir: [2, 0] }, [0, 0]);
+    expect(s.pos[0]).toBeCloseTo(0, 6);
+    expect(s.pos[1]).toBeCloseTo(-25, 6);
+    expect(s.roadDir).toEqual([1, 0]);
+  });
+
+  it('keeps clear of the footprint when the road runs through it, and pulls in from a far road', () => {
+    const near = craneStation([0, 0], 10, { origin: [0, 2], dir: [1, 0] }, [0, 0]);
+    expect(Math.hypot(...near.pos)).toBeCloseTo(16, 6);
+    const far = craneStation([0, 0], 10, { origin: [0, -200], dir: [1, 0] }, [0, 0]);
+    expect(Math.hypot(...far.pos)).toBeCloseTo(40, 6);
+  });
+
+  it('without a road, stands ~14 m out on the side away from the given point', () => {
+    const s = craneStation([30, 0], 5, null, [0, 0]);
+    expect(s.pos).toEqual([49, 0]);
+    expect(Math.abs(s.roadDir[0])).toBeCloseTo(0, 9); // road runs across the outward direction
+  });
+});
+
+describe('footprintCentre', () => {
+  it('finds the centroid and the enclosing radius', () => {
+    const { centre, radius } = footprintCentre([rect(0, 0, 20, 10)]);
+    expect(centre[0]).toBeCloseTo(10, 9);
+    expect(centre[1]).toBeCloseTo(5, 9);
+    expect(radius).toBeCloseTo(Math.hypot(10, 5), 9);
+  });
+});
+
+describe('createDemolitionController', () => {
+  let now = 0;
+  let queue: FrameRequestCallback[] = [];
+  const step = (ms: number) => {
+    const end = now + ms;
+    while (now < end) {
+      now = Math.min(end, now + 16);
+      const q = queue;
+      queue = [];
+      q.forEach((f) => f(now));
+    }
+  };
+  beforeEach(() => {
+    now = 1000;
+    queue = [];
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    vi.stubGlobal('requestAnimationFrame', (f: FrameRequestCallback) => (queue.push(f), queue.length));
+    vi.stubGlobal('cancelAnimationFrame', () => {});
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  const fakeThree = () => {
+    const root = new THREE.Group();
+    return { layer: { root, repaint: () => {} } as unknown as ThreeLayer, root };
+  };
+  const onSite = (id: string, ring: XY[], height = 24): OnSiteBuilding => ({
+    ...bldg(id, [ring], { height }),
+    overlapArea: 100,
+    overlapRatio: 1,
+  });
+  const meshCount = (o: THREE.Object3D, name: string) => o.getObjectByName(name);
+
+  it.each(DEMOLITION_VARIANTS.map((v) => [v]))('plays the %s variation to the end, then disposes and completes', (v) => {
+    const { layer, root } = fakeThree();
+    const ctl = createDemolitionController(layer);
+    ctl.forceVariant(v as DemolitionVariant);
+    const done = vi.fn();
+    ctl.play([onSite('a', rect(0, 0, 20, 14))], 'satellite', done, { origin: [-40, -12], dir: [1, 0] });
+    expect(root.children).toHaveLength(1);
+    expect(meshCount(root, `demolition-${v}`)).toBeTruthy();
+    if (v === 'minions') {
+      const inst = root.children[0].children.filter((c) => (c as THREE.InstancedMesh).isInstancedMesh) as THREE.InstancedMesh[];
+      // body, overalls, goggles, eyes, dark parts and hammers share 100 instances each; plus chips and dust
+      expect(inst.filter((m) => m.count === MINION_COUNT)).toHaveLength(6);
+    }
+    step(VARIANT_DURATION[v as DemolitionVariant] * 1000 - 100);
+    expect(done).not.toHaveBeenCalled();
+    expect(ctl.activeIds()).toEqual(['a']);
+    step(200);
+    expect(done).toHaveBeenCalledTimes(1);
+    expect(root.children).toHaveLength(0);
+    expect(ctl.activeIds()).toEqual([]);
+  });
+
+  it('runs overlapping plays concurrently, staggering buildings in one call', () => {
+    const { layer, root } = fakeThree();
+    const ctl = createDemolitionController(layer);
+    ctl.forceVariant('implosion');
+    const first = vi.fn();
+    const second = vi.fn();
+    ctl.play([onSite('a', rect(0, 0, 10, 10), 30), onSite('b', rect(20, 0, 30, 10), 10)], 'dark', first);
+    step(300);
+    ctl.play([onSite('c', rect(40, 0, 50, 10))], 'dark', second);
+    expect(root.children).toHaveLength(3);
+    expect(ctl.activeIds().sort()).toEqual(['a', 'b', 'c']);
+    // 'a' (tallest) ends at 1.4 s, 'b' 180 ms later; the first call completes only then.
+    step(1400 - 300 + 50);
+    expect(ctl.activeIds().sort()).toEqual(['b', 'c']);
+    expect(first).not.toHaveBeenCalled();
+    step(STAGGER_S * 1000);
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(second).not.toHaveBeenCalled();
+    step(400);
+    expect(second).toHaveBeenCalledTimes(1);
+    expect(root.children).toHaveLength(0);
+  });
+
+  it('cancels only the given ids, or everything without completing', () => {
+    const { layer, root } = fakeThree();
+    const ctl = createDemolitionController(layer);
+    const done = vi.fn();
+    ctl.play([onSite('a', rect(0, 0, 10, 10)), onSite('b', rect(20, 0, 30, 10))], 'light', done);
+    ctl.cancel(['a']);
+    expect(ctl.activeIds()).toEqual(['b']);
+    expect(root.children).toHaveLength(1);
+    step(3500);
+    expect(done).toHaveBeenCalledTimes(1); // 'b' finished
+    const later = vi.fn();
+    ctl.play([onSite('c', rect(0, 0, 10, 10))], 'light', later);
+    ctl.cancel();
+    step(3500);
+    expect(later).not.toHaveBeenCalled();
+    expect(root.children).toHaveLength(0);
+  });
+
+  it('picks the variation from Math.random per building', () => {
+    const { layer, root } = fakeThree();
+    const ctl = createDemolitionController(layer);
+    const roll = vi.spyOn(Math, 'random');
+    for (const [r, name] of [
+      [0.1, 'demolition-implosion'],
+      [0.5, 'demolition-crane'],
+      [0.9, 'demolition-minions'],
+    ] as const) {
+      roll.mockReturnValue(r);
+      ctl.play([onSite(name, rect(0, 0, 10, 10))], 'dark');
+      expect(root.children.at(-1)?.name).toBe(name);
+    }
+    expect(ctl.activeIds()).toHaveLength(3);
+    ctl.cancel();
+    expect(root.children).toHaveLength(0);
   });
 });

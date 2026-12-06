@@ -165,10 +165,24 @@ export function resolveBuildingsSource(): VectorSourceSpecification {
   return resolved;
 }
 
-export type MapTheme = 'dark' | 'light';
+export type MapTheme = 'dark' | 'light' | 'satellite';
+
+export const MAP_THEMES: readonly MapTheme[] = ['dark', 'light', 'satellite'];
+
+export const isMapTheme = (v: unknown): v is MapTheme => v === 'dark' || v === 'light' || v === 'satellite';
 
 /** Context building colours per basemap theme (also used by the 3D demolition replicas). */
-export const BUILDING_PALETTE = {
+export const BUILDING_PALETTE: Record<
+  MapTheme,
+  {
+    commercial: string;
+    residential: string;
+    measured: string;
+    estimated: string;
+    measuredOpacity: number;
+    estimatedOpacity: number;
+  }
+> = {
   dark: {
     // slate/steel by class for measured buildings, a flatter charcoal for estimated ones
     commercial: '#2c364d',
@@ -187,6 +201,27 @@ export const BUILDING_PALETTE = {
     measuredOpacity: 0.92,
     estimatedOpacity: 0.75,
   },
+  satellite: {
+    // semi-translucent dark architectural glass: the imagery shows through, the heights still read
+    commercial: '#1e293b',
+    residential: '#1e293b',
+    measured: '#1e293b',
+    estimated: '#334155',
+    measuredOpacity: 0.58,
+    estimatedOpacity: 0.42,
+  },
+};
+
+/** Collision highlight colours (on-map counterpart of the collision card). */
+export const COLLISION_COLORS = {
+  onSite: '#f97316',
+  onSiteOpacity: 0.85,
+  nearby: '#eab308',
+  nearbyOpacity: 0.55,
+  /** Hovered building: rose when it stands on the plot, cyan when it is a neighbour. */
+  hoverOnSite: '#fb7185',
+  hoverNearby: '#38bdf8',
+  hoverOpacity: 0.95,
 } as const;
 
 function measuredColor(theme: MapTheme): ExpressionSpecification {
@@ -203,6 +238,9 @@ function measuredColor(theme: MapTheme): ExpressionSpecification {
 }
 
 export const BUILDING_LAYERS = ['bldg-measured', 'bldg-estimated'] as const;
+export const COLLISION_LAYERS = ['bldg-collide-onsite', 'bldg-collide-nearby', 'bldg-collide-hover'] as const;
+/** Every layer that draws an Overture building (for hover tooltips). */
+export const ALL_BUILDING_LAYERS = [...BUILDING_LAYERS, ...COLLISION_LAYERS] as const;
 
 /** Layer filters for the context buildings, hiding the given building ids (e.g. demolished on site). */
 export function buildingFilters(hiddenIds: readonly string[] = []): { measured: FilterSpecification; estimated: FilterSpecification } {
@@ -212,31 +250,101 @@ export function buildingFilters(hiddenIds: readonly string[] = []): { measured: 
   return { measured: ['all', hasMeasured, visible], estimated: ['all', notMeasured, visible] };
 }
 
-/** Hide (or, with no ids, show again) context buildings by Overture id. No-op before the layers exist. */
-export function setHiddenBuildings(map: MLMap, hiddenIds: readonly string[]) {
-  const f = buildingFilters(hiddenIds);
-  if (map.getLayer('bldg-measured')) map.setFilter('bldg-measured', f.measured);
-  if (map.getLayer('bldg-estimated')) map.setFilter('bldg-estimated', f.estimated);
+export interface CollisionHighlights {
+  onSiteIds: readonly string[];
+  nearbyIds: readonly string[];
+  hoveredId: string | null;
 }
 
-export function addOvertureBuildings(map: MLMap, source: VectorSourceSpecification, beforeId?: string, theme: MapTheme = 'dark') {
+export const NO_HIGHLIGHTS: CollisionHighlights = { onSiteIds: [], nearbyIds: [], hoveredId: null };
+
+export interface BuildingLayerState {
+  /** Base layer filters (hide demolished and highlighted ids: each building is drawn by exactly one layer). */
+  measured: FilterSpecification;
+  estimated: FilterSpecification;
+  onSite: FilterSpecification;
+  nearby: FilterSpecification;
+  hover: FilterSpecification;
+  /** Colour of the hover layer. */
+  hoverColor: string;
+  /** Ids each highlight layer draws, for tests and debugging. */
+  ids: { onSite: string[]; nearby: string[]; hover: string[] };
+}
+
+const idIn = (ids: readonly string[]): FilterSpecification => ['in', ['get', 'id'], ['literal', [...ids]]];
+
+/**
+ * Filters for the base and highlight layers. Demolished ids are drawn by none of them; a hovered id only by
+ * the hover layer; an on-site id never by the nearby layer.
+ */
+export function buildingLayerState(demolishedIds: readonly string[], h: CollisionHighlights): BuildingLayerState {
+  const gone = new Set(demolishedIds);
+  const hover = h.hoveredId != null && !gone.has(h.hoveredId) ? [h.hoveredId] : [];
+  const taken = new Set([...gone, ...hover]);
+  const onSite = [...new Set(h.onSiteIds)].filter((id) => !taken.has(id));
+  onSite.forEach((id) => taken.add(id));
+  const nearby = [...new Set(h.nearbyIds)].filter((id) => !taken.has(id));
+  const base = buildingFilters([...gone, ...hover, ...onSite, ...nearby]);
+  const hoverIsOnSite = h.hoveredId != null && h.onSiteIds.includes(h.hoveredId);
+  return {
+    ...base,
+    onSite: idIn(onSite),
+    nearby: idIn(nearby),
+    hover: idIn(hover),
+    hoverColor: hoverIsOnSite ? COLLISION_COLORS.hoverOnSite : COLLISION_COLORS.hoverNearby,
+    ids: { onSite, nearby, hover },
+  };
+}
+
+/** Apply demolished ids and collision highlights to the building layers. No-op for layers not yet added. */
+export function applyBuildingState(map: MLMap, demolishedIds: readonly string[], highlights: CollisionHighlights = NO_HIGHLIGHTS) {
+  const st = buildingLayerState(demolishedIds, highlights);
+  const set = (id: string, f: FilterSpecification) => map.getLayer(id) && map.setFilter(id, f);
+  set('bldg-measured', st.measured);
+  set('bldg-estimated', st.estimated);
+  set('bldg-collide-onsite', st.onSite);
+  set('bldg-collide-nearby', st.nearby);
+  set('bldg-collide-hover', st.hover);
+  if (map.getLayer('bldg-collide-hover')) map.setPaintProperty('bldg-collide-hover', 'fill-extrusion-color', st.hoverColor);
+}
+
+/** Hide (or, with no ids, show again) context buildings by Overture id. No-op before the layers exist. */
+export function setHiddenBuildings(map: MLMap, hiddenIds: readonly string[], highlights: CollisionHighlights = NO_HIGHLIGHTS) {
+  applyBuildingState(map, hiddenIds, highlights);
+}
+
+/**
+ * Context buildings plus the collision highlight layers. With no `beforeId` they go on top of every basemap
+ * layer, so no road, bridge or viaduct line can draw over a building.
+ */
+export function addOvertureBuildings(
+  map: MLMap,
+  source: VectorSourceSpecification,
+  beforeId?: string,
+  theme: MapTheme = 'dark',
+  state: { demolishedIds?: readonly string[]; highlights?: CollisionHighlights } = {},
+) {
   const pal = BUILDING_PALETTE[theme];
   if (!map.getSource('overture-buildings')) map.addSource('overture-buildings', source);
+  const st = buildingLayerState(state.demolishedIds ?? [], state.highlights ?? NO_HIGHLIGHTS);
   const common = {
     source: 'overture-buildings',
     'source-layer': 'building',
     minzoom: 14,
+  } as const;
+  const shape = {
+    'fill-extrusion-height': buildingHeight,
+    'fill-extrusion-base': buildingBase,
   } as const;
   map.addLayer(
     {
       id: 'bldg-measured',
       type: 'fill-extrusion',
       ...common,
-      filter: hasMeasured,
+      filter: st.measured,
       paint: {
         'fill-extrusion-color': measuredColor(theme),
-        'fill-extrusion-height': buildingHeight,
-        'fill-extrusion-base': buildingBase,
+        ...shape,
         'fill-extrusion-opacity': pal.measuredOpacity,
         'fill-extrusion-vertical-gradient': true,
       },
@@ -248,15 +356,37 @@ export function addOvertureBuildings(map: MLMap, source: VectorSourceSpecificati
       id: 'bldg-estimated',
       type: 'fill-extrusion',
       ...common,
-      filter: ['!', hasMeasured],
+      filter: st.estimated,
       paint: {
         'fill-extrusion-color': pal.estimated,
-        'fill-extrusion-height': buildingHeight,
-        'fill-extrusion-base': buildingBase,
+        ...shape,
         'fill-extrusion-opacity': pal.estimatedOpacity,
         'fill-extrusion-vertical-gradient': true,
       },
     },
     beforeId,
   );
+  const C = COLLISION_COLORS;
+  const highlight: [id: string, filter: FilterSpecification, color: string, opacity: number][] = [
+    ['bldg-collide-nearby', st.nearby, C.nearby, C.nearbyOpacity],
+    ['bldg-collide-onsite', st.onSite, C.onSite, C.onSiteOpacity],
+    ['bldg-collide-hover', st.hover, st.hoverColor, C.hoverOpacity],
+  ];
+  for (const [id, filter, color, opacity] of highlight) {
+    map.addLayer(
+      {
+        id,
+        type: 'fill-extrusion',
+        ...common,
+        filter,
+        paint: {
+          'fill-extrusion-color': color,
+          ...shape,
+          'fill-extrusion-opacity': opacity,
+          'fill-extrusion-vertical-gradient': id !== 'bldg-collide-hover',
+        },
+      },
+      beforeId,
+    );
+  }
 }

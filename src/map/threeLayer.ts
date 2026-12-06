@@ -5,6 +5,7 @@
 import * as THREE from 'three';
 import { MercatorCoordinate, type CustomLayerInterface, type CustomRenderMethodInput, type Map as MLMap } from 'maplibre-gl';
 import type { LngLat } from '../geo/local';
+import type { MapTheme } from './buildings';
 
 export class ThreeLayer implements CustomLayerInterface {
   readonly id: string;
@@ -23,7 +24,7 @@ export class ThreeLayer implements CustomLayerInterface {
   private hemi = new THREE.HemisphereLight();
   private sun = new THREE.DirectionalLight();
   private rim = new THREE.DirectionalLight();
-  private theme: 'dark' | 'light' = 'dark';
+  private theme: MapTheme = 'dark';
 
   constructor(id = 'three-layer') {
     this.id = id;
@@ -39,10 +40,21 @@ export class ThreeLayer implements CustomLayerInterface {
    * south-west and a cool rim from the north-east so facades and slab edges separate.
    * Light: bright daylight studio for the pale basemap, a neutral sky with warm bounce from the ground, a
    * higher white-warm sun and a soft cool rim; lower overall gain so translucent volumes don't wash out.
+   * Satellite: crisp midday sun over aerial imagery: a clear-sky fill with a green-grey ground bounce, a
+   * high near-white sun and a cool rim, a touch brighter than light so volumes pop off the darker photo.
    */
-  setTheme(theme: 'dark' | 'light') {
+  setTheme(theme: MapTheme) {
     this.theme = theme;
-    if (theme === 'light') {
+    if (theme === 'satellite') {
+      this.hemi.color.set(0xeef4ff);
+      this.hemi.groundColor.set(0x8c8a78);
+      this.hemi.intensity = 2.0;
+      this.sun.color.set(0xfff6e8);
+      this.sun.intensity = 1.9;
+      this.sun.position.set(-0.45, -0.6, 1.3);
+      this.rim.color.set(0xd6e6ff);
+      this.rim.intensity = 0.55;
+    } else if (theme === 'light') {
       this.hemi.color.set(0xf4f7fb);
       this.hemi.groundColor.set(0xb8ab98);
       this.hemi.intensity = 1.9;
@@ -64,7 +76,7 @@ export class ThreeLayer implements CustomLayerInterface {
     this.map?.triggerRepaint();
   }
 
-  getTheme(): 'dark' | 'light' {
+  getTheme(): MapTheme {
     return this.theme;
   }
 
