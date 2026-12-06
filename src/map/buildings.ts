@@ -49,20 +49,6 @@ export interface HeightInfo {
   source: string;
 }
 
-/** The height chain without the source lookup (no JSON parsing), cheap enough for bulk geometry. */
-export function heightChain(p: Record<string, unknown>): Omit<HeightInfo, 'source'> {
-  if (p.height != null && Number.isFinite(Number(p.height))) return { height: Number(p.height), estimated: false, basis: 'mapped height' };
-  if (p.num_floors != null && Number.isFinite(Number(p.num_floors)))
-    return { height: Number(p.num_floors) * FLOOR_HEIGHT, estimated: false, basis: `${p.num_floors} floors × ${FLOOR_HEIGHT} m` };
-  const cls = String(p.class ?? '');
-  const sub = String(p.subtype ?? '');
-  const c = CLASS_DEFAULTS.find(([k]) => k.includes(cls));
-  if (c) return { height: c[1], estimated: true, basis: `default for class “${cls}”` };
-  const st = SUBTYPE_DEFAULTS.find(([k]) => k === sub);
-  if (st) return { height: st[1], estimated: true, basis: `default for “${sub}” buildings` };
-  return { height: UNKNOWN_DEFAULT, estimated: true, basis: 'no height data; generic default' };
-}
-
 /** Same chain as the style expression, for the hover tooltip. */
 export function heightInfo(p: Record<string, unknown>): HeightInfo {
   let source = String(p['@geometry_source'] ?? 'unknown source');
@@ -73,20 +59,17 @@ export function heightInfo(p: Record<string, unknown>): HeightInfo {
   } catch {
     /* keep geometry source */
   }
-  return { ...heightChain(p), source };
-}
-
-const finiteOrNull = (v: unknown): number | null => (v != null && v !== '' && Number.isFinite(Number(v)) ? Number(v) : null);
-
-/**
- * Ground-to-underside height of a building part (bridges, overhangs): `min_height`, else `min_floor` × 3.3 m,
- * else 0. The JS twin of the `fill-extrusion-base` expression, for the satellite-draped 3D buildings.
- */
-export function buildingBaseHeight(p: Record<string, unknown>): number {
-  const mh = finiteOrNull(p.min_height);
-  if (mh != null) return mh;
-  const mf = finiteOrNull(p.min_floor);
-  return mf != null ? mf * FLOOR_HEIGHT : 0;
+  if (p.height != null && Number.isFinite(Number(p.height)))
+    return { height: Number(p.height), estimated: false, basis: 'mapped height', source };
+  if (p.num_floors != null && Number.isFinite(Number(p.num_floors)))
+    return { height: Number(p.num_floors) * FLOOR_HEIGHT, estimated: false, basis: `${p.num_floors} floors × ${FLOOR_HEIGHT} m`, source };
+  const cls = String(p.class ?? '');
+  const sub = String(p.subtype ?? '');
+  const c = CLASS_DEFAULTS.find(([k]) => k.includes(cls));
+  if (c) return { height: c[1], estimated: true, basis: `default for class “${cls}”`, source };
+  const st = SUBTYPE_DEFAULTS.find(([k]) => k === sub);
+  if (st) return { height: st[1], estimated: true, basis: `default for “${sub}” buildings`, source };
+  return { height: UNKNOWN_DEFAULT, estimated: true, basis: 'no height data; generic default', source };
 }
 
 export const buildingHeight: ExpressionSpecification = [
@@ -219,14 +202,13 @@ export const BUILDING_PALETTE: Record<
     estimatedOpacity: 0.75,
   },
   satellite: {
-    // Buildings near the camera are satellite-draped 3D models (satelliteBuildings.ts); the rest are
-    // sunlit stone / concrete so they still read crisply in 3D over the darker aerial photo.
-    commercial: '#cfd2d6',
-    residential: '#d6d0c6',
-    measured: '#d2cec6',
-    estimated: '#bcc3ce',
+    // clean sunlit architectural stone massing so surrounding 3D context reads clearly over aerial imagery
+    commercial: '#d8d5ce',
+    residential: '#dcd9d2',
+    measured: '#d6d3cc',
+    estimated: '#c3c8d0',
     measuredOpacity: 0.88,
-    estimatedOpacity: 0.76,
+    estimatedOpacity: 0.74,
   },
 };
 
@@ -260,22 +242,12 @@ export const COLLISION_LAYERS = ['bldg-collide-onsite', 'bldg-collide-nearby', '
 /** Every layer that draws an Overture building (for hover tooltips). */
 export const ALL_BUILDING_LAYERS = [...BUILDING_LAYERS, ...COLLISION_LAYERS] as const;
 
-/**
- * Layer filters for the context buildings, hiding the given building ids (e.g. demolished on site) and the
- * ids drawn as satellite-draped 3D models. Those can be ~1,000 ids, so they are a `match` (a hash lookup per
- * feature when MapLibre lays out a tile) rather than an `in` over a literal array (a scan per feature).
- */
-export function buildingFilters(
-  hiddenIds: readonly string[] = [],
-  texturedIds: readonly string[] = [],
-): { measured: FilterSpecification; estimated: FilterSpecification } {
+/** Layer filters for the context buildings, hiding the given building ids (e.g. demolished on site). */
+export function buildingFilters(hiddenIds: readonly string[] = []): { measured: FilterSpecification; estimated: FilterSpecification } {
   const notMeasured: ExpressionSpecification = ['!', hasMeasured];
-  const clauses: ExpressionSpecification[] = [];
-  if (hiddenIds.length) clauses.push(['!', ['in', ['get', 'id'], ['literal', [...hiddenIds]]]]);
-  const textured = [...new Set(texturedIds.map(String))];
-  if (textured.length) clauses.push(['match', ['get', 'id'], textured, false, true]);
-  if (!clauses.length) return { measured: hasMeasured, estimated: notMeasured };
-  return { measured: ['all', hasMeasured, ...clauses], estimated: ['all', notMeasured, ...clauses] };
+  if (!hiddenIds.length) return { measured: hasMeasured, estimated: notMeasured };
+  const visible: ExpressionSpecification = ['!', ['in', ['get', 'id'], ['literal', [...hiddenIds]]]];
+  return { measured: ['all', hasMeasured, visible], estimated: ['all', notMeasured, visible] };
 }
 
 export interface CollisionHighlights {
@@ -297,33 +269,22 @@ export interface BuildingLayerState {
   hoverColor: string;
   /** Ids each highlight layer draws, for tests and debugging. */
   ids: { onSite: string[]; nearby: string[]; hover: string[] };
-  /** Ids the base layers leave to the satellite-draped 3D models (not already hidden for another reason). */
-  textured: string[];
 }
 
 const idIn = (ids: readonly string[]): FilterSpecification => ['in', ['get', 'id'], ['literal', [...ids]]];
 
 /**
  * Filters for the base and highlight layers. Demolished ids are drawn by none of them; a hovered id only by
- * the hover layer; an on-site id never by the nearby layer. `texturedIds` (satellite-draped 3D models, drawn
- * by `SatelliteBuildingsLayer`) are left out of the base layers so no building is drawn twice (no z-fighting);
- * the highlight layers still draw them if highlighted (the draped layer leaves those out itself).
+ * the hover layer; an on-site id never by the nearby layer.
  */
-export function buildingLayerState(
-  demolishedIds: readonly string[],
-  h: CollisionHighlights,
-  texturedIds: readonly string[] = [],
-): BuildingLayerState {
+export function buildingLayerState(demolishedIds: readonly string[], h: CollisionHighlights): BuildingLayerState {
   const gone = new Set(demolishedIds);
   const hover = h.hoveredId != null && !gone.has(h.hoveredId) ? [h.hoveredId] : [];
   const taken = new Set([...gone, ...hover]);
   const onSite = [...new Set(h.onSiteIds)].filter((id) => !taken.has(id));
   onSite.forEach((id) => taken.add(id));
   const nearby = [...new Set(h.nearbyIds)].filter((id) => !taken.has(id));
-  nearby.forEach((id) => taken.add(id));
-  // Already hidden by the clause above: keep the textured list to the ids only it hides.
-  const textured = [...new Set(texturedIds)].filter((id) => !taken.has(id));
-  const base = buildingFilters([...gone, ...hover, ...onSite, ...nearby], textured);
+  const base = buildingFilters([...gone, ...hover, ...onSite, ...nearby]);
   const hoverIsOnSite = h.hoveredId != null && h.onSiteIds.includes(h.hoveredId);
   return {
     ...base,
@@ -332,21 +293,12 @@ export function buildingLayerState(
     hover: idIn(hover),
     hoverColor: hoverIsOnSite ? COLLISION_COLORS.hoverOnSite : COLLISION_COLORS.hoverNearby,
     ids: { onSite, nearby, hover },
-    textured,
   };
 }
 
-/**
- * Apply demolished ids, collision highlights and the satellite-draped ids to the building layers. No-op for
- * layers not yet added.
- */
-export function applyBuildingState(
-  map: MLMap,
-  demolishedIds: readonly string[],
-  highlights: CollisionHighlights = NO_HIGHLIGHTS,
-  texturedIds: readonly string[] = [],
-) {
-  const st = buildingLayerState(demolishedIds, highlights, texturedIds);
+/** Apply demolished ids and collision highlights to the building layers. No-op for layers not yet added. */
+export function applyBuildingState(map: MLMap, demolishedIds: readonly string[], highlights: CollisionHighlights = NO_HIGHLIGHTS) {
+  const st = buildingLayerState(demolishedIds, highlights);
   const set = (id: string, f: FilterSpecification) => map.getLayer(id) && map.setFilter(id, f);
   set('bldg-measured', st.measured);
   set('bldg-estimated', st.estimated);
@@ -370,11 +322,11 @@ export function addOvertureBuildings(
   source: VectorSourceSpecification,
   beforeId?: string,
   theme: MapTheme = 'dark',
-  state: { demolishedIds?: readonly string[]; highlights?: CollisionHighlights; texturedIds?: readonly string[] } = {},
+  state: { demolishedIds?: readonly string[]; highlights?: CollisionHighlights } = {},
 ) {
   const pal = BUILDING_PALETTE[theme];
   if (!map.getSource('overture-buildings')) map.addSource('overture-buildings', source);
-  const st = buildingLayerState(state.demolishedIds ?? [], state.highlights ?? NO_HIGHLIGHTS, state.texturedIds ?? []);
+  const st = buildingLayerState(state.demolishedIds ?? [], state.highlights ?? NO_HIGHLIGHTS);
   const common = {
     source: 'overture-buildings',
     'source-layer': 'building',

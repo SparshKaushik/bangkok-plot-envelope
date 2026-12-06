@@ -1,16 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as THREE from 'three';
 import { detectCollisions, mergeById, ringToRingDistance, type ContextBuilding, type OnSiteBuilding } from './collision';
-import {
-  buildingBaseHeight,
-  buildingLayerState,
-  BUILDING_PALETTE,
-  COLLISION_COLORS,
-  heightChain,
-  heightInfo,
-  isMapTheme,
-  NO_HIGHLIGHTS,
-} from './buildings';
+import { buildingLayerState, BUILDING_PALETTE, COLLISION_COLORS, isMapTheme } from './buildings';
 import {
   craneStation,
   createDemolitionController,
@@ -251,68 +242,18 @@ describe('buildingLayerState', () => {
     const st = buildingLayerState([], { onSiteIds: [], nearbyIds: [], hoveredId: null });
     expect(st.measured).toEqual(['any', ['has', 'height'], ['has', 'num_floors']]);
     expect(st.ids).toEqual({ onSite: [], nearby: [], hover: [] });
-    expect(st.textured).toEqual([]);
-  });
-
-  /** Ids a base-layer filter leaves to the satellite-draped layer (its `match` clause), [] when none. */
-  const texturedOf = (f: unknown): string[] => {
-    const a = f as unknown[];
-    if (a[0] !== 'all') return [];
-    const m = a.slice(2).find((c) => (c as unknown[])[0] === 'match') as unknown[] | undefined;
-    if (!m) return [];
-    expect(m.slice(3)).toEqual([false, true]); // listed ids hidden, everything else drawn
-    return m[2] as string[];
-  };
-
-  it('leaves satellite-draped ids out of the base layers only, as one hash-lookup match clause', () => {
-    const st = buildingLayerState(['gone'], { onSiteIds: ['a'], nearbyIds: ['n'], hoveredId: null }, ['t1', 't2', 't1', 'a', 'gone']);
-    // ids already hidden for another reason are not repeated in the match
-    expect(st.textured).toEqual(['t1', 't2']);
-    expect(texturedOf(st.measured)).toEqual(['t1', 't2']);
-    expect(texturedOf(st.estimated)).toEqual(['t1', 't2']);
-    expect(hiddenOf(st.measured).sort()).toEqual(['a', 'gone', 'n']);
-    // the highlight layers are untouched
-    expect(idsOf(st.onSite)).toEqual(['a']);
-    expect(idsOf(st.nearby)).toEqual(['n']);
-    expect(st.ids).toEqual({ onSite: ['a'], nearby: ['n'], hover: [] });
-  });
-
-  it('with only draped ids, filters the base layers by the match alone', () => {
-    const st = buildingLayerState([], NO_HIGHLIGHTS, ['t1']);
-    expect(st.measured).toEqual(['all', ['any', ['has', 'height'], ['has', 'num_floors']], ['match', ['get', 'id'], ['t1'], false, true]]);
-    expect(st.estimated).toEqual(['all', ['!', ['any', ['has', 'height'], ['has', 'num_floors']]], ['match', ['get', 'id'], ['t1'], false, true]]);
-    // and without any, exactly the old filters
-    expect(buildingLayerState([], NO_HIGHLIGHTS, []).measured).toEqual(buildingLayerState([], NO_HIGHLIGHTS).measured);
-  });
-});
-
-describe('building heights', () => {
-  it('shares one height chain between the style, the tooltip and the draped models', () => {
-    const p = { height: 31.5, sources: '[{"property":"height","dataset":"OpenStreetMap"}]' };
-    expect(heightChain(p)).toEqual({ height: 31.5, estimated: false, basis: 'mapped height' });
-    expect(heightInfo(p)).toEqual({ ...heightChain(p), source: 'OpenStreetMap' });
-    expect(heightChain({ num_floors: 4 }).height).toBeCloseTo(13.2, 6);
-    expect(heightChain({ class: 'shophouse' })).toMatchObject({ height: 13, estimated: true });
-    expect(heightChain({})).toMatchObject({ height: 8, estimated: true });
-  });
-
-  it('lifts parts by min_height, else min_floor storeys, like the extrusion base', () => {
-    expect(buildingBaseHeight({ min_height: 6, min_floor: 9 })).toBe(6);
-    expect(buildingBaseHeight({ min_floor: 2 })).toBeCloseTo(6.6, 6);
-    expect(buildingBaseHeight({ min_height: '' })).toBe(0);
-    expect(buildingBaseHeight({})).toBe(0);
   });
 });
 
 describe('map themes', () => {
-  it('knows the satellite theme and styles its distant buildings as crisp sunlit stone', () => {
+  it('knows the satellite theme and styles its buildings as sunlit architectural stone', () => {
     expect(isMapTheme('satellite')).toBe(true);
     expect(isMapTheme('sepia')).toBe(false);
     expect(BUILDING_PALETTE.satellite).toMatchObject({
-      measured: '#d2cec6',
+      measured: '#d6d3cc',
       measuredOpacity: 0.88,
-      estimated: '#bcc3ce',
-      estimatedOpacity: 0.76,
+      estimated: '#c3c8d0',
+      estimatedOpacity: 0.74,
     });
   });
 });

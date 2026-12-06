@@ -30,17 +30,10 @@ const SW = {
     neighbour: '#64748b',
     water: '#0284c7',
   },
-  // Over aerial photos: buildings near the camera are 3D models wearing their own roof photo (a little aerial
-  // roof under a lit plaster facade); farther ones are sunlit stone / concrete extrusions.
+  // Over aerial photos: crisp light architectural stone massing so surrounding heights read clearly.
   satellite: {
-    draped: {
-      background:
-        'linear-gradient(180deg, transparent 58%, #ece6dc 58%), ' +
-        'linear-gradient(135deg, #8a7d6c 0 28%, #b9b1a3 28% 52%, #6f7b69 52% 70%, #d7d0c3 70%)',
-      borderColor: 'rgba(241,245,249,.8)',
-    },
-    mapped: { background: '#d2cec6', borderColor: 'rgba(241,245,249,.75)' },
-    est: { background: '#bcc3ce', borderColor: 'rgba(241,245,249,.6)' },
+    mapped: { background: '#d6d3cc', borderColor: '#f1f5f9' },
+    est: { background: '#c3c8d0', borderColor: 'rgba(241,245,249,.75)' },
     envB: { background: 'rgba(16,185,129,.5)', borderColor: '#34d399' },
     envC: { background: 'rgba(139,92,246,.45)', borderColor: '#a78bfa' },
     osr: { background: '#1d3a2b', borderColor: '#2f6a45' },
@@ -69,16 +62,8 @@ export function MapLegend({ theme = 'dark', hasPlot, envelopes, show, massing, t
   return (
     <div className="legend" aria-label="Map legend">
       <div className="legend-h">Context buildings</div>
-      {theme === 'satellite' && (
-        <div
-          className="legend-item"
-          title="Buildings within ~450 m of the map centre: 3D models wearing their Esri roof photo, with procedural Bangkok facades"
-        >
-          <i className="ml-sw" style={SW.satellite.draped} /> Satellite-draped 3D <small>roof photo</small>
-        </div>
-      )}
       <div className="legend-item">
-        <i className="ml-sw" style={sw.mapped} /> Height mapped <small>{theme === 'satellite' ? 'farther out' : 'OSM / Overture'}</small>
+        <i className="ml-sw" style={sw.mapped} /> Height mapped <small>OSM / Overture</small>
       </div>
       <div className="legend-item" title="No height or floor count in the source data: height is a default for the building's class">
         <i className="ml-sw est" style={sw.est} /> Height estimated <small>class default</small>

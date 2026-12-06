@@ -8,7 +8,6 @@ import {
   ALL_BUILDING_LAYERS,
   addOvertureBuildings,
   applyBuildingState,
-  COLLISION_LAYERS,
   heightInfo,
   isMapTheme,
   NO_HIGHLIGHTS,
@@ -18,7 +17,6 @@ import {
 } from './buildings';
 import { createPlotDraw, type PlotDraw } from './draw';
 import { ThreeLayer } from './threeLayer';
-import { SatelliteBuildingsLayer } from './satelliteBuildings';
 import { EdgeOverlay, type EdgeLabel } from './edgeOverlay';
 import { detectCollisions, extractMapBuildings, type CollisionReport, type OnSiteBuilding } from './collision';
 import { createDemolitionController, type DemolitionController, type RoadHint, type RoadResolver } from './demolition';
@@ -658,13 +656,10 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
   const demolishedRef = useRef<string[]>([]);
   const highlightsRef = useRef<CollisionHighlights>(NO_HIGHLIGHTS);
   const demolitionRef = useRef<DemolitionController | null>(null);
-  /** Satellite-draped 3D context buildings (satellite basemap only) and the ids it currently draws. */
-  const satRef = useRef<SatelliteBuildingsLayer | null>(null);
-  const texturedRef = useRef<readonly string[]>([]);
-  /** Push demolished ids, collision highlights and the satellite-draped ids to the building layers. */
+  /** Push demolished ids and collision highlights to the building layers. */
   const applyBuildings = () => {
     const map = mapRef.current;
-    if (map) applyBuildingState(map, demolishedRef.current, highlightsRef.current, texturedRef.current);
+    if (map) applyBuildingState(map, demolishedRef.current, highlightsRef.current);
   };
 
   useImperativeHandle(ref, () => {
@@ -717,7 +712,6 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
       setCollisionHighlights: ({ onSiteIds, nearbyIds, hoveredId }) => {
         highlightsRef.current = { onSiteIds: [...onSiteIds], nearbyIds: [...nearbyIds], hoveredId: hoveredId ?? null };
         applyBuildings();
-        satRef.current?.setHighlights(highlightsRef.current);
       },
       demolishBuildings: (buildings, onComplete, roadHint) => {
         const map = mapRef.current;
@@ -726,7 +720,6 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
         for (const b of fresh) gone.add(b.id);
         demolishedRef.current = [...gone];
         applyBuildings();
-        satRef.current?.setDemolished(demolishedRef.current);
         const ctl = demolitionRef.current;
         const three = threeRef.current;
         if (!ctl || !fresh.length) {
@@ -743,7 +736,6 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
           demolishedRef.current = demolishedRef.current.filter((id) => !back.has(id));
         } else demolishedRef.current = [];
         applyBuildings();
-        satRef.current?.setDemolished(demolishedRef.current);
       },
     };
     // Dev-only hook for live checks of collisions, demolition and theme swaps from the console.
@@ -814,44 +806,33 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
 
     // Compact attribution (phones) starts expanded over the map; start it collapsed.
     map.once('load', () => map.getContainer().querySelector('.maplibregl-compact-show')?.classList.remove('maplibregl-compact-show'));
-    // Hover a context building to see where its height comes from. One map-level handler (registered once,
-    // so it survives basemap swaps) picks, in order: a collision-highlighted building, a satellite-draped 3D
-    // building (raycast in the draped layer: those ids are not in the native layers), any other building.
+    // Hover a context building to see where its height comes from. Layer-scoped handlers live on the map,
+    // so they survive basemap swaps and are registered once.
     const hover = new maplibregl.Popup({ closeButton: false, closeOnClick: false, className: 'bldg-pop', offset: 12, maxWidth: '260px' });
     let hoverId: unknown = null;
-    const showHover = (props: Record<string, unknown>, lngLat: maplibregl.LngLat) => {
-      if (props.id !== hoverId) {
-        hoverId = props.id;
-        const h = heightInfo(props);
-        const name = props['@name'] ? `<b>${escapeHtml(String(props['@name']))}</b><br>` : '';
-        // 'mapped', not 'map': `.map` is the full-bleed map container class.
-        hover.setHTML(
-          `${name}<span class="hp-h">${h.estimated ? '≈ ' : ''}${h.height.toFixed(0)} m</span> ` +
-            `<span class="hp-tag ${h.estimated ? 'est' : 'mapped'}">${h.estimated ? 'estimated' : 'mapped'}</span>` +
-            `<div class="hp-b">${escapeHtml(h.basis)} · ${h.estimated ? 'footprint' : 'data'}: ${escapeHtml(h.source)}</div>`,
-        );
-      }
-      hover.setLngLat(lngLat).addTo(map);
-    };
-    const hideHover = () => {
-      hoverId = null;
-      hover.remove();
-    };
-    const collisionLayers: readonly string[] = COLLISION_LAYERS;
-    map.on('mousemove', (e) => {
-      if (drawingRef.current || map.isMoving()) return;
-      const layers = ALL_BUILDING_LAYERS.filter((id) => map.getLayer(id));
-      const feats = layers.length ? map.queryRenderedFeatures(e.point, { layers }) : [];
-      const collide = feats.find((f) => collisionLayers.includes(f.layer.id));
-      if (collide) return showHover(collide.properties, e.lngLat);
-      const sat = appliedThemeRef.current === 'satellite' ? satRef.current : null;
-      const canvas = map.getCanvas();
-      const draped = sat?.pickBuilding(e.point.x, e.point.y, canvas.clientWidth, canvas.clientHeight);
-      if (draped) return showHover(draped, e.lngLat);
-      if (feats[0]) return showHover(feats[0].properties, e.lngLat);
-      if (hoverId !== null || hover.isOpen()) hideHover();
-    });
-    map.on('mouseout', hideHover);
+    for (const layer of ALL_BUILDING_LAYERS) {
+      map.on('mousemove', layer, (e) => {
+        if (drawingRef.current || map.isMoving()) return;
+        const f = e.features?.[0];
+        if (!f) return;
+        if (f.properties.id !== hoverId) {
+          hoverId = f.properties.id;
+          const h = heightInfo(f.properties);
+          const name = f.properties['@name'] ? `<b>${escapeHtml(String(f.properties['@name']))}</b><br>` : '';
+          // 'mapped', not 'map': `.map` is the full-bleed map container class.
+          hover.setHTML(
+            `${name}<span class="hp-h">${h.estimated ? '≈ ' : ''}${h.height.toFixed(0)} m</span> ` +
+              `<span class="hp-tag ${h.estimated ? 'est' : 'mapped'}">${h.estimated ? 'estimated' : 'mapped'}</span>` +
+              `<div class="hp-b">${escapeHtml(h.basis)} · ${h.estimated ? 'footprint' : 'data'}: ${escapeHtml(h.source)}</div>`,
+          );
+        }
+        hover.setLngLat(e.lngLat).addTo(map);
+      });
+      map.on('mouseleave', layer, () => {
+        hoverId = null;
+        hover.remove();
+      });
+    }
     map.on('movestart', () => hover.remove());
 
     /** While restoring after a basemap swap, re-emissions of the saved plot are not plot changes. */
@@ -890,27 +871,7 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
       addOvertureBuildings(map, buildingsSource, undefined, t, {
         demolishedIds: demolishedRef.current,
         highlights: highlightsRef.current,
-        texturedIds: texturedRef.current,
       });
-
-      // Satellite: buildings around the centre become 3D models with their real roof photos, between the
-      // native buildings and the 3D layer (so envelopes and massing still depth-test against them).
-      if (t === 'satellite') {
-        let sat = satRef.current;
-        if (!sat) {
-          sat = new SatelliteBuildingsLayer({
-            onTexturedIdsChange: (ids) => {
-              texturedRef.current = ids;
-              applyBuildings();
-            },
-          });
-          satRef.current = sat;
-          if (import.meta.env.DEV) (window as unknown as Record<string, unknown>).__satBuildings = sat;
-        }
-        sat.setDemolished(demolishedRef.current);
-        sat.setHighlights(highlightsRef.current);
-        map.addLayer(sat);
-      }
 
       // One ThreeLayer for the map's lifetime: its root (plot, envelopes, massing, a running demolition)
       // carries over a swap untouched, and App's handle to it stays valid.
@@ -972,9 +933,6 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
       edgesRef.current = null;
       drawRef.current?.destroy();
       drawRef.current = null;
-      // `setStyle` drops custom layers without calling `onRemove`: free the draped buildings' GPU resources
-      // and hand their ids back to the native extrusions (the next style.load re-adds the layer if needed).
-      satRef.current?.deactivate();
       styleLoaded = false;
       map.setStyle(STYLES[next], { diff: false });
     };
@@ -984,8 +942,6 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
       detachOrbit();
       orbitSyncRef.current = null;
       syncThemeRef.current = null;
-      satRef.current?.dispose();
-      satRef.current = null;
       demolitionRef.current?.cancel();
       demolitionRef.current = null;
       threeRef.current = null;
