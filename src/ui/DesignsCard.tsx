@@ -1,9 +1,10 @@
 import { useState } from 'react';
-import type { Check, Design } from '../engine/designs';
+import type { Check, Design, Totals } from '../engine/designs';
 import type { BuildingType } from '../engine/types';
 import { fmt } from './hooks';
 import { REGIMES, regimeTooltip } from './regimes';
 import { RegimeExplainer } from './EnvelopeCard';
+import { IconSparkles } from './icons';
 
 const MAIN_LABEL: Record<BuildingType, string> = { condo: 'Residential', mixed: 'Residential', dorm: 'Room', hotel: 'Hotel', office: 'Office' };
 const NET_LABEL: Record<BuildingType, string> = {
@@ -16,6 +17,11 @@ const NET_LABEL: Record<BuildingType, string> = {
 const UNIT_LABEL: Record<BuildingType, string> = { condo: 'units', mixed: 'units', dorm: 'rooms', hotel: 'keys', office: '' };
 const UNIT_SHORT: Record<BuildingType, string> = { condo: 'units', mixed: 'units', dorm: 'rooms', hotel: 'keys', office: '' };
 const STATUS = { pass: '✓', fail: '✕', warn: '!', info: 'i' } as const;
+
+/** Plural word for the counted units: a custom concept's own label (`suites`, `lofts`), else the type's. */
+const unitWord = (d: Design, type: BuildingType, long = false) => d.unitLabel || (long ? UNIT_LABEL : UNIT_SHORT)[type];
+/** Offices count lettable m², unless a custom concept on office rules names its own units (e.g. serviced suites). */
+const countsUnits = (d: Design, type: BuildingType, t: Totals) => type !== 'office' || (!!d.unitLabel && t.units > 0);
 
 /** Short, plain-English reason for why a concept cannot be built on this plot (shown directly on the dock card). */
 export function shortBlockedReason(d: Design): string {
@@ -53,9 +59,14 @@ export function builderActionTip(d: Design): { text: string; roadFix: boolean } 
   return null;
 }
 
-/** Status chip for a design: the building regime it fits (`Mid-rise (B)` / `High-rise (C)`), or that it fails. */
-export function designBadge(d: Design): { text: string; tone: 'B' | 'C' | 'bad'; title: string } {
+/**
+ * Status chip for a design: the building regime it fits (`Mid-rise (B)` / `High-rise (C)`), or that it fails.
+ * A feasible custom AI concept keeps the regime text in the amber/violet `ai` tone so it stands out from the standard three.
+ */
+export function designBadge(d: Design): { text: string; tone: 'B' | 'C' | 'bad' | 'ai'; title: string } {
   const r = d.regime === 'C' ? 'C' : 'B';
+  if (d.feasible && d.id === 'custom')
+    return { text: REGIMES[r].short, tone: 'ai', title: `Your custom design · fits the ${regimeTooltip(r)}` };
   if (d.feasible) return { text: REGIMES[r].short, tone: r, title: `Fits the ${regimeTooltip(r)}` };
   return {
     text: d.totals ? 'Check fail' : 'Not allowed',
@@ -64,13 +75,13 @@ export function designBadge(d: Design): { text: string; tone: 'B' | 'C' | 'bad';
   };
 }
 
-/** One compact KPI line for the dock: `13,200 m² · 24 floors · 248 units`, or the exact reason when blocked. */
+/** One compact KPI line for the dock: `13,200 m² · 24 floors · 248 units` (or `142 suites`), or the exact reason when blocked. */
 export function designKpiLine(d: Design, type: BuildingType): string {
   const t = d.totals;
   if (!t) return shortBlockedReason(d);
   const parts = [`${fmt(t.gfa)} m²`, `${t.floors} fl`];
-  if (type === 'office') parts.push(`${fmt(t.net)} m² lettable`);
-  else parts.push(`${t.units} ${UNIT_SHORT[type]}`);
+  if (countsUnits(d, type, t)) parts.push(`${t.units} ${unitWord(d, type)}`);
+  else parts.push(`${fmt(t.net)} m² lettable`);
   if (t.retailGross > 0.5) parts.push(`${fmt(t.retailGross)} m² shops`);
   return parts.join(' · ');
 }
@@ -93,6 +104,12 @@ export function DesignBreakdown({ design: d, type }: { design: Design; type: Bui
   return (
     <div className="designs">
       <p className="design-tag">{d.tagline}</p>
+      {d.customSpec?.rationale && (
+        <p className="design-why">
+          <IconSparkles size={14} />
+          <span>{d.customSpec.rationale}</span>
+        </p>
+      )}
       {!t && (
         <div className="callout bad">
           <b>Why this option isn&apos;t allowed here:</b> {d.reason}
@@ -124,10 +141,10 @@ export function DesignBreakdown({ design: d, type }: { design: Design; type: Bui
               <b>{fmt(t.deck, 1)} m</b>
               <span>height</span>
             </div>
-            {type !== 'office' ? (
+            {countsUnits(d, type, t) ? (
               <div>
                 <b>{t.units}</b>
-                <span>{UNIT_LABEL[type]}</span>
+                <span>{unitWord(d, type, true)}</span>
               </div>
             ) : (
               <div>
