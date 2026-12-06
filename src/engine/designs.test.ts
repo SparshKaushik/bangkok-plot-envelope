@@ -646,4 +646,38 @@ describe('serviced apartment / dormitory', () => {
     expect(e.totals!.usable).toBeLessThan(4000);
     reconcile(e);
   });
+
+});
+
+describe('ground-floor parking note', () => {
+  it('counts every bay the design supplies and names the floors that hold them', () => {
+    let withBays = 0;
+    for (const [w, d] of [[12, 20], [14, 22], [16, 24], [40, 50]] as const)
+      for (const type of ['condo', 'mixed', 'dorm'] as const)
+        for (const ds of run(rect(w, d), [road(12), priv, priv, priv], type, null).designs) {
+          const note = ds.notes.find((n) => n.startsWith('Ground floor'));
+          if (!note || !ds.totals) continue;
+          expect(note).not.toMatch(/\b0 parking/);
+          if (ds.floors[0].retailArea > 0.5) expect(note).toMatch(/m² of street-front shops/);
+          if (ds.totals.parkingSupplied === 0) {
+            expect(note).toMatch(/no parking required/);
+            continue;
+          }
+          withBays++;
+          // parking fills by area from the ground up, so a floor of flats can hold the last bays
+          const m = note.match(/([\d,]+) parking bays? on floors? ([\d–, ]+)/);
+          expect(m, note).toBeTruthy();
+          expect(Number(m![1].replace(/,/g, ''))).toBe(ds.totals.parkingSupplied);
+          const lv = ds.floors.filter((f) => f.parkingArea > 0.5).map((f) => f.level);
+          expect(m![2].trim()).toBe(lv.length === 1 ? `${lv[0]}` : `${lv[0]}–${lv[lv.length - 1]}`);
+        }
+    expect(withBays).toBeGreaterThan(10);
+  });
+
+  it('a small dormitory needs no parking and says so', () => {
+    const { designs } = run(rect(12, 20), [road(12), priv, priv, priv], 'dorm', null);
+    const m = designs.find((d) => d.id === 'midrise')!;
+    expect(m.totals!.parkingRequired).toBe(0);
+    expect(m.notes).toContain('Ground floor: lobby; no parking required, so no parking floors and no basement.');
+  });
 });

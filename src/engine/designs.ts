@@ -906,10 +906,24 @@ export function midRiseDesign(input: SiteInput, a: SiteAnalysis, env: Envelope, 
       floors: solid.floors,
       totals: t,
     };
-  const pkFloors = solid.floors.filter((f) => f.use === 'parking').length;
-  const groundNote = (floors: Floor[], k: number) => {
+  /**
+   * What the ground floor holds and where the parking goes. Parking fills by area from the ground up, so a floor of
+   * flats can carry the last bays; count them all as Totals does and name every floor that holds some.
+   */
+  const groundNote = (floors: Floor[]) => {
     const shops = floors[0].retailArea > 0.5 ? ` + ${fmt(floors[0].retailArea)} m² of street-front shops` : '';
-    return `Ground floor: lobby${shops} + ${fmt(Math.floor(floors[0].parkingArea / CAR_AREA))} parking bays; ${k} parking floor${k === 1 ? '' : 's'} above. No basement, so the planted open space stays on natural ground.`;
+    const bays = spacesIn(floors.reduce((s, f) => s + f.parkingArea, 0));
+    if (bays <= 0) return `Ground floor: lobby${shops}; no parking required, so no parking floors and no basement.`;
+    const span = (lv: number[]) =>
+      lv.length === 1
+        ? `floor ${lv[0]}`
+        : lv.every((l, i) => i === 0 || l === lv[i - 1] + 1)
+          ? `floors ${lv[0]}–${lv[lv.length - 1]}`
+          : `floors ${lv.join(', ')}`;
+    const where = span(floors.filter((f) => f.parkingArea > 0.5).map((f) => f.level));
+    const full = floors.filter((f) => f.use === 'parking').map((f) => f.level);
+    const fullNote = full.length ? ` (${span(full)} all parking)` : '';
+    return `Ground floor: lobby${shops}${floors[0].parkingArea > 0.5 ? ' + parking' : ''}. ${fmt(bays)} parking bay${bays === 1 ? '' : 's'} on ${where}${fullNote}; no basement, so the planted open space stays on natural ground.`;
   };
   const planeNote = `Upper floors step back where the 2 : 1 plane cuts in (parapet ${PARAPET} m included).`;
   const compactNote = (floors: Floor[]) =>
@@ -933,7 +947,7 @@ export function midRiseDesign(input: SiteInput, a: SiteAnalysis, env: Envelope, 
     const notes = [
       'Sized to stay under both EIA triggers; a developer trading size for a faster permit.',
       ...compactNote(floors),
-      groundNote(floors, pkFloors),
+      groundNote(floors),
       planeNote,
     ];
     if (terraced)
@@ -943,7 +957,7 @@ export function midRiseDesign(input: SiteInput, a: SiteAnalysis, env: Envelope, 
     return make(floors, terraced ? `${tagline}; terraced top floors` : tagline, notes);
   }
 
-  const solidDesign = make(solid.floors, tagline, [...compactNote(solid.floors), groundNote(solid.floors, pkFloors), planeNote]);
+  const solidDesign = make(solid.floors, tagline, [...compactNote(solid.floors), groundNote(solid.floors), planeNote]);
   // Courtyard variant: floors above the parking keep a U-shaped daylight court open to the road.
   const courtFrom = Math.max(1, solid.floors.filter((f) => f.parkingArea > 0.5).length);
   const cr = courtFrom < solid.floors.length ? solve(courtFrom) : null;
@@ -952,7 +966,6 @@ export function midRiseDesign(input: SiteInput, a: SiteAnalysis, env: Envelope, 
   const courtFloors = cr.floors.filter((f) => f.level > courtFrom);
   const parksInCourt = courtFloors.some((f) => f.parkingArea > 0.5);
   if (!courtFloors.length || parksInCourt) return solidDesign;
-  const courtPk = cr.floors.filter((f) => f.use === 'parking').length;
   const levels =
     courtFrom + 1 === cr.floors.length ? `Floor ${cr.floors.length} wraps` : `Floors ${courtFrom + 1}–${cr.floors.length} wrap`;
   const who = input.type === 'office' ? 'every desk is near a window' : `every ${roomsWord === 'rooms' ? 'room' : 'unit'} faces daylight`;
@@ -960,7 +973,7 @@ export function midRiseDesign(input: SiteInput, a: SiteAnalysis, env: Envelope, 
   const courtDesign = make(cr.floors, 'U-shaped courtyard block below 23 m, ~15 m deep daylit wings', [
     ...compactNote(cr.floors),
     `${levels} a U-shaped courtyard open to the street: wings ≈ ${court.wing} m deep so ${who}, around a ${fmt(court.court)} m² court on the roof of ${deck}.`,
-    groundNote(cr.floors, courtPk),
+    groundNote(cr.floors),
     planeNote,
   ]);
   // keep the court only if it passes every check and costs at most 20% of the solid block's GFA
