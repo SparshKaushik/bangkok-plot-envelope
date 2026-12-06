@@ -48,7 +48,7 @@ import { isResidential, type BuildingType, type Regime, type SiteInput } from '.
 import type { CustomBuildingSpec } from './customSpec';
 
 const PREC = 3;
-const DECK_MAX = HIGH_RISE_H - 0.1; // roof deck strictly below 23.00 m, with a 10 cm margin
+export const DECK_MAX = HIGH_RISE_H - 0.1; // roof deck strictly below 23.00 m, with a 10 cm margin
 
 export type FloorUse = 'ground' | 'parking' | 'main';
 
@@ -190,13 +190,13 @@ function maxInset(ps: PathsD): number {
   return per > 0 ? (2 * area(ps)) / per : 0;
 }
 
-function rectUV(n: XY, uMin: number, uMax: number, vMin: number, vMax: number): PathD {
+export function rectUV(n: XY, uMin: number, uMax: number, vMin: number, vMax: number): PathD {
   const t: XY = [-n[1], n[0]]; // along the road
   const P = (u: number, v: number): XY => [n[0] * u + t[0] * v, n[1] * u + t[1] * v];
   return toPath([P(uMin, vMin), P(uMax, vMin), P(uMax, vMax), P(uMin, vMax)]);
 }
 
-interface Params {
+export interface Params {
   type: BuildingType;
   site: number;
   cap: number; // counted-GFA cap
@@ -271,7 +271,7 @@ function mainLimit(p: Params): number {
   return lim;
 }
 
-function lobbyFor(type: BuildingType, a: number): number {
+export function lobbyFor(type: BuildingType, a: number): number {
   const [share, lo, hi] = type === 'hotel' ? [0.3, 200, 1200] : [0.12, 100, 450];
   return Math.min(a, Math.max(lo, Math.min(hi, share * a)));
 }
@@ -342,10 +342,10 @@ export function cutToArea(ps: PathsD, target: number, dir: XY): PathsD {
   return cands[0] ?? cleanA;
 }
 
-type Plate = { rings: PathsD; z0: number; z1: number; part: Floor['part'] };
+export type Plate = { rings: PathsD; z0: number; z1: number; part: Floor['part'] };
 
 /** Extent of `ps` in the (u, v) frame: u along `n` (into the plot from the road), v along the road. */
-function uvBounds(ps: PathsD, n: XY) {
+export function uvBounds(ps: PathsD, n: XY) {
   let uMin = Infinity,
     uMax = -Infinity,
     vMin = Infinity,
@@ -363,7 +363,7 @@ function uvBounds(ps: PathsD, n: XY) {
 }
 
 /** Clipper output with a negative-area path has a hole. */
-const hasHole = (ps: PathsD) => ps.some((q) => areaD(q) < 0);
+export const hasHole = (ps: PathsD) => ps.some((q) => areaD(q) < 0);
 
 /** Rings with their orientation kept (outer CCW, holes CW) so a renderer can tell holes apart. */
 function signedRings(ps: PathsD): XY[][] {
@@ -376,7 +376,7 @@ function signedRings(ps: PathsD): XY[][] {
  * Remove a strip of depth `d` from the road-facing (low-u) side of a plate, measured from `uFront`
  * (default: the plate's own front face). Returns null when that would split or gut the plate.
  */
-function stepBack(ps: PathsD, n: XY, d: number, uFront?: number, minKeep = 0.5): PathsD | null {
+export function stepBack(ps: PathsD, n: XY, d: number, uFront?: number, minKeep = 0.5): PathsD | null {
   const b = uvBounds(ps, n);
   const u0 = (uFront ?? b.uMin) + d;
   if (u0 <= b.uMin) return ps;
@@ -388,7 +388,7 @@ function stepBack(ps: PathsD, n: XY, d: number, uFront?: number, minKeep = 0.5):
 }
 
 /** Re-cut a finished floor to new rings, scaling its use split so the area accounting still reconciles. */
-function reshapeFloor(f: Floor, rings: PathsD): Floor {
+export function reshapeFloor(f: Floor, rings: PathsD): Floor {
   const a = area(rings);
   const k = f.area > 0 ? a / f.area : 0;
   return {
@@ -431,7 +431,7 @@ export function courtyardFootprint(fp: PathsD, n: XY): { rings: PathsD; wing: nu
 }
 
 /** Road-facing normal for a design: the governing plane's, else perpendicular to the cut direction. */
-const frontNormal = (p: Params): XY => [p.cutDir[1], -p.cutDir[0]];
+export const frontNormal = (p: Params): XY => [p.cutDir[1], -p.cutDir[0]];
 
 /**
  * Allocate uses bottom-up for a given parking demand (spaces): ground floor = lobby + parking + main;
@@ -439,7 +439,7 @@ const frontNormal = (p: Params): XY => [p.cutDir[1], -p.cutDir[0]];
  * the GFA, room and EIA caps from the top (partial top floor cut along its length; < 40% → dropped).
  */
 /** Whole parking spaces in an area (the epsilon absorbs float drift from scaling floor areas). */
-const spacesIn = (parkingArea: number) => Math.floor(parkingArea / CAR_AREA + 1e-6);
+export const spacesIn = (parkingArea: number) => Math.floor(parkingArea / CAR_AREA + 1e-6);
 
 function allocate(p: Params, plates: Plate[], spaces: number): Floor[] {
   let parkLeft = spaces * CAR_AREA;
@@ -593,7 +593,7 @@ function totalsOf(p: Params, floors: Floor[]): Totals {
   };
 }
 
-function paramsFor(input: SiteInput, a: SiteAnalysis, regime: Regime, mainCap = Infinity, usableCap = Infinity): Params {
+export function paramsFor(input: SiteInput, a: SiteAnalysis, regime: Regime, mainCap = Infinity, usableCap = Infinity): Params {
   const pl = a.planes[regime][0];
   let cutDir: XY = pl ? [-pl.n[1], pl.n[0]] : [1, 0];
   if (!pl) {
@@ -627,7 +627,7 @@ function paramsFor(input: SiteInput, a: SiteAnalysis, regime: Regime, mainCap = 
 }
 
 /** Footprint limited by open-space requirements (iterates because OSR depends on the GFA built). */
-function coverageLimited(p: Params, base: PathsD, build: (fp: PathsD) => Floor[]): { fp: PathsD; floors: Floor[] } {
+export function coverageLimited(p: Params, base: PathsD, build: (fp: PathsD) => Floor[]): { fp: PathsD; floors: Floor[] } {
   let fp = base;
   let floors = build(fp);
   for (let it = 0; it < 6; it++) {
@@ -640,10 +640,10 @@ function coverageLimited(p: Params, base: PathsD, build: (fp: PathsD) => Floor[]
   return { fp, floors };
 }
 
-const FIRE_ROAD = 6;
+export const FIRE_ROAD = 6;
 
 /** Ground footprint plus its 6 m fire-road ring, clipped to the plot; `outside` is ring area that falls off the plot (R9). */
-function fireRing(ground: PathsD, plot: PathsD): { covered: number; outside: number } {
+export function fireRing(ground: PathsD, plot: PathsD): { covered: number; outside: number } {
   if (!ground.length) return { covered: 0, outside: 0 };
   // 2 cm under 6 m absorbs the arc approximation of the round setback buffer the footprint came from
   const ring = inflatePathsD(ground, FIRE_ROAD - 0.02, JoinType.Round, EndType.Polygon, 2, PREC, 0.05);
@@ -667,7 +667,7 @@ const plantedRequired = (gfa: number) => (ZONE_Y7.osrPct / 100) * gfa * 0.5;
  * planted half of the OSR. The ring's area falls almost linearly with the inset distance, so a secant
  * search lands in a few buffer operations (this runs once per podium height on every redraw).
  */
-function plantedLimited(
+export function plantedLimited(
   input: SiteInput,
   p: Params,
   r: { fp: PathsD; floors: Floor[] },
@@ -725,18 +725,18 @@ function failed(id: Design['id'], name: string, tagline: string, regime: Regime,
 /** A mid-rise plate a developer would draw: roughly a 20 m deep double-loaded slab, 60–70 m long (m²). */
 export const PREFERRED_PLATE = 1400;
 /** Smallest compact plate: a core plus a 16 m two-sided parking module and still some units (m²). */
-const MIN_PLATE = 600;
+export const MIN_PLATE = 600;
 /** A cap-limited stack of ≤ 2 storeys on plates bigger than this reads as a pancake, not a building (m²). */
-const FLAT_PLATE = 3000;
+export const FLAT_PLATE = 3000;
 
 /** A street frontage in the road frame: its front line `u` and its run `v0`–`v1` along the street. */
-type Frontage = { u: number; v0: number; v1: number };
+export type Frontage = { u: number; v0: number; v1: number };
 
 /**
  * Where the governing road meets the plot, in the road frame of `n`: the plot edges on that road that face along
  * `n`. Null without such an edge.
  */
-function roadFront(input: SiteInput, pl: PlaneLine | undefined, n: XY): Frontage | null {
+export function roadFront(input: SiteInput, pl: PlaneLine | undefined, n: XY): Frontage | null {
   if (!pl) return null;
   const { plot, edges } = input;
   const t: XY = [-n[1], n[0]];
@@ -1053,14 +1053,14 @@ export const MAX_TOWER_FLOORS = 45;
 export const TOWER_COMFORT_FLOORS = 34;
 /** Clear daylight separation between sibling towers (m), along the road and between rows. */
 export const TOWER_GAP = 16;
-const TOWER_GAP_MAX = 28; // siblings in one row stand at most this far apart, so a cluster reads as one composition
-const MAX_TOWERS = 4;
+export const TOWER_GAP_MAX = 28; // siblings in one row stand at most this far apart, so a cluster reads as one composition
+export const MAX_TOWERS = 4;
 /** A phase-1 masterplan parcel on a very large plot carries up to this many towers (two rows of three). */
 export const MAX_TOWERS_PHASE = 6;
-const TOWER_LEN = { max: 54, min: 30 } as const;
-const CLUSTER_MIN_FLOORS = 8;
+export const TOWER_LEN = { max: 54, min: 30 } as const;
+export const CLUSTER_MIN_FLOORS = 8;
 /** Floors each sibling steps down from the tallest tower (index 0), by tower count: composed, not copy-pasted. */
-const STAGGER: Record<number, readonly number[]> = {
+export const STAGGER: Record<number, readonly number[]> = {
   1: [0],
   2: [0, 3],
   3: [0, 2, 4],
@@ -1074,19 +1074,19 @@ const STAGGER: Record<number, readonly number[]> = {
  */
 export const PHASE_PODIUM = 20000;
 /** Podium area per m² of the GFA cap when sizing a phase-1 parcel (≈ parking at 1 per 120 m² over three floors). */
-const PHASE_PODIUM_SHARE = 0.08;
+export const PHASE_PODIUM_SHARE = 0.08;
 /** A tower plate smaller than this, or longer than this aspect ratio, is a sliver rather than a tower. */
-const PLATE = { minArea: 180, maxAspect: 4.5 } as const;
+export const PLATE = { minArea: 180, maxAspect: 4.5 } as const;
 /** Plots above this area get a 3-storey podium under a tower cluster rather than a 2-storey slab. */
-const LARGE_PLOT = 6000;
+export const LARGE_PLOT = 6000;
 
 /** Plate area and its extents in the road frame (u into the plot, v along the road). */
-function plateShape(ps: PathsD, n: XY) {
+export function plateShape(ps: PathsD, n: XY) {
   const b = uvBounds(ps, n);
   return { area: area(ps), du: b.uMax - b.uMin, dv: b.vMax - b.vMin };
 }
 
-function healthyPlate(ps: PathsD, n: XY): boolean {
+export function healthyPlate(ps: PathsD, n: XY): boolean {
   const s = plateShape(ps, n);
   return s.area >= PLATE.minArea && Math.max(s.du, s.dv) <= PLATE.maxAspect * Math.max(Math.min(s.du, s.dv), 1e-6);
 }
@@ -1201,7 +1201,7 @@ function rowSlots(runs: Run[], want: number): Run[] {
   return out;
 }
 
-interface Slot {
+export interface Slot {
   rect: PathD;
   uA: number;
   uB: number;
@@ -1217,7 +1217,7 @@ interface Slot {
  * while keeping ≥ 92% of the best layout's plate length, so a plot that tapers to a point at the back pulls
  * its towers forward onto full rectangles instead of jamming one into the corner. Tallest (primary) first.
  */
-function towerSlotter(P: PathsD, n: XY, depth: number): (want: number) => Slot[] {
+export function towerSlotter(P: PathsD, n: XY, depth: number): (want: number) => Slot[] {
   const s = uvScan(P, n);
   if (!s) return () => [];
   const pitch = depth + TOWER_GAP;
@@ -1277,13 +1277,13 @@ function towerSlotter(P: PathsD, n: XY, depth: number): (want: number) => Slot[]
 }
 
 /** Which of the tower regions a floor ring belongs to (-1: none). */
-function ownerOf(ring: XY[], regions: PathsD[]): number {
+export function ownerOf(ring: XY[], regions: PathsD[]): number {
   const pt = interiorPoint(ring);
   return regions.findIndex((g) => g.some((path) => pointInRing(pt, fromPath(path))));
 }
 
 /** Floors per tower, tallest first (towers share levels, each ring belongs to one tower's region). */
-function floorsPerTower(floors: Floor[], regions: PathsD[]): number[] {
+export function floorsPerTower(floors: Floor[], regions: PathsD[]): number[] {
   const count = regions.map(() => 0);
   for (const f of floors) {
     if (f.part !== 'tower') continue;
@@ -1703,7 +1703,7 @@ function streetNormals(input: SiteInput, fallback: XY): XY[] {
   return out;
 }
 
-function finish(d: Design, input: SiteInput, a: SiteAnalysis, env: Envelope, p: Params): Design {
+export function finish(d: Design, input: SiteInput, a: SiteAnalysis, env: Envelope, p: Params): Design {
   const t = d.totals!;
   const checks: Check[] = [];
   const st = (ok: boolean): CheckStatus => (ok ? 'pass' : 'fail');
