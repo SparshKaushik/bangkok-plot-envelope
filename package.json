@@ -16,6 +16,10 @@
     "deploy": "bun run build && bunx wrangler@4.166.0 pages deploy dist --project-name bangkok-plot-envelope --branch main"
   },
   "dependencies": {
+    "@ai-sdk/anthropic": "^4.0.115",
+    "@ai-sdk/google": "^4.0.133",
+    "@ai-sdk/openai": "^4.0.130",
+    "ai": "^7.1.1",
     "clipper2-ts": "3.0.0",
     "earcut": "3.2.4",
     "maplibre-gl": "6.19.0",
@@ -24,7 +28,8 @@
     "react-dom": "19.3.1",
     "terra-draw": "1.40.0",
     "terra-draw-maplibre-gl-adapter": "1.5.0",
-    "three": "0.187.0"
+    "three": "0.187.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/bun": "^1.4.5",
