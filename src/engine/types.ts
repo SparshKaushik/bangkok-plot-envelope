@@ -1,6 +1,13 @@
 import type { XY } from '../geo/local';
 
-export type BuildingType = 'condo' | 'hotel' | 'office';
+/**
+ * condo: อาคารอยู่อาศัยรวม (condominium). mixed: condo over ground-floor shops (อาคารอยู่อาศัยรวม + พาณิชยกรรม).
+ * dorm: serviced apartment / dormitory (หอพัก / อพาร์ตเมนต์, also อาคารอยู่อาศัยรวม under BMA def. 113).
+ */
+export type BuildingType = 'condo' | 'mixed' | 'dorm' | 'hotel' | 'office';
+/** Building types with housing in them: residential open-space shares (R12/R13) and the condo use gate apply. */
+export const RESIDENTIAL: readonly BuildingType[] = ['condo', 'mixed', 'dorm'];
+export const isResidential = (t: BuildingType) => RESIDENTIAL.includes(t);
 export type EdgeKind = 'road' | 'private' | 'water';
 export type Regime = 'B' | 'C';
 

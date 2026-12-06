@@ -60,6 +60,8 @@ const GoogleStreetViewAR = lazy(() => import('./map/GoogleStreetViewAR').then((m
 
 const TYPES: { id: BuildingType; label: string; short: string; th: string }[] = [
   { id: 'condo', label: 'Condominium', short: 'Condo', th: 'อาคารอยู่อาศัยรวม' },
+  { id: 'mixed', label: 'Condo over shops', short: '+Shops', th: 'อาคารอยู่อาศัยรวมและพาณิชยกรรม' },
+  { id: 'dorm', label: 'Serviced apt / Dorm', short: 'Dorm', th: 'หอพัก / อพาร์ตเมนต์' },
   { id: 'hotel', label: 'Hotel', short: 'Hotel', th: 'โรงแรม' },
   { id: 'office', label: 'Office', short: 'Office', th: 'อาคารสำนักงาน' },
 ];
@@ -318,27 +320,34 @@ export function App() {
   }, [analysis, siteInput]);
 
   // Designs are heavier (tens of clipper ops per floor count). They are computed before paint whenever the
-  // input changes discretely (plot loaded or redrawn, corner added/removed, roads, type, assumptions) and
-  // trail by 60 ms only while a corner is being dragged (same edge count, new plot geometry).
+  // input changes discretely (plot loaded or redrawn, corner added/removed, roads, type, assumptions). While a
+  // corner is being dragged (same edge count, new plot geometry) they trail the last move by twice their own
+  // cost (60–400 ms), so a slow giant plot never runs back to back with the drag.
   const [designs, setDesigns] = useState<Design[]>([]);
+  // the plot the designs were computed on: its frame origin moves with every drag, the massing stays put
+  const [designsFor, setDesignsFor] = useState<PlotGeom | null>(null);
   const designsNow = useRef(true); // set by loadPlot: the next computation runs synchronously
+  const designMs = useRef(0);
   const prevPlot = useRef<{ plot: PlotGeom | null; edges: number }>({ plot: null, edges: 0 });
   useLayoutEffect(() => {
     const prev = prevPlot.current;
     prevPlot.current = { plot, edges: edgeCount };
     if (!analysis || !siteInput || !envelopes) {
       setDesigns([]);
+      setDesignsFor(null);
       return;
     }
     const run = () => {
       const t0 = performance.now();
       setDesigns(generateDesigns(siteInput, analysis, envelopes.B, envelopes.C));
-      if (import.meta.env.DEV) console.debug(`designs ${(performance.now() - t0).toFixed(1)} ms`);
+      setDesignsFor(plot);
+      designMs.current = performance.now() - t0;
+      if (import.meta.env.DEV) console.debug(`designs ${designMs.current.toFixed(1)} ms`);
     };
     const dragging = !designsNow.current && !!prev.plot && prev.plot !== plot && prev.edges === edgeCount;
     designsNow.current = false;
     if (!dragging) return run();
-    const t = setTimeout(run, 60);
+    const t = setTimeout(run, Math.min(400, Math.max(60, 2 * designMs.current)));
     return () => clearTimeout(t);
   }, [analysis, siteInput, envelopes, plot, edgeCount]);
   const design = designs[Math.min(selDesign, designs.length - 1)] ?? null;
@@ -398,13 +407,18 @@ export function App() {
   }, [plot, rows, selectedEdge, ready, drawing, edgeAnchors]);
 
   // Scan Overture buildings overlapping or bordering the plot for collision warnings & demolition simulation.
+  // The scan queries rendered features, so it trails corner drags and tile bursts by 150 ms instead of running
+  // on every pointer move.
   useEffect(() => {
     if (!plot || !ready || drawing) {
-      setCollisions({ onSite: [], nearby: [] });
+      setCollisions((c) => (c.onSite.length || c.nearby.length ? { onSite: [], nearby: [] } : c));
       return;
     }
-    const report = mapRef.current?.scanCollisions(plot);
-    if (report) setCollisions(report);
+    const t = setTimeout(() => {
+      const report = mapRef.current?.scanCollisions(plot);
+      if (report) setCollisions(report);
+    }, 150);
+    return () => clearTimeout(t);
   }, [plot, ready, tilesTick, drawing]);
 
   // Per-building demolition. `demolishedIds` outlives plot edits: after dragging a corner over more buildings the
@@ -420,7 +434,41 @@ export function App() {
   }, []);
   const standingOnSite = useMemo(() => collisions.onSite.filter((b) => !demolishedIds.has(b.id)), [collisions.onSite, demolishedIds]);
 
-  // 3D scene: plot outline + envelopes + selected design.
+  // 3D scene: plot outline + envelopes (cheap: rebuilt with the plot) and the selected design's massing (the
+  // expensive part: built once per design, in the frame the design was computed in, and shifted into the current
+  // plot frame, so dragging a corner never rebuilds it frame by frame).
+  const massingOn = showMassing && !!envelopes && !drawing && !!design?.floors.length && !!designsFor;
+  const massingRef = useRef<THREE.Group | null>(null);
+  const placeMassing = useCallback(() => {
+    const g = massingRef.current;
+    const p = plotRef.current;
+    if (!g || !p || !designsFor) return;
+    const [dx, dy] = p.frame.toXY(designsFor.frame.origin);
+    g.position.set(dx, dy, 0);
+  }, [designsFor]);
+  useEffect(() => {
+    const three = mapRef.current?.three();
+    if (!three || !ready || !massingOn || !design || !designsFor) return;
+    const t0 = performance.now();
+    const group = new THREE.Group();
+    group.add(designObject(design, type, designsFor.xy));
+    if (import.meta.env.DEV) console.debug(`design mesh ${(performance.now() - t0).toFixed(1)} ms`);
+    massingRef.current = group;
+    placeMassing();
+    three.root.add(group);
+    three.repaint();
+    return () => {
+      massingRef.current = null;
+      three.root.remove(group);
+      disposeGroup(group);
+      three.repaint();
+    };
+  }, [ready, massingOn, design, designsFor, type, placeMassing]);
+  useEffect(() => {
+    placeMassing();
+    mapRef.current?.three()?.repaint();
+  }, [plot, placeMassing]);
+
   useEffect(() => {
     const three = mapRef.current?.three();
     if (!three || !ready) return;
@@ -429,7 +477,6 @@ export function App() {
       three.setOrigin(plot.frame.origin);
       group.add(outline(plot.xy, 0.3, PLOT_OUTLINE));
       if (envelopes && !drawing) {
-        if (showMassing && design?.floors.length) group.add(designObject(design, type, plot.xy));
         const massing = showMassing && !!design?.floors.length;
         const fade = (st: typeof ENV_STYLE.B, k: 'B' | 'C') => (massing ? { ...st, opacity: design!.regime === k ? 0.1 : 0.05 } : st);
         // When massing is visible, clip the soaring 2:1 high-rise prism cleanly above the building with an open-sky rim.
@@ -445,7 +492,7 @@ export function App() {
       disposeGroup(group);
       three.repaint();
     };
-  }, [plot, ready, envelopes, show, drawing, design, showMassing, type]);
+  }, [plot, ready, envelopes, show, drawing, design, showMassing]);
 
   useEffect(() => {
     if (!import.meta.env.DEV) return;
@@ -774,7 +821,7 @@ export function App() {
                 {plot && <h1 className="sr-only">Plot Envelope</h1>}
               </div>
               {zonePill}
-              <div className="pill seg-pill" role="radiogroup" aria-label="Building type">
+              <div className="pill seg-pill type-seg" role="radiogroup" aria-label="Building type">
                 {TYPES.map((t) => (
                   <button
                     key={t.id}
@@ -782,6 +829,7 @@ export function App() {
                     aria-checked={type === t.id}
                     className={type === t.id ? 'on' : ''}
                     title={`${t.label} · ${t.th}`}
+                    aria-label={t.label}
                     onClick={() => setType(t.id)}
                   >
                     {t.short}
@@ -1092,7 +1140,7 @@ export function App() {
             </>
           }
         >
-          <AssumptionsCard t={toggles} onChange={(p) => setToggles((t) => ({ ...t, ...p }))} stationText={stationText} />
+          <AssumptionsCard t={toggles} onChange={(p) => setToggles((t) => ({ ...t, ...p }))} stationText={stationText} type={type} />
         </Modal>
       )}
 

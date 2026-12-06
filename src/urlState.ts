@@ -61,7 +61,7 @@ export function readUrlState(): UrlState {
         st.p.some((c) => !Array.isArray(c) || c.length !== 2 || !c.every(Number.isFinite)))
     )
       delete st.p;
-    if (st.t && !['condo', 'hotel', 'office'].includes(st.t)) delete st.t;
+    if (st.t && !['condo', 'mixed', 'dorm', 'hotel', 'office'].includes(st.t)) delete st.t;
     if (st.g) {
       const g = st.g as Record<string, unknown>;
       const ok: Partial<Toggles> = {};

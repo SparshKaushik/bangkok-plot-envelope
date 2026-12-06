@@ -1,8 +1,16 @@
 import type { Envelope } from '../engine/envelope';
 import type { BuildingType } from '../engine/types';
 
-const MAIN_LABEL: Record<BuildingType, string> = { condo: 'Residential', hotel: 'Hotel rooms', office: 'Office' };
-const MAIN_COLOR: Record<BuildingType, string> = { condo: '#fdf6ec', hotel: '#ffe3c2', office: '#d8e9fb' };
+const MAIN_LABEL: Record<BuildingType, string> = {
+  condo: 'Residential',
+  mixed: 'Residential',
+  dorm: 'Serviced apt / dorm rooms',
+  hotel: 'Hotel rooms',
+  office: 'Office',
+};
+const MAIN_COLOR: Record<BuildingType, string> = { condo: '#fdf6ec', mixed: '#fdf6ec', dorm: '#e4e6d0', hotel: '#ffe3c2', office: '#d8e9fb' };
+/** Lit shopfront glazing under the coloured sign transoms (condo over shops). */
+const SHOP_COLOR = '#f2b766';
 
 /** Swatches per theme: the light set mirrors the light basemap's paler context buildings and site surfaces. */
 const SW = {
@@ -81,6 +89,11 @@ export function MapLegend({ theme = 'dark', hasPlot, envelopes, show, massing, t
       <div className="legend-h">Concept massing & site</div>
       <div className={`legend-item${hasPlot && massing ? '' : ' off'}`}>
         <i className="ml-sw" style={{ background: MAIN_COLOR[type] }} /> {MAIN_LABEL[type]}
+        {type === 'mixed' && (
+          <>
+            <i className="ml-sw" style={{ background: SHOP_COLOR, marginLeft: 10 }} /> Street-front shops
+          </>
+        )}
       </div>
       <div className={`legend-item${hasPlot && massing ? '' : ' off'}`}>
         <i className="ml-sw" style={sw.osr} /> Planted OSR
