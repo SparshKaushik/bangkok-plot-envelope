@@ -391,9 +391,9 @@ const plain = (key: string, color: number, roughness = 0.85, extra: THREE.MeshSt
 
 const MAT = {
   slab: (t: BuildingType, warm = false) => plain(`slab:${t}${warm ? ':warm' : ''}`, (warm ? BOUTIQUE_SLAB : SLAB_COLOR)[t], 0.75),
-  roof: () => plain('roof', 0x3b414c, 0.95),
-  terrace: () => plain('terrace', 0x7b5c3e, 0.8),
-  green: () => plain('green', 0x2e5a3d, 0.95, { emissive: 0x0c2416 }),
+  roof: () => plain('roof', 0x3b414c, 0.95, { polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 }),
+  terrace: () => plain('terrace', 0x7b5c3e, 0.8, { polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 }),
+  green: () => plain('green', 0x2e5a3d, 0.95, { emissive: 0x0c2416, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 }),
   glass: () =>
     shared(
       'balustrade',
@@ -405,21 +405,41 @@ const MAT = {
           transparent: true,
           opacity: 0.32,
           depthWrite: false,
+          polygonOffset: true,
+          polygonOffsetFactor: -1,
+          polygonOffsetUnits: -1,
           side: THREE.DoubleSide,
         }),
     ),
   coping: () => plain('coping', 0xd9d2c4, 0.6),
   water: () =>
-    plain('water', 0x22d3c5, 0.05, { emissive: 0x0fb5b0, emissiveIntensity: 0.75, metalness: 0.1, polygonOffset: true, polygonOffsetFactor: -1 }),
-  deck: () => plain('deck', 0x8a6440, 0.75),
-  helipad: () => shared('helipad', () => new THREE.MeshStandardMaterial({ map: helipadTexture(), roughness: 0.8, metalness: 0.05 })),
-  planted: () => plain('planted', 0x1d3a2b, 1, { emissive: 0x07140d }),
-  fireRoad: () => plain('fireroad', 0x2b313c, 0.95),
+    plain('water', 0x22d3c5, 0.05, { emissive: 0x0fb5b0, emissiveIntensity: 0.75, metalness: 0.1, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }),
+  deck: () => plain('deck', 0x8a6440, 0.75, { polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 }),
+  helipad: () =>
+    shared(
+      'helipad',
+      () => new THREE.MeshStandardMaterial({ map: helipadTexture(), roughness: 0.8, metalness: 0.05, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }),
+    ),
+  planted: () => plain('planted', 0x1d3a2b, 1, { emissive: 0x07140d, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }),
+  fireRoad: () => plain('fireroad', 0x2b313c, 0.95, { polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -3 }),
   trunk: () => plain('trunk', 0x5a4632, 0.9),
   // white bases: the instance colours (several tropical greens) multiply them
   canopy: () => plain('canopy:tint', 0xffffff, 0.9, { flatShading: true, emissive: 0x0a1d12 }),
   shrub: () => plain('shrub:tint', 0xffffff, 0.95, { flatShading: true, emissive: 0x081a0f }),
-  paving: () => shared('paving', () => new THREE.MeshStandardMaterial({ map: pavingTexture(), roughness: 0.9, metalness: 0.02, side: THREE.DoubleSide })),
+  paving: () =>
+    shared(
+      'paving',
+      () =>
+        new THREE.MeshStandardMaterial({
+          map: pavingTexture(),
+          roughness: 0.9,
+          metalness: 0.02,
+          polygonOffset: true,
+          polygonOffsetFactor: -1,
+          polygonOffsetUnits: -1,
+          side: THREE.DoubleSide,
+        }),
+    ),
   pv: () => shared('pv', () => new THREE.MeshStandardMaterial({ map: solarTexture(), roughness: 0.25, metalness: 0.4, side: THREE.DoubleSide })),
   louvre: () => shared('louvre', () => new THREE.MeshStandardMaterial({ map: louvreTexture(), roughness: 0.5, metalness: 0.45, side: THREE.DoubleSide })),
   plantTop: () => plain('planttop', 0x8a929b, 0.7, { metalness: 0.3 }),
@@ -621,7 +641,7 @@ function walls(buf: Buf, ring: XY[], z0: number, z1: number, v0: number, v1: num
  * every ~`every` m on longer walls, one per run of identical floors so they read as continuous verticals
  * behind the slab bands (their outer face sits 2 cm inside the outline, so the bands cover them cleanly).
  */
-function fins(buf: Buf, ring: XY[], z0: number, z1: number, every: number, w: number, depth: number) {
+function fins(buf: Buf, ring: XY[], z0: number, z1: number, every: number, w: number, depth: number, setback = 0.02) {
   for (let i = 0; i < ring.length; i++) {
     const a = ring[i];
     const b = ring[(i + 1) % ring.length];
@@ -634,13 +654,14 @@ function fins(buf: Buf, ring: XY[], z0: number, z1: number, every: number, w: nu
     const n = Math.max(1, Math.round(L / every));
     const at = [0.4, ...Array.from({ length: n - 1 }, (_, k) => ((k + 1) * L) / n), L - 0.4];
     for (const t of at) {
-      const cx = a[0] + tx * t - nx * 0.02;
-      const cy = a[1] + ty * t - ny * 0.02;
+      const cx = a[0] + tx * t - nx * setback;
+      const cy = a[1] + ty * t - ny * setback;
       const h = w / 2;
       const o1: XY = [cx - tx * h, cy - ty * h];
       const o2: XY = [cx + tx * h, cy + ty * h];
+      const span = Math.max(0.08, depth - setback);
       // near an acute corner the full depth would poke through the neighbouring edge: shorten it
-      const dep = [depth, depth * 0.6, depth * 0.35].find(
+      const dep = [span, span * 0.6, span * 0.35].find(
         (dd) => pointInRing([o1[0] - nx * dd, o1[1] - ny * dd], ring) && pointInRing([o2[0] - nx * dd, o2[1] - ny * dd], ring),
       );
       if (dep === undefined) continue;
@@ -961,34 +982,12 @@ function deckGarden(kit: Kit, region: PathsD, z: number, o: GardenOpts) {
   const largest = [...polys].sort((a, b) => Math.abs(signedArea(b.outer)) - Math.abs(signedArea(a.outer)))[0];
   const fr = frameOf(largest.outer);
   const core = inset(region, o.band);
-  let lawn = core;
-  let pave = minus(region, core);
-  if (pathsArea(core) > 900) {
-    // cross walks every ~26 m along both frame axes
-    let x0 = Infinity;
-    let x1 = -Infinity;
-    let y0 = Infinity;
-    let y1 = -Infinity;
-    for (const p of core)
-      for (const q of p) {
-        const [x, y] = toFrame(fr, [q.x, q.y]);
-        x0 = Math.min(x0, x);
-        x1 = Math.max(x1, x);
-        y0 = Math.min(y0, y);
-        y1 = Math.max(y1, y);
-      }
-    const strips: PathsD = [];
-    const W = 2.4;
-    for (let x = x0 + 26; x < x1 - 12; x += 26) strips.push(toPath(rectAt(fr, x, (y0 + y1) / 2, W, y1 - y0 + 2)));
-    for (let y = y0 + 26; y < y1 - 12; y += 26) strips.push(toPath(rectAt(fr, (x0 + x1) / 2, y, x1 - x0 + 2, W)));
-    if (strips.length) {
-      const walks = meet(core, strips);
-      lawn = minus(core, strips);
-      pave = [...pave, ...walks];
-    }
-  }
-  caps(kit.buf(MAT.paving()), pave, z + 0.05, 8);
-  caps(kit.buf(MAT.green()), lawn, z + 0.05);
+  const lawn = core;
+  const pave = minus(region, core);
+  // Drawn directly at z (the caller omits slab.cap on exposed decks), so paving and lawn are strictly
+  // disjoint with nothing coplanar underneath them — eliminates MapLibre depth-buffer z-fighting.
+  caps(kit.buf(MAT.paving()), pave, z, 8);
+  caps(kit.buf(MAT.green()), lawn, z);
 
   // amenities, ≥ 2.5 m clear of parapets and tower walls
   let free = inset(region, Math.max(2.5, o.band + 0.5));
@@ -1006,15 +1005,15 @@ function deckGarden(kit: Kit, region: PathsD, z: number, o: GardenOpts) {
       const deckBand = resort ? 2.6 : 1.6;
       // timber sun-deck wrapping the pool, clipped to the free area
       const deckPs = minus(meet(grow(pool.ring, deckBand), free), [toPath(pool.ring)]);
-      slabOf(kit.buf(MAT.deck()), deckPs, z + 0.05, z + 0.2);
-      kit.buf(MAT.coping()).box(pool.ring, z + 0.05, z + 0.42);
-      kit.buf(MAT.water()).cap(rectAt(fr, pool.cx, pool.cy, L - 0.6, W - 0.6), [], z + 0.43);
+      slabOf(kit.buf(MAT.deck()), deckPs, z, z + 0.26);
+      kit.buf(MAT.coping()).box(pool.ring, z, z + 0.44);
+      kit.buf(MAT.water()).cap(rectAt(fr, pool.cx, pool.cy, L - 0.6, W - 0.6), [], z + 0.52);
       // loungers along both long sides where the deck has room
       const lounger = kit.buf(MAT.cushion());
       for (const side of [-1, 1])
         for (let x = -L / 2 + 1; x <= L / 2 - 1; x += 1.6) {
           const r = rectAt(fr, pool.cx + x, pool.cy + side * (W / 2 + 0.25 + 1.05), 0.75, 1.9);
-          if (fits(r, deckPs)) lounger.box(r, z + 0.2, z + 0.55);
+          if (fits(r, deckPs)) lounger.box(r, z + 0.26, z + 0.6);
         }
       used.push(pool.ring);
       free = minus(free, grow(pool.ring, deckBand + 1.2));
@@ -1022,8 +1021,8 @@ function deckGarden(kit: Kit, region: PathsD, z: number, o: GardenOpts) {
         const near = (x: number, y: number) => Math.hypot(x - pool.cx, y - pool.cy);
         const pg = placeShrinking(free, fr, 8, 5, 5, 3.4, near);
         if (pg) {
-          pergola(kit.buf(MAT.timber()), fr, pg, z + 0.05, 2.8);
-          kit.buf(MAT.deck()).box(pg.ring, z + 0.05, z + 0.2);
+          pergola(kit.buf(MAT.timber()), fr, pg, z, 2.8);
+          kit.buf(MAT.deck()).box(pg.ring, z, z + 0.24);
           take(pg.ring, 1.2);
         }
       }
@@ -1031,7 +1030,7 @@ function deckGarden(kit: Kit, region: PathsD, z: number, o: GardenOpts) {
   }
   // trees in raised planters on the lawn, shrubs along its edges, clear of the amenities
   const busy: PathsD = used.flatMap((r) => grow(r, 3));
-  scatterTrees(kit, minus(inset(lawn, Math.max(0.5, o.treeInset - o.band)), busy), z + 0.05, {
+  scatterTrees(kit, minus(inset(lawn, Math.max(0.5, o.treeInset - o.band)), busy), z, {
     spacing: 7.5,
     max: 220,
     salt: o.salt,
@@ -1039,7 +1038,7 @@ function deckGarden(kit: Kit, region: PathsD, z: number, o: GardenOpts) {
     scale: 0.85,
     planter: true,
   });
-  scatterShrubs(kit, minus(minus(inset(lawn, 0.5), inset(lawn, 1.5)), busy), z + 0.05, 2.4, 500, `${o.salt}:edge`);
+  scatterShrubs(kit, minus(minus(inset(lawn, 0.5), inset(lawn, 1.5)), busy), z, 2.4, 500, `${o.salt}:edge`);
 }
 
 /** Open timber pergola over a placed rectangle: posts, two beams along its length, slats across. */
@@ -1249,15 +1248,15 @@ function skyDeck(kit: Kit, type: BuildingType, allowed: PathsD, fr: Frame, z: nu
   const pool = placeShrinking(allowed, fr, 18, 4.5, 6, 3, (x, y) => -Math.abs(y) * 2 + Math.abs(x) * 0.3);
   if (!pool) return allowed;
   const { L, W } = sizeOf(pool.ring);
-  kit.buf(MAT.coping()).box(pool.ring, z, z + 0.38);
-  kit.buf(MAT.water()).cap(rectAt(fr, pool.cx, pool.cy, L - 0.6, W - 0.6), [], z + 0.39);
+  kit.buf(MAT.coping()).box(pool.ring, z, z + 0.36);
+  kit.buf(MAT.water()).cap(rectAt(fr, pool.cx, pool.cy, L - 0.6, W - 0.6), [], z + 0.44);
   take(pool.ring, 0.2);
   // deck on the side facing the roof centre
   const side = pool.cy > 0 ? -1 : 1;
   const dw = 2.6;
   const deckAt: Placed = { ring: rectAt(fr, pool.cx, pool.cy + side * (W / 2 + 0.2 + dw / 2), L, dw), cx: pool.cx, cy: pool.cy + side * (W / 2 + 0.2 + dw / 2) };
   if (!fits(deckAt.ring, allowed)) return allowed;
-  kit.buf(MAT.deck()).box(deckAt.ring, z, z + 0.16);
+  kit.buf(MAT.deck()).box(deckAt.ring, z, z + 0.22);
   take(deckAt.ring, 0.6);
   if (type === 'condo') {
     // warm timber shade frame over the sky-deck (open slats, within the plant allowance)
@@ -1307,15 +1306,15 @@ function roofGarden(kit: Kit, allowed: PathsD, fr: Frame, z: number, warm: boole
   for (let y = y0 + 8; y < y1 - 4; y += 8) walks.push(toPath(rectAt(fr, (x0 + x1) / 2, y, x1 - x0 + 2, W)));
   const beds = opened(walks.length ? minus(free, walks) : free, 0.7);
   if (!beds.length) return;
-  caps(kit.buf(MAT.paving()), allowed, z + 0.12, 8);
+  caps(kit.buf(MAT.paving()), allowed, z + 0.18, 8);
   const wall = kit.buf(warm ? MAT.terracotta() : MAT.planter());
   const soil = kit.buf(MAT.green());
   for (const p of polygons(beds)) {
-    wall.sides(p.outer, z + 0.12, z + 0.42);
-    for (const h of p.holes) wall.sides(h, z + 0.12, z + 0.42);
-    soil.cap(p.outer, p.holes, z + 0.4);
+    wall.sides(p.outer, z + 0.18, z + 0.48);
+    for (const h of p.holes) wall.sides(h, z + 0.18, z + 0.48);
+    soil.cap(p.outer, p.holes, z + 0.46);
   }
-  scatterShrubs(kit, inset(beds, 0.45), z + 0.4, 2.4, 400, salt);
+  scatterShrubs(kit, inset(beds, 0.45), z + 0.46, 2.4, 400, salt);
 }
 
 /** Low open timber frame over the condo sky-deck: posts and slats, top at 1.45 m. */
@@ -1439,14 +1438,14 @@ function siteGround(group: THREE.Group, kit: Kit, d: Design, site: XY[] | null, 
   }
   if (road.length) {
     const rb = new Buf();
-    for (const p of polygons(road)) rb.cap(p.outer, p.holes, 0.06);
+    for (const p of polygons(road)) rb.cap(p.outer, p.holes, 0.18);
     if (!rb.empty) {
       const mesh = new THREE.Mesh(rb.geometry(), MAT.fireRoad());
       mesh.renderOrder = 1;
       group.add(mesh);
       for (const p of polygons(road)) {
         const line = new THREE.LineLoop(
-          new THREE.BufferGeometry().setFromPoints(p.outer.map((q) => new THREE.Vector3(q[0], q[1], 0.09))),
+          new THREE.BufferGeometry().setFromPoints(p.outer.map((q) => new THREE.Vector3(q[0], q[1], 0.22))),
           new THREE.LineBasicMaterial({ color: 0x64748b, transparent: true, opacity: 0.7 }),
         );
         group.add(line);
@@ -1455,14 +1454,14 @@ function siteGround(group: THREE.Group, kit: Kit, d: Design, site: XY[] | null, 
   }
   if (planted.length) {
     const pb = new Buf();
-    for (const p of polygons(planted)) pb.cap(p.outer, p.holes, 0.04);
+    for (const p of polygons(planted)) pb.cap(p.outer, p.holes, 0.12);
     if (!pb.empty) {
       const mesh = new THREE.Mesh(pb.geometry(), MAT.planted());
       mesh.renderOrder = 1;
       group.add(mesh);
       // canopies (radius ≤ 2.4 m) stay clear of facades: trunks ≥ 2.6 m in from the building / fire road edge
-      scatterTrees(kit, inset(planted, 2.6), 0, { spacing: 6, max: 260, salt: 'site', palms: 0.18 });
-      scatterShrubs(kit, minus(inset(planted, 0.6), inset(planted, 1.4)), 0.04, 2.6, 420, 'site:edge');
+      scatterTrees(kit, inset(planted, 2.6), 0.12, { spacing: 6, max: 260, salt: 'site', palms: 0.18 });
+      scatterShrubs(kit, minus(inset(planted, 0.6), inset(planted, 1.4)), 0.14, 2.6, 420, 'site:edge');
     }
   }
 }
@@ -1488,7 +1487,9 @@ export function designObject(d: Design, type: BuildingType, plot?: XY[]): THREE.
     if (!run) return;
     const A = ARTIC[run.kind];
     const mat = warm && run.kind === type ? MAT.terracotta() : A.fin === 'bronze' ? MAT.bronze() : A.fin === 'alu' ? MAT.alu() : slabMat;
-    for (const r of run.rings) fins(kit.buf(mat), r, run.z0, run.z1, A.every, A.finW, A.recess);
+    // Set condo privacy fins cleanly behind the glass balcony rail (18 cm vs 4 cm) so they never z-fight.
+    const finSetback = A.balcony ? 0.18 : 0.02;
+    for (const r of run.rings) fins(kit.buf(mat), r, run.z0, run.z1, A.every, A.finW, A.recess, finSetback);
     run = null;
   };
 
@@ -1532,8 +1533,24 @@ export function designObject(d: Design, type: BuildingType, plot?: XY[]): THREE.
     const slab = kit.buf(slabMat);
     // slab edge / spandrel band at the true outline; a tower's top band takes its crown's accent colour
     rings.forEach((r, ri) => (crowned(ri) ? kit.buf(MAT.crown(type)) : slab).sides(r, zt, f.z1));
-    for (const p of cps) slab.cap(p.outer, p.holes, f.z1);
-    if (A.balcony && f.level > 1) for (const r of rings) kit.buf(MAT.glass()).sides(r, f.z0, f.z0 + 1.05);
+    const floorPs = toPaths(rings);
+    const exposed = same ? [] : opened(next ? minus(floorPs, nextPs) : floorPs, 0.6);
+    const hasExposed = exposed.length > 0 && pathsArea(exposed) >= 2;
+    // Emit slab.cap ONLY where no exposed roof/deck finish replaces it (eliminates coplanar z-fighting on
+    // podium parks, terraces and roofs).
+    if (!hasExposed) {
+      for (const p of cps) slab.cap(p.outer, p.holes, f.z1);
+    } else if (next) {
+      const covered = minus(floorPs, exposed);
+      for (const p of polygons(covered)) slab.cap(p.outer, p.holes, f.z1);
+    }
+    if (A.balcony && f.level > 1) {
+      const balRings = inset(floorPs, 0.04)
+        .map(fromPath)
+        .filter((q) => Math.abs(signedArea(q)) > 0.5)
+        .map(ccw);
+      for (const r of balRings.length ? balRings : rings) kit.buf(MAT.glass()).sides(r, f.z0 + 0.05, f.z0 + 1.05);
+    }
 
     if (run && run.key === key && run.kind === kind) run.z1 = zt;
     else {
@@ -1542,10 +1559,7 @@ export function designObject(d: Design, type: BuildingType, plot?: XY[]): THREE.
     }
 
     // exposed roof of this floor: what the next floor does not cover
-    if (same) return;
-    const floorPs = toPaths(rings);
-    const exposed = opened(next ? minus(floorPs, nextPs) : floorPs, 0.6);
-    if (!exposed.length || pathsArea(exposed) < 2) return;
+    if (!hasExposed) return;
     const podiumTop = f.part === 'podium' && next?.part === 'tower';
     // one helipad: on the largest ring of the top floor
     const pad = rings.reduce((b, r, i) => (Math.abs(signedArea(r)) > Math.abs(signedArea(rings[b])) ? i : b), 0);
@@ -1558,7 +1572,7 @@ export function designObject(d: Design, type: BuildingType, plot?: XY[]): THREE.
       if (isRoof[ri]) {
         const edge = crowned(ri) ? kit.buf(MAT.crown(type)) : slab;
         for (const p of polygons(mine)) {
-          kit.buf(MAT.roof()).cap(p.outer, p.holes, f.z1 + 0.05);
+          kit.buf(MAT.roof()).cap(p.outer, p.holes, f.z1);
           parapets(edge, p.outer, floorPs, f.z1, PARAPET_H, PARAPET_T);
         }
         roofItems(ctx, f, mine, floorPs, { helipad: !next && ri === pad, crown: crowned(ri) });
@@ -1582,9 +1596,9 @@ export function designObject(d: Design, type: BuildingType, plot?: XY[]): THREE.
           deckGarden(kit, ps, f.z1, { pool: type === 'office' ? null : 'lap', pergola: false, band: 1.4, treeInset: 3, salt });
           continue;
         }
-        kit.buf(f.use !== 'main' ? MAT.green() : MAT.terrace()).cap(p.outer, p.holes, f.z1 + 0.05);
+        kit.buf(f.use !== 'main' ? MAT.green() : MAT.terrace()).cap(p.outer, p.holes, f.z1);
         parapets(kit.buf(MAT.glass()), p.outer, floorPs, f.z1, 1.05, 0.04);
-        if (warm && f.use === 'main') terracePlanters(kit, p.outer, floorPs, f.z1 + 0.05, salt);
+        if (warm && f.use === 'main') terracePlanters(kit, p.outer, floorPs, f.z1, salt);
       }
     });
   });
