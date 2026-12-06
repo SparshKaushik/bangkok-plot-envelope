@@ -1,16 +1,26 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import * as maplibregl from 'maplibre-gl';
-import type { Map as MLMap } from 'maplibre-gl';
+import type { Map as MLMap, StyleSpecification } from 'maplibre-gl';
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import { Protocol } from 'pmtiles';
 import 'maplibre-gl/dist/maplibre-gl.css';
-import { addOvertureBuildings, heightInfo, resolveBuildingsSource, setHiddenBuildings, type MapTheme } from './buildings';
+import {
+  ALL_BUILDING_LAYERS,
+  addOvertureBuildings,
+  applyBuildingState,
+  heightInfo,
+  isMapTheme,
+  NO_HIGHLIGHTS,
+  resolveBuildingsSource,
+  type CollisionHighlights,
+  type MapTheme,
+} from './buildings';
 import { createPlotDraw, type PlotDraw } from './draw';
 import { ThreeLayer } from './threeLayer';
 import { EdgeOverlay, type EdgeLabel } from './edgeOverlay';
 import { detectCollisions, extractMapBuildings, type CollisionReport, type OnSiteBuilding } from './collision';
-import { createDemolitionController, type DemolitionController } from './demolition';
-import type { LngLat } from '../geo/local';
+import { createDemolitionController, type DemolitionController, type RoadHint, type RoadResolver } from './demolition';
+import { makeFrame, type LngLat, type XY } from '../geo/local';
 import type { PlotGeom } from '../geo/plot';
 
 maplibregl.setWorkerUrl(workerUrl);
@@ -30,21 +40,126 @@ function hasWebGL2(): boolean {
 
 export type { MapTheme };
 
-const STYLE_URLS: Record<MapTheme, string> = {
-  dark: 'https://tiles.openfreemap.org/styles/dark',
-  light: 'https://tiles.openfreemap.org/styles/positron',
+/** OSM road classes cars use (the crane parks on one of these). */
+const VEHICULAR_ROADS = ['motorway', 'trunk', 'primary', 'secondary', 'tertiary', 'minor', 'service', 'busway'];
+
+/**
+ * Hybrid satellite basemap: Esri World Imagery under faint OpenFreeMap road lines and white road names. The
+ * `openmaptiles` vector source is kept so road detection (`querySourceFeatures('openmaptiles', …)`) works as
+ * on the other themes; its layers make MapLibre load the `transportation` and `transportation_name` tiles.
+ */
+export const SATELLITE_STYLE: StyleSpecification = {
+  version: 8,
+  glyphs: 'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf',
+  sources: {
+    'esri-imagery': {
+      type: 'raster',
+      tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'],
+      tileSize: 256,
+      maxzoom: 19,
+      attribution: 'Imagery © Esri, Maxar, Earthstar Geographics',
+    },
+    openmaptiles: { type: 'vector', url: 'https://tiles.openfreemap.org/planet' },
+  },
+  layers: [
+    { id: 'satellite-background', type: 'background', paint: { 'background-color': '#0b1220' } },
+    { id: 'satellite-imagery', type: 'raster', source: 'esri-imagery', paint: { 'raster-contrast': 0.06, 'raster-saturation': -0.08 } },
+    {
+      id: 'satellite-roads',
+      type: 'line',
+      source: 'openmaptiles',
+      'source-layer': 'transportation',
+      filter: ['match', ['get', 'class'], VEHICULAR_ROADS, true, false],
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: {
+        'line-color': '#ffffff',
+        'line-opacity': 0.16,
+        'line-width': ['interpolate', ['exponential', 1.6], ['zoom'], 12, 0.5, 16, 2.5, 19, 7],
+      },
+    },
+    {
+      id: 'satellite-road-labels',
+      type: 'symbol',
+      source: 'openmaptiles',
+      'source-layer': 'transportation_name',
+      minzoom: 13,
+      layout: {
+        'symbol-placement': 'line',
+        'text-field': ['coalesce', ['get', 'name:en'], ['get', 'name_en'], ''],
+        'text-font': ['Noto Sans Regular'],
+        'text-size': ['interpolate', ['linear'], ['zoom'], 13, 10, 17, 13],
+        'text-letter-spacing': 0.02,
+      },
+      paint: { 'text-color': '#ffffff', 'text-halo-color': 'rgba(15, 23, 42, 0.85)', 'text-halo-width': 1.4 },
+    },
+  ],
 };
 
-/** Theme named by a `bkk-theme` event: `detail` is 'dark' | 'light' or `{ theme }`. */
+const STYLES: Record<MapTheme, string | StyleSpecification> = {
+  dark: 'https://tiles.openfreemap.org/styles/dark',
+  light: 'https://tiles.openfreemap.org/styles/positron',
+  satellite: SATELLITE_STYLE,
+};
+
+/** Theme named by a `bkk-theme` event: `detail` is 'dark' | 'light' | 'satellite' or `{ theme }`. */
 function themeFromEvent(e: Event): MapTheme | null {
   const d = (e as CustomEvent<unknown>).detail;
   const v = typeof d === 'string' ? d : d && typeof d === 'object' ? (d as { theme?: unknown }).theme : null;
-  return v === 'dark' || v === 'light' ? v : null;
+  return isMapTheme(v) ? v : null;
 }
 
 function documentTheme(): MapTheme | null {
   const v = typeof document !== 'undefined' ? document.documentElement.dataset.theme : undefined;
-  return v === 'dark' || v === 'light' ? v : null;
+  return isMapTheme(v) ? v : null;
+}
+
+/**
+ * Finds the drivable OSM road (from the loaded basemap tiles) nearest each building, for the crane to park
+ * on. Buildings are in the local frame around `origin`. Undefined when no basemap road tiles are loaded.
+ */
+function osmRoadResolver(map: MLMap, origin: LngLat): RoadResolver | undefined {
+  if (!map.getSource('openmaptiles')) return undefined;
+  let feats: ReturnType<MLMap['querySourceFeatures']>;
+  try {
+    feats = map.querySourceFeatures('openmaptiles', { sourceLayer: 'transportation' });
+  } catch {
+    return undefined;
+  }
+  const frame = makeFrame(origin);
+  const segs: [XY, XY][] = [];
+  for (const f of feats) {
+    const p = f.properties as Record<string, unknown>;
+    if (!VEHICULAR_ROADS.includes(String(p.class ?? '')) || p.brunnel === 'tunnel' || p.brunnel === 'bridge') continue;
+    const g = f.geometry;
+    const lines = g.type === 'LineString' ? [g.coordinates] : g.type === 'MultiLineString' ? g.coordinates : [];
+    for (const l of lines) {
+      const xy = (l as LngLat[]).map(frame.toXY);
+      for (let i = 1; i < xy.length; i++) {
+        const [a, b] = [xy[i - 1], xy[i]];
+        if (Math.min(Math.hypot(...a), Math.hypot(...b)) < 700) segs.push([a, b]);
+      }
+    }
+  }
+  if (!segs.length) return undefined;
+  return (centre, radius) => {
+    let best: RoadHint | null = null;
+    let bestD = radius + 45; // farther than this the crane would need an absurd boom
+    for (const [a, b] of segs) {
+      const dx = b[0] - a[0];
+      const dy = b[1] - a[1];
+      const L2 = dx * dx + dy * dy;
+      if (L2 < 1e-6) continue;
+      const t = Math.max(0, Math.min(1, ((centre[0] - a[0]) * dx + (centre[1] - a[1]) * dy) / L2));
+      const q: XY = [a[0] + t * dx, a[1] + t * dy];
+      const d = Math.hypot(q[0] - centre[0], q[1] - centre[1]);
+      if (d < bestD) {
+        bestD = d;
+        const L = Math.sqrt(L2);
+        best = { origin: q, dir: [dx / L, dy / L] };
+      }
+    }
+    return best;
+  };
 }
 
 const sameRing = (a: LngLat[] | null, b: LngLat[] | null) =>
@@ -69,10 +184,21 @@ export interface MapHandle {
    * data holds, including buildings currently hidden by `demolishBuildings`.
    */
   scanCollisions(plot: PlotGeom): CollisionReport;
-  /** Hide these buildings on the map and play the 3D demolition (~1.3 s). Ids accumulate until `restoreBuildings`. */
-  demolishBuildings(buildings: OnSiteBuilding[], onComplete?: () => void): void;
-  /** Stop any demolition and show every context building again. */
-  restoreBuildings(): void;
+  /**
+   * Tint buildings on the map: on-site ones amber-orange, close neighbours golden, and the hovered one (e.g.
+   * from the collision card) rose (on site) or cyan (neighbour). Demolished buildings stay hidden. Survives
+   * basemap theme swaps.
+   */
+  setCollisionHighlights(opts: { onSiteIds: string[]; nearbyIds: string[]; hoveredId: string | null }): void;
+  /**
+   * Add these buildings to the demolished set (hidden on the map) and play a random 3D demolition for each
+   * one not already demolished (1.4–3 s; several start ~180 ms apart). Calls run concurrently. `roadHint`
+   * (plot-local metres) is where the wrecking-ball crane parks; by default the nearest OSM road.
+   * `onComplete` runs when this call's animations finish (at once if there is nothing new to demolish).
+   */
+  demolishBuildings(buildings: OnSiteBuilding[], onComplete?: () => void, roadHint?: { origin: XY; dir: XY }): void;
+  /** Show demolished buildings again (stopping their animations): only `ids` if given, else all of them. */
+  restoreBuildings(ids?: string[]): void;
 }
 
 interface SavedCamera {
@@ -92,8 +218,8 @@ interface Props {
   /** One-finger / primary-button drag orbits the camera (bearing + pitch) instead of panning. Default false. */
   orbitMode?: boolean;
   /**
-   * Basemap theme. Default 'dark'. A `bkk-theme` window event (detail 'dark' | 'light' or `{ theme }`) also
-   * switches it; the latest of the two wins.
+   * Basemap theme. Default 'dark'. A `bkk-theme` window event (detail 'dark' | 'light' | 'satellite' or
+   * `{ theme }`) also switches it; the latest of the two wins.
    */
   theme?: MapTheme;
 }
@@ -104,12 +230,23 @@ const ORBIT_PITCH_PER_PX = 0.28;
 const ORBIT_MAX_PITCH = 85;
 /** Pixels a drag must travel before the click that ends it is swallowed. */
 const ORBIT_CLICK_TOLERANCE = 3;
+/** Pixels a right-button press must travel before it orbits; less is a right-click (terra-draw deletes a corner). */
+const RIGHT_DRAG_THRESHOLD = 4;
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 
 /**
  * Orbit drag: turn (horizontal) and tilt (vertical) around the screen centre, linearly, wherever the drag
- * starts. Starts on Option/Alt + primary drag, middle-button drag, or a one-pointer drag in orbit mode.
+ * starts. Starts on Option/Alt + primary drag, middle-button drag, right-button drag (incl. a Mac trackpad
+ * two-finger press-and-drag) past 4 px, or a one-pointer drag in orbit mode. MapLibre's own `dragRotate` is
+ * off: its right-button rotate flipped direction mid-drag on Mac trackpads.
+ *
+ * A right-button press is held back (terra-draw and MapLibre don't see it) until it either moves past 4 px,
+ * which makes it an orbit and swallows its moves, release and context menu, or is released sooner, which
+ * makes it a right-click: the held pointerdown (and, on macOS, the contextmenu fired at press) is replayed to
+ * the canvas just before the real pointerup, so terra-draw still deletes the corner under the pointer.
+ * (Letting the pointerdown through at once would leave terra-draw in its pre-drag state after an orbit, and
+ * the next hover would drag a vertex.)
  *
  * Listens in the capture phase on the canvas container, so it runs before terra-draw (bound to the canvas)
  * and MapLibre's handlers (bound to the container, bubble phase). Cancelling `pointerdown` stops the browser's
@@ -143,6 +280,67 @@ function attachOrbitControls(
   } | null = null;
   let pending: { bearing: number; pitch: number } | null = null;
   let raf = 0;
+  /** A right-button press not yet moved past the threshold, with what was held back from it. */
+  let right: {
+    pointerId: number;
+    x: number;
+    y: number;
+    bearing: number;
+    pitch: number;
+    down: PointerEvent;
+    menu: MouseEvent | null;
+  } | null = null;
+  /** Re-dispatching held events: let them through untouched. */
+  let replaying = false;
+  /** Swallow the contextmenu that follows a right-drag release (Windows / Linux fire it on mouseup). */
+  let swallowMenuUntil = 0;
+
+  /** Replay a held right-click to the canvas (terra-draw), ahead of its real pointerup. */
+  const replayRightClick = (r: NonNullable<typeof right>) => {
+    const d = r.down;
+    replaying = true;
+    try {
+      canvas.dispatchEvent(
+        new PointerEvent('pointerdown', {
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+          pointerId: d.pointerId,
+          pointerType: d.pointerType,
+          isPrimary: d.isPrimary,
+          clientX: d.clientX,
+          clientY: d.clientY,
+          screenX: d.screenX,
+          screenY: d.screenY,
+          button: 2,
+          buttons: d.buttons || 2,
+          altKey: d.altKey,
+          ctrlKey: d.ctrlKey,
+          metaKey: d.metaKey,
+          shiftKey: d.shiftKey,
+        }),
+      );
+      if (r.menu) {
+        const m = r.menu;
+        canvas.dispatchEvent(
+          new MouseEvent('contextmenu', {
+            bubbles: true,
+            cancelable: true,
+            composed: true,
+            clientX: m.clientX,
+            clientY: m.clientY,
+            screenX: m.screenX,
+            screenY: m.screenY,
+            button: 2,
+            buttons: m.buttons,
+            ctrlKey: m.ctrlKey,
+          }),
+        );
+      }
+    } finally {
+      replaying = false;
+    }
+  };
 
   const syncCursor = () => {
     const ready = !orbit && (altHeld || (opts.orbitMode() && !opts.drawing()));
@@ -177,6 +375,8 @@ function attachOrbitControls(
   };
 
   const onPointerDown = (e: PointerEvent) => {
+    if (replaying) return;
+    right = null; // a new press: any held right-press was released elsewhere
     if (e.pointerType === 'touch') {
       touches.add(e.pointerId);
       if (touches.size >= 2) {
@@ -190,6 +390,12 @@ function attachOrbitControls(
       }
     }
     if (orbit || e.target !== canvas) return; // markers / edge labels keep their own clicks
+    if (e.button === 2 && e.pointerType !== 'touch') {
+      // Hold it: an orbit once it moves past the threshold, else replayed as a right-click on release.
+      e.stopPropagation();
+      right = { pointerId: e.pointerId, x: e.clientX, y: e.clientY, bearing: map.getBearing(), pitch: map.getPitch(), down: e, menu: null };
+      return;
+    }
     const alt = e.altKey && e.button === 0;
     const middle = e.button === 1;
     const mode = opts.orbitMode() && !opts.drawing() && e.isPrimary && (e.pointerType === 'touch' || e.button === 0) && touches.size <= 1;
@@ -216,9 +422,34 @@ function attachOrbitControls(
   };
 
   const onPointerMove = (e: PointerEvent) => {
+    if (replaying) return;
     if (e.pointerType === 'mouse' && e.altKey !== altHeld && !orbit) {
       altHeld = e.altKey;
       syncCursor();
+    }
+    if (right && e.pointerId === right.pointerId) {
+      if (!(e.buttons & 2)) {
+        right = null; // released outside the map
+      } else if (Math.hypot(e.clientX - right.x, e.clientY - right.y) > RIGHT_DRAG_THRESHOLD) {
+        // A right-drag: orbit from where the press started, swallowing the rest of the gesture.
+        map.stop();
+        orbit = {
+          pointerId: right.pointerId,
+          touch: false,
+          x: right.x,
+          y: right.y,
+          bearing: right.bearing,
+          pitch: right.pitch,
+          moved: true,
+        };
+        right = null;
+        try {
+          el.setPointerCapture(e.pointerId);
+        } catch {
+          /* capture is best effort */
+        }
+        syncCursor();
+      }
     }
     if (orbit && e.pointerId === orbit.pointerId) {
       e.stopPropagation();
@@ -241,10 +472,20 @@ function attachOrbitControls(
   };
 
   const onPointerUp = (e: PointerEvent) => {
+    if (replaying) return;
     if (e.pointerType === 'touch') touches.delete(e.pointerId);
+    if (right && e.pointerId === right.pointerId) {
+      // A plain right-click: hand terra-draw the held press; this real pointerup follows it to the canvas.
+      const r = right;
+      right = null;
+      // Released off the map (over the HUD): terra-draw never saw the press, so there is nothing to replay.
+      if (e.type === 'pointerup' && e.target === canvas) replayRightClick(r);
+      return;
+    }
     if (orbit && e.pointerId === orbit.pointerId) {
       e.stopPropagation();
       e.preventDefault();
+      if (e.button === 2) swallowMenuUntil = performance.now() + 600;
       end();
     } else if (multiTouch && e.pointerType === 'touch' && opts.drawing()) {
       // Lifting from a pinch must not drop a polygon vertex.
@@ -263,6 +504,35 @@ function attachOrbitControls(
     e.stopPropagation();
     if (e.type === 'touchmove' && e.cancelable) e.preventDefault();
     if ((e.type === 'touchend' || e.type === 'touchcancel') && e.touches.length === 0) blockTouch = false;
+  };
+
+  // Chrome can drop the capture a right-drag takes mid-gesture (its contextmenu already fired at the press):
+  // a mouse orbit with a button still held carries on, fed by the window listeners below.
+  const onLostCapture = (e: PointerEvent) => {
+    if (orbit && !orbit.touch && e.pointerId === orbit.pointerId && e.buttons) return;
+    end();
+  };
+  // Moves and releases over the HUD (outside the map container) still drive and end an orbit.
+  const outside = (e: Event) => !(e.target instanceof Node) || !el.contains(e.target);
+  const onWindowMove = (e: PointerEvent) => {
+    if (orbit && outside(e)) onPointerMove(e);
+  };
+  const onWindowUp = (e: PointerEvent) => {
+    if ((orbit || right) && outside(e)) onPointerUp(e);
+  };
+
+  const onContextMenu = (e: MouseEvent) => {
+    if (replaying || e.target !== canvas) return;
+    // Never the browser menu over the map (MapLibre's rotate handler used to prevent it).
+    e.preventDefault();
+    if (right) {
+      // macOS fires it on press: hold it with the press.
+      right.menu = e;
+      e.stopPropagation();
+    } else if (orbit || performance.now() < swallowMenuUntil) {
+      swallowMenuUntil = 0;
+      e.stopPropagation();
+    }
   };
 
   const onClick = (e: MouseEvent) => {
@@ -290,6 +560,7 @@ function attachOrbitControls(
     }
   };
   const onBlur = () => {
+    right = null;
     altHeld = false;
     touches.clear();
     multiTouch = false;
@@ -304,13 +575,17 @@ function attachOrbitControls(
   el.addEventListener('pointermove', onPointerMove, captureActive);
   el.addEventListener('pointerup', onPointerUp, captureActive);
   el.addEventListener('pointercancel', onPointerUp, captureActive);
-  el.addEventListener('lostpointercapture', end as EventListener, capture);
+  el.addEventListener('lostpointercapture', onLostCapture, capture);
+  window.addEventListener('pointermove', onWindowMove, captureActive);
+  window.addEventListener('pointerup', onWindowUp, captureActive);
+  window.addEventListener('pointercancel', onWindowUp, captureActive);
   el.addEventListener('touchstart', onTouch, captureActive);
   el.addEventListener('touchmove', onTouch, captureActive);
   el.addEventListener('touchend', onTouch, captureActive);
   el.addEventListener('touchcancel', onTouch, captureActive);
   el.addEventListener('mousedown', onMouseDown, capture);
   el.addEventListener('click', onClick, capture);
+  el.addEventListener('contextmenu', onContextMenu, captureActive);
   window.addEventListener('keydown', onKey);
   window.addEventListener('keyup', onKey);
   window.addEventListener('blur', onBlur);
@@ -322,13 +597,17 @@ function attachOrbitControls(
     el.removeEventListener('pointermove', onPointerMove, captureActive);
     el.removeEventListener('pointerup', onPointerUp, captureActive);
     el.removeEventListener('pointercancel', onPointerUp, captureActive);
-    el.removeEventListener('lostpointercapture', end as EventListener, capture);
+    el.removeEventListener('lostpointercapture', onLostCapture, capture);
+    window.removeEventListener('pointermove', onWindowMove, captureActive);
+    window.removeEventListener('pointerup', onWindowUp, captureActive);
+    window.removeEventListener('pointercancel', onWindowUp, captureActive);
     el.removeEventListener('touchstart', onTouch, captureActive);
     el.removeEventListener('touchmove', onTouch, captureActive);
     el.removeEventListener('touchend', onTouch, captureActive);
     el.removeEventListener('touchcancel', onTouch, captureActive);
     el.removeEventListener('mousedown', onMouseDown, capture);
     el.removeEventListener('click', onClick, capture);
+    el.removeEventListener('contextmenu', onContextMenu, captureActive);
     window.removeEventListener('keydown', onKey);
     window.removeEventListener('keyup', onKey);
     window.removeEventListener('blur', onBlur);
@@ -375,7 +654,13 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
   const ringRef = useRef<LngLat[] | null>(null);
   const lastEdgesRef = useRef<EdgeLabel[]>([]);
   const demolishedRef = useRef<string[]>([]);
+  const highlightsRef = useRef<CollisionHighlights>(NO_HIGHLIGHTS);
   const demolitionRef = useRef<DemolitionController | null>(null);
+  /** Push demolished ids and collision highlights to the building layers. */
+  const applyBuildings = () => {
+    const map = mapRef.current;
+    if (map) applyBuildingState(map, demolishedRef.current, highlightsRef.current);
+  };
 
   useImperativeHandle(ref, () => {
     const handle: MapHandle = {
@@ -424,21 +709,33 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
         if (!map) return { onSite: [], nearby: [] };
         return detectCollisions(plot.xy, extractMapBuildings(map, plot));
       },
-      demolishBuildings: (buildings, onComplete) => {
-        const map = mapRef.current;
-        const ids = new Set(demolishedRef.current);
-        for (const b of buildings) ids.add(b.id);
-        demolishedRef.current = [...ids];
-        if (map) setHiddenBuildings(map, demolishedRef.current);
-        const ctl = demolitionRef.current;
-        if (ctl) ctl.play(buildings, appliedThemeRef.current, onComplete);
-        else onComplete?.();
+      setCollisionHighlights: ({ onSiteIds, nearbyIds, hoveredId }) => {
+        highlightsRef.current = { onSiteIds: [...onSiteIds], nearbyIds: [...nearbyIds], hoveredId: hoveredId ?? null };
+        applyBuildings();
       },
-      restoreBuildings: () => {
-        demolitionRef.current?.cancel();
-        demolishedRef.current = [];
+      demolishBuildings: (buildings, onComplete, roadHint) => {
         const map = mapRef.current;
-        if (map) setHiddenBuildings(map, []);
+        const gone = new Set(demolishedRef.current);
+        const fresh = buildings.filter((b, i) => !gone.has(b.id) && buildings.findIndex((c) => c.id === b.id) === i);
+        for (const b of fresh) gone.add(b.id);
+        demolishedRef.current = [...gone];
+        applyBuildings();
+        const ctl = demolitionRef.current;
+        const three = threeRef.current;
+        if (!ctl || !fresh.length) {
+          onComplete?.();
+          return;
+        }
+        const road = roadHint ?? (map && three ? osmRoadResolver(map, three.getOrigin()) : undefined);
+        ctl.play(fresh, appliedThemeRef.current, onComplete, road);
+      },
+      restoreBuildings: (ids) => {
+        demolitionRef.current?.cancel(ids);
+        if (ids) {
+          const back = new Set(ids);
+          demolishedRef.current = demolishedRef.current.filter((id) => !back.has(id));
+        } else demolishedRef.current = [];
+        applyBuildings();
       },
     };
     // Dev-only hook for live checks of collisions, demolition and theme swaps from the console.
@@ -463,16 +760,16 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
     try {
       map = new maplibregl.Map({
         container: container.current!,
-        style: STYLE_URLS[appliedThemeRef.current],
+        style: STYLES[appliedThemeRef.current],
         center: props.initialCenter,
         zoom: props.initialZoom,
         pitch: 55,
         bearing: -20,
         maxPitch: 85,
-        // Turn and tilt around the screen centre with the bearing following the horizontal drag. Turning
-        // 'around: pointer' raycasts the drag start onto the ground, which at 55–85° pitch lands near the
-        // horizon and swings the camera wildly; 'circular' flips direction below the centre. Never snap north.
-        dragRotate: { around: 'center', movement: 'linear' },
+        // Off: right-button / two-finger-press drags orbit in `attachOrbitControls` instead, linear around
+        // the screen centre. MapLibre's rotate handler reversed direction mid-drag on Mac trackpads.
+        // Never snap north.
+        dragRotate: false,
         bearingSnap: 0,
         pitchWithRotate: true,
         // Native two-finger gestures: pinch-zoom + twist-rotate, and a vertical two-finger swipe to tilt.
@@ -513,7 +810,7 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
     // so they survive basemap swaps and are registered once.
     const hover = new maplibregl.Popup({ closeButton: false, closeOnClick: false, className: 'bldg-pop', offset: 12, maxWidth: '260px' });
     let hoverId: unknown = null;
-    for (const layer of ['bldg-measured', 'bldg-estimated']) {
+    for (const layer of ALL_BUILDING_LAYERS) {
       map.on('mousemove', layer, (e) => {
         if (drawingRef.current || map.isMoving()) return;
         const f = e.features?.[0];
@@ -568,9 +865,13 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
           map.setLayoutProperty(l.id, 'text-field', ['coalesce', ['get', 'name:en'], ['get', 'name_en'], '']);
         }
       }
-      const firstSymbol = layers.find((l: { type: string }) => l.type === 'symbol')?.id;
-      addOvertureBuildings(map, buildingsSource, firstSymbol, t);
-      if (demolishedRef.current.length) setHiddenBuildings(map, demolishedRef.current);
+      // Buildings, collision highlights and the 3D layer go above every basemap layer. Inserting them under
+      // the first symbol layer left OpenFreeMap's upper road / bridge / BTS viaduct layers drawing over the
+      // buildings and slicing through the roofs of the 3D design.
+      addOvertureBuildings(map, buildingsSource, undefined, t, {
+        demolishedIds: demolishedRef.current,
+        highlights: highlightsRef.current,
+      });
 
       // One ThreeLayer for the map's lifetime: its root (plot, envelopes, massing, a running demolition)
       // carries over a swap untouched, and App's handle to it stays valid.
@@ -579,9 +880,10 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
         three = new ThreeLayer();
         threeRef.current = three;
         demolitionRef.current = createDemolitionController(three);
+        if (import.meta.env.DEV) (window as unknown as Record<string, unknown>).__demolition = demolitionRef.current;
       }
       three.setTheme(t);
-      map.addLayer(three, firstSymbol);
+      map.addLayer(three);
 
       const edges = new EdgeOverlay(map, (i) => cb.current.onEdgeSelect?.(i));
       const update = edges.update.bind(edges);
@@ -632,7 +934,7 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
       drawRef.current?.destroy();
       drawRef.current = null;
       styleLoaded = false;
-      map.setStyle(STYLE_URLS[next], { diff: false });
+      map.setStyle(STYLES[next], { diff: false });
     };
     syncThemeRef.current = swapTheme;
 
