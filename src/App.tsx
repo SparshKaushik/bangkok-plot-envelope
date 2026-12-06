@@ -176,6 +176,7 @@ export function App() {
   const plotRef = useRef<PlotGeom | null>(null);
   plotRef.current = plot;
   const plotKey = plot ? `${plot.frame.origin[0].toFixed(4)},${plot.frame.origin[1].toFixed(4)}` : '';
+  const roadPlotKeyRef = useRef('');
   useEffect(() => {
     const pl = plotRef.current;
     if (!pl) return;
@@ -190,8 +191,13 @@ export function App() {
       }
       if (cancelled) return;
       const next = roadCandidates(pl.frame, bma, map, 400 + plotReach(pl));
-      setRoadsPending(!!map && !map.isSourceLoaded('openmaptiles'));
+      const tilesLoading = !!map && !map.isSourceLoaded('openmaptiles');
+      setRoadsPending(tilesLoading);
       setRoadLL((prev) => {
+        // Keep already-detected OSM roads for the same plot while a theme switch reloads basemap tiles.
+        const samePlot = roadPlotKeyRef.current === plotKey;
+        if (samePlot && tilesLoading && prev.some((r) => r.source === 'osm') && !next.some((r) => r.source === 'osm')) return prev;
+        roadPlotKeyRef.current = plotKey;
         const key = (rs: RoadLineLL[]) =>
           rs
             .map((r) => `${r.source}:${r.ll[0][0].toFixed(6)},${r.ll[0][1].toFixed(6)}:${r.ll.length}`)
