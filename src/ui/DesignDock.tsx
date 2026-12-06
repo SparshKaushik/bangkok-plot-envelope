@@ -2,7 +2,7 @@ import { useRef, useState } from 'react';
 import type { Design } from '../engine/designs';
 import type { BuildingType } from '../engine/types';
 import { EXAMPLE_SITES } from '../data/zones';
-import { designBadge, designKpiLine } from './DesignsCard';
+import { designBadge, designKpiLine, builderActionTip } from './DesignsCard';
 import { useDismiss } from './hooks';
 import { IconChevron, IconExternal, IconFit, IconPen, IconPin, IconTrash } from './icons';
 
@@ -12,6 +12,7 @@ interface Props {
   selected: number;
   onSelect(i: number): void;
   onBreakdown(): void;
+  onEditRoad?(): void;
   plotActions: PlotActions;
 }
 
@@ -23,9 +24,25 @@ export interface PlotActions {
 }
 
 /** Bottom-center dock: the three concept designs at a glance + the breakdown and plot menus. */
-export function DesignDock({ designs, type, selected, onSelect, onBreakdown, plotActions }: Props) {
+export function DesignDock({ designs, type, selected, onSelect, onBreakdown, onEditRoad, plotActions }: Props) {
+  const active = designs[Math.min(selected, designs.length - 1)] ?? null;
+  const blocked = active && !active.totals ? active : null;
+  const tip = blocked ? builderActionTip(blocked) : null;
   return (
     <div className="dock glass" role="region" aria-label="Concept designs">
+      {blocked && (
+        <div className="dock-why glass" role="status">
+          <div className="dock-why-body">
+            <b>Why {blocked.name.toLowerCase()} isn&apos;t allowed here:</b> {blocked.reason}
+            {tip && <span className="dock-why-tip"> {tip.text}</span>}
+          </div>
+          {tip?.roadFix && onEditRoad && (
+            <button className="btn sm" onClick={onEditRoad}>
+              Check road width
+            </button>
+          )}
+        </div>
+      )}
       <div className="dock-cards" role="radiogroup" aria-label="Select a concept design">
         {designs.map((d, i) => {
           const b = designBadge(d);
@@ -34,10 +51,10 @@ export function DesignDock({ designs, type, selected, onSelect, onBreakdown, plo
               key={d.id}
               role="radio"
               aria-checked={i === selected}
-              className={`dcard${i === selected ? ' on' : ''}`}
+              className={`dcard${i === selected ? ' on' : ''}${!d.totals ? ' blocked' : ''}`}
               onClick={() => onSelect(i)}
               onDoubleClick={onBreakdown}
-              title={d.tagline}
+              title={d.totals ? d.tagline : `${d.name} not allowed: ${d.reason ?? ''}`}
             >
               <span className="dcard-top">
                 <span className="dcard-name">{d.name}</span>
@@ -45,13 +62,13 @@ export function DesignDock({ designs, type, selected, onSelect, onBreakdown, plo
                   {b.text}
                 </span>
               </span>
-              <span className="dcard-kpi">{designKpiLine(d, type)}</span>
+              <span className={`dcard-kpi${!d.totals ? ' why' : ''}`}>{designKpiLine(d, type)}</span>
             </button>
           );
         })}
       </div>
       <div className="dock-actions">
-        <button className="btn primary" onClick={onBreakdown}>
+        <button className="btn primary" onClick={onBreakdown} title="Full floor-by-floor areas, parking and legal checklist">
           Breakdown <IconExternal />
         </button>
         <PlotMenu actions={plotActions} up />

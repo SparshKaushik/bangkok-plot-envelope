@@ -862,19 +862,24 @@ export function App() {
 
             {!plot && !street && (
               <section className="float-card glass welcome">
-                <h2>Test a Bangkok plot</h2>
+                <h2>Check what you can build in Bangkok</h2>
                 <p className="muted">
-                  Draw any plot in zone {SUPPORTED_ZONE} to see the rules that apply, the allowed 3D envelope and concept designs checked
-                  against them.
+                  Pick a sample site below or trace your own land in zone {SUPPORTED_ZONE} to see the allowed building size, height limit,
+                  parking, and 3D concept options right away.
                 </p>
+                <ol className="welcome-steps">
+                  <li>Pick a sample site below, or click <b>Draw your land</b></li>
+                  <li>Choose a building type at the top (<b>Condo</b>, <b>+Shops</b>, <b>Dorm</b>, <b>Hotel</b>, <b>Office</b>)</li>
+                  <li>Click any orange road badge on the map to adjust road width</li>
+                </ol>
                 {zonesError && <p className="error">Could not load zoning data ({zonesError}).</p>}
                 <div className="welcome-actions">
                   <button className="btn primary" disabled={!ready} onClick={startDrawing}>
-                    <IconPen /> Draw plot
+                    <IconPen /> Draw your land
                   </button>
                 </div>
                 <div className="chip-row">
-                  <span className="muted small">Examples</span>
+                  <span className="muted small">Try a site</span>
                   {EXAMPLE_SITES.map((x) => (
                     <button key={x.id} className="chip" disabled={!ready} title={x.label} onClick={() => jumpTo(x.id)}>
                       <IconPin /> {exampleChip(x.id)}
@@ -895,25 +900,29 @@ export function App() {
                 className={`layer${show.B && envelopes?.B.available ? ' on' : ''}`}
                 aria-pressed={show.B}
                 disabled={!envelopes?.B.available}
-                title="Envelope B · mid-rise"
+                title="Mid-rise height limit (Envelope B · under 23 m)"
                 onClick={() => setShow((s) => ({ ...s, B: !s.B }))}
               >
-                <i className="dot B" /> B
+                <i className="dot B" /> Mid
               </button>
               <button
                 className={`layer${show.C && envelopes?.C.available ? ' on' : ''}`}
                 aria-pressed={show.C}
                 disabled={!envelopes?.C.available}
-                title="Envelope C · high-rise"
+                title={
+                  envelopes?.C.available
+                    ? 'High-rise height limit (Envelope C · 2:1 road slope)'
+                    : `High-rise not allowed here: ${envelopes?.C.reason ?? 'needs ≥ 10 m public road'}`
+                }
                 onClick={() => setShow((s) => ({ ...s, C: !s.C }))}
               >
-                <i className="dot C" /> C
+                <i className="dot C" /> High
               </button>
               <button
                 className={`layer${showMassing && designs.length ? ' on' : ''}`}
                 aria-pressed={showMassing}
                 disabled={!designs.length}
-                title="Concept design massing in 3D"
+                title="Show or hide the 3D building model"
                 onClick={() => setShowMassing((v) => !v)}
               >
                 3D
@@ -922,8 +931,8 @@ export function App() {
                 ref={legendBtn}
                 className={`layer legend-btn${pop === 'legend' ? ' on' : ''}`}
                 aria-expanded={pop === 'legend'}
-                aria-label="Map legend"
-                title="Map legend"
+                aria-label="Map guide & legend"
+                title="Map guide & colours"
                 onClick={() => togglePop('legend')}
               >
                 ?
@@ -1043,6 +1052,7 @@ export function App() {
                   setPop(null);
                   setModal('breakdown');
                 }}
+                onEditRoad={() => openEdge(svEdges[0] ?? 0)}
                 plotActions={plotActions}
               />
             ) : (

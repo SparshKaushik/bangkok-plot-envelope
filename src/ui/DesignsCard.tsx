@@ -14,26 +14,62 @@ const NET_LABEL: Record<BuildingType, string> = {
   office: 'Lettable area (NLA)',
 };
 const UNIT_LABEL: Record<BuildingType, string> = { condo: 'units', mixed: 'units', dorm: 'rooms', hotel: 'keys', office: '' };
-const UNIT_SHORT: Record<BuildingType, string> = { condo: 'u', mixed: 'u', dorm: 'rooms', hotel: 'keys', office: '' };
+const UNIT_SHORT: Record<BuildingType, string> = { condo: 'units', mixed: 'units', dorm: 'rooms', hotel: 'keys', office: '' };
 const STATUS = { pass: '✓', fail: '✕', warn: '!', info: 'i' } as const;
+
+/** Short, plain-English reason for why a concept cannot be built on this plot (shown directly on the dock card). */
+export function shortBlockedReason(d: Design): string {
+  const r = d.reason ?? '';
+  if (/Needs ≥ 12 m frontage on a public road ≥ 10 m wide/i.test(r)) {
+    if (/no public road/i.test(r)) return 'Needs a public road ≥ 10 m wide';
+    if (/private/i.test(r)) return 'Soi is private — needs ≥ 10 m public road';
+    const wMatch = r.match(/W\s*([\d.]+)\s*m/i);
+    if (wMatch && Number(wMatch[1]) < 10) return `Road ${wMatch[1]} m wide — needs ≥ 10 m public`;
+    return 'Needs ≥ 12 m frontage on ≥ 10 m public road';
+  }
+  if (/No public road to orient/i.test(r)) return 'No public road detected on plot';
+  if (/already reached in the podium/i.test(r)) return 'Allowed area already fits in low-rise';
+  if (/leave no room for a tower/i.test(r)) return 'Plot too narrow after 6 m high-rise setbacks';
+  if (/Parking demand fills every floor/i.test(r)) return 'Plot too small after required parking';
+  if (/No floor fits/i.test(r)) return 'Plot too narrow after required setbacks';
+  return r ? (r.length > 52 ? `${r.slice(0, 50).trimEnd()}…` : r) : 'Not allowed by Bangkok rules here';
+}
+
+/** Helpful next step for a non-technical builder when a design is blocked by road / frontage detection. */
+export function builderActionTip(d: Design): { text: string; roadFix: boolean } | null {
+  const r = d.reason ?? '';
+  if (/public road|frontage|road access|orient the tower/i.test(r)) {
+    return {
+      text: 'If this road is actually public or ≥ 10 m wide, click the orange road badge on the map to update it.',
+      roadFix: true,
+    };
+  }
+  if (/already reached in the podium/i.test(r)) {
+    return { text: 'The mid-rise option already uses all the floor area Bangkok allows here — no tower is needed.', roadFix: false };
+  }
+  if (/6 m insets|setbacks/i.test(r)) {
+    return { text: 'High-rise buildings must sit 6 m inside every boundary; try the mid-rise option or a wider plot.', roadFix: false };
+  }
+  return null;
+}
 
 /** Status chip for a design: the building regime it fits (`Mid-rise (B)` / `High-rise (C)`), or that it fails. */
 export function designBadge(d: Design): { text: string; tone: 'B' | 'C' | 'bad'; title: string } {
   const r = d.regime === 'C' ? 'C' : 'B';
   if (d.feasible) return { text: REGIMES[r].short, tone: r, title: `Fits the ${regimeTooltip(r)}` };
   return {
-    text: d.totals ? 'Fails' : 'N/A',
+    text: d.totals ? 'Check fail' : 'Not allowed',
     tone: 'bad',
-    title: d.totals ? `Fails a ${REGIMES[r].short} check: ${d.reason ?? ''}` : (d.reason ?? 'No buildable massing'),
+    title: d.totals ? `Fails a ${REGIMES[r].short} check: ${d.reason ?? ''}` : (d.reason ?? shortBlockedReason(d)),
   };
 }
 
-/** One compact KPI line for the dock: `13,200 m² · 24 fl · 248 u` (`+ 1,300 m² shops` for a condo over shops). */
+/** One compact KPI line for the dock: `13,200 m² · 24 floors · 248 units`, or the exact reason when blocked. */
 export function designKpiLine(d: Design, type: BuildingType): string {
   const t = d.totals;
-  if (!t) return 'No buildable massing';
+  if (!t) return shortBlockedReason(d);
   const parts = [`${fmt(t.gfa)} m²`, `${t.floors} fl`];
-  if (type === 'office') parts.push(`${fmt(t.net)} m² NLA`);
+  if (type === 'office') parts.push(`${fmt(t.net)} m² lettable`);
   else parts.push(`${t.units} ${UNIT_SHORT[type]}`);
   if (t.retailGross > 0.5) parts.push(`${fmt(t.retailGross)} m² shops`);
   return parts.join(' · ');
@@ -53,29 +89,40 @@ export function DesignBreakdown({ design: d, type }: { design: Design; type: Bui
   const [showFloors, setShowFloors] = useState(false);
   const t = d.totals;
   const shops = type === 'mixed' || (t?.retailGross ?? 0) > 0.5;
+  const tip = !d.feasible ? builderActionTip(d) : null;
   return (
     <div className="designs">
       <p className="design-tag">{d.tagline}</p>
-      {!t && <div className="callout bad">{d.reason}</div>}
+      {!t && (
+        <div className="callout bad">
+          <b>Why this option isn&apos;t allowed here:</b> {d.reason}
+          {tip && <div style={{ marginTop: 6 }}>{tip.text}</div>}
+        </div>
+      )}
       {t && (
         <>
-          {!d.feasible && <div className="callout bad">Fails: {d.reason}</div>}
-          <div className={`dkpis${shops ? ' k7' : ''}`}>
-            <div>
-              <b>{fmt(t.gfa)}</b>
-              <span>GFA m²</span>
+          {!d.feasible && (
+            <div className="callout bad">
+              <b>Needs attention:</b> {d.reason}
+              {tip && <div style={{ marginTop: 6 }}>{tip.text}</div>}
             </div>
-            <div>
+          )}
+          <div className={`dkpis${shops ? ' k7' : ''}`}>
+            <div title="Total enclosed floor area counted toward Bangkok's density cap (FAR)">
+              <b>{fmt(t.gfa)}</b>
+              <span>floor area m²</span>
+            </div>
+            <div title="Floor Area Ratio: total building area divided by your land area">
               <b>{fmt(t.far, 2)}</b>
-              <span>FAR</span>
+              <span>FAR ratio</span>
             </div>
             <div>
               <b>{t.floors}</b>
               <span>floors</span>
             </div>
-            <div>
+            <div title="Height to top roof slab">
               <b>{fmt(t.deck, 1)} m</b>
-              <span>roof deck</span>
+              <span>height</span>
             </div>
             {type !== 'office' ? (
               <div>

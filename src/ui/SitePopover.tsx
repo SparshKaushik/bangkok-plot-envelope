@@ -26,6 +26,19 @@ interface Props {
   onFit(): void;
 }
 
+/** Standard Thai land measurement (1 rai = 1,600 m², 1 ngan = 400 m², 1 sq.wah = 4 m²). */
+function thaiLand(areaM2: number): string {
+  const wahTotal = Math.round(areaM2 / 4);
+  const rai = Math.floor(wahTotal / 400);
+  const ngan = Math.floor((wahTotal % 400) / 100);
+  const wah = wahTotal % 100;
+  const parts: string[] = [];
+  if (rai > 0) parts.push(`${rai} rai`);
+  if (ngan > 0 || rai > 0) parts.push(`${ngan} ngan`);
+  parts.push(`${wah} sq.wah`);
+  return parts.join(' ');
+}
+
 /** Compact site summary under the zone pill: area, station, warnings, edge list, plot actions. */
 export const SitePopover = forwardRef<HTMLDivElement, Props>(function SitePopover(p, ref) {
   const { plot, zone } = p;
@@ -38,22 +51,22 @@ export const SitePopover = forwardRef<HTMLDivElement, Props>(function SitePopove
         <div className="mini-kpis">
           <div>
             <b>FAR {zone.info.far}</b>
-            <span>max floor area ratio</span>
+            <span>max floor area = {zone.info.far}× land</span>
           </div>
           <div>
             <b>OSR {zone.info.osr}%</b>
-            <span>min open space / GFA</span>
+            <span>min open land per floor area</span>
           </div>
         </div>
       )}
       <div className="mini-kpis">
         <div>
           <b>{fmt(plot.area)} m²</b>
-          <span>{fmt(plot.area / 1600, 2)} rai</span>
+          <span>{thaiLand(plot.area)}</span>
         </div>
         <div>
           <b>{fmt(plot.perimeter)} m</b>
-          <span>perimeter · {plot.edges.length} edges</span>
+          <span>perimeter · {plot.edges.length} sides</span>
         </div>
       </div>
       <div className="fact">
@@ -69,8 +82,8 @@ export const SitePopover = forwardRef<HTMLDivElement, Props>(function SitePopove
       )}
       {plot.area > LARGE_PLOT && (
         <div className="callout warn">
-          Very large plot ({fmt(plot.area / 10000, 1)} ha). The tool treats it as one plot with one building; land this size usually
-          includes public roads and needs a subdivision or master plan.
+          Large land parcel ({fmt(plot.area / 10000, 1)} ha). Shown as a phase-1 cluster on one parcel; land this size usually includes
+          internal roads and phased master-planning.
         </div>
       )}
 

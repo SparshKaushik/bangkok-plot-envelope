@@ -338,7 +338,23 @@ button.pill.on { border-color: rgba(56, 189, 248, .55); box-shadow: var(--shadow
 .dcard-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .dcard-name { font-weight: 600; font-size: 13px; white-space: nowrap; }
 .dcard-kpi { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.dcard-kpi.why { color: var(--rose-2); white-space: normal; line-height: 1.3; font-size: 11px; }
+.dcard.blocked { opacity: .88; }
+.dcard.blocked.on { border-color: rgba(244, 63, 94, .5); background: rgba(244, 63, 94, .08); box-shadow: inset 0 0 0 1px rgba(244, 63, 94, .22); }
 .dcard.on .dcard-kpi { color: var(--ink-2); }
+.dcard.on .dcard-kpi.why { color: var(--rose-2); }
+.dock-why {
+  position: absolute; left: 0; right: 0; bottom: calc(100% + 8px);
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 9px 13px; border-radius: 13px; border: 1px solid rgba(244, 63, 94, .35);
+  font-size: 12px; line-height: 1.4; color: var(--ink); animation: cb-in .15s ease-out;
+}
+.dock-why-body { min-width: 0; }
+.dock-why-body b { color: var(--rose-2); font-weight: 600; }
+.dock-why-tip { color: var(--ink-2); }
+.dock-why .btn { flex: none; white-space: nowrap; }
+.welcome-steps { margin: 8px 0 10px; padding-left: 18px; font-size: 12px; line-height: 1.5; color: var(--ink-2); display: flex; flex-direction: column; gap: 3px; }
+.welcome-steps b { color: var(--ink); font-weight: 600; }
 .pill-badge { font-size: 10.5px; font-weight: 700; padding: 1px 7px; border-radius: 999px; white-space: nowrap; display: inline-block; }
 .pill-badge.B { background: rgba(16, 185, 129, .18); color: var(--emerald-2); }
 .pill-badge.C { background: rgba(139, 92, 246, .22); color: var(--violet-ink); }

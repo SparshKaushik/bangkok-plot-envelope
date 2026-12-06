@@ -14,7 +14,7 @@ export interface EdgeRow {
   auto: boolean; // still the auto-detected value
 }
 
-export const SRC_LABEL = { bma: 'BMA register', default: 'class default · estimate', user: 'your input' } as const;
+export const SRC_LABEL = { bma: 'BMA road register', default: 'estimated from road type', user: 'edited by you' } as const;
 const KIND_LABEL: Record<EdgeKind, string> = { road: 'Road', private: 'Neighbour', water: 'Waterway' };
 
 /** One-line description of an edge, shared by the site popover and street view. */
@@ -148,7 +148,7 @@ export function EdgePopover(props: Props) {
         <div className="ep-fields">
           <div className="ep-grid">
             <label className="field">
-              <span>Right-of-way W (m)</span>
+              <span>Road width (m)</span>
               <NumberField value={s.roadWidth} min={2} max={80} onCommit={(v) => props.onChange({ roadWidth: v })} />
             </label>
             <label className="field">
@@ -158,15 +158,15 @@ export function EdgePopover(props: Props) {
           </div>
           <label className="check">
             <input type="checkbox" checked={!!s.isPublic} onChange={(ev) => props.onChange({ isPublic: ev.target.checked })} />
-            <span>Public road (in the BMA register or a state highway)</span>
+            <span>Public road (needed for high-rise ≥ 10 m &amp; 2:1 height rule)</span>
           </label>
           {row.widthSource && (
             <div className={`src-badge ${row.widthSource}`}>
-              Width: {SRC_LABEL[row.widthSource]}
-              {row.suspect ? ' · may be carriageway only' : ''}
+              Source: {SRC_LABEL[row.widthSource]}
+              {row.suspect ? ' · may be tarmac width only' : ''}
             </div>
           )}
-          <p className="muted small">W is the full right-of-way (เขตทาง), boundary to boundary, not the carriageway.</p>
+          <p className="muted small">Measure full road reserve (เขตทาง), boundary to boundary including footpaths — not just the tarmac.</p>
         </div>
       )}
       {s.kind === 'water' && (
