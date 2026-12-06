@@ -41,7 +41,9 @@ export function DesignDock({ designs, type, selected, onSelect, onBreakdown, plo
             >
               <span className="dcard-top">
                 <span className="dcard-name">{d.name}</span>
-                <span className={`pill-badge ${b.tone}`}>{b.text}</span>
+                <span className={`pill-badge ${b.tone}`} title={b.title}>
+                  {b.text}
+                </span>
               </span>
               <span className="dcard-kpi">{designKpiLine(d, type)}</span>
             </button>

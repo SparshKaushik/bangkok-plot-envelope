@@ -95,11 +95,40 @@ export const IconGrid = () => (
     <rect x="13.5" y="13.5" width="7" height="7" rx="1.5" />
   </Svg>
 );
-/** Orbit: a tilted ring with an arrowhead around a centre point. */
-export const IconOrbit = () => (
+export const IconSun = () => (
   <Svg>
-    <path d="M17.6 8.6C20 9.5 21.5 10.7 21.5 12c0 2.5-4.3 4.5-9.5 4.5S2.5 14.5 2.5 12 6.8 7.5 12 7.5" />
-    <path d="m15.2 6.2 2.6 2.4-2.9 1.9" />
-    <circle cx="12" cy="12" r="1.7" fill="currentColor" stroke="none" />
+    <circle cx="12" cy="12" r="4" />
+    <path d="M12 2.5v2M12 19.5v2M4.6 4.6 6 6M18 18l1.4 1.4M2.5 12h2M19.5 12h2M4.6 19.4 6 18M18 6l1.4-1.4" />
+  </Svg>
+);
+export const IconMoon = () => (
+  <Svg>
+    <path d="M20.5 14.2A8.5 8.5 0 1 1 9.8 3.5a6.8 6.8 0 0 0 10.7 10.7z" />
+  </Svg>
+);
+/** Panorama / camera lens: Google Street View photos. */
+export const IconPano = () => (
+  <Svg>
+    <path d="M3 7.5c6-2 12-2 18 0v9c-6-2-12-2-18 0z" />
+    <circle cx="12" cy="12" r="2.2" />
+  </Svg>
+);
+/** Eye: the built-in 3D eye-level view. */
+export const IconEye = () => (
+  <Svg>
+    <path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z" />
+    <circle cx="12" cy="12" r="2.8" />
+  </Svg>
+);
+export const IconAlert = () => (
+  <Svg size={14}>
+    <path d="M12 3.5 2.5 20h19z" />
+    <path d="M12 10v4.5M12 17.4v.1" />
+  </Svg>
+);
+export const IconUndo = () => (
+  <Svg size={14}>
+    <path d="M9 14 4 9l5-5" />
+    <path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" />
   </Svg>
 );

@@ -2,6 +2,8 @@ import { useState } from 'react';
 import type { Check, Design } from '../engine/designs';
 import type { BuildingType } from '../engine/types';
 import { fmt } from './hooks';
+import { REGIMES, regimeTooltip } from './regimes';
+import { RegimeExplainer } from './EnvelopeCard';
 
 const MAIN_LABEL: Record<BuildingType, string> = { condo: 'Residential', hotel: 'Hotel', office: 'Office' };
 const NET_LABEL: Record<BuildingType, string> = { condo: 'Saleable area (NSA)', hotel: 'Room area (net)', office: 'Lettable area (NLA)' };
@@ -9,10 +11,15 @@ const UNIT_LABEL: Record<BuildingType, string> = { condo: 'units', hotel: 'keys'
 const UNIT_SHORT: Record<BuildingType, string> = { condo: 'u', hotel: 'keys', office: '' };
 const STATUS = { pass: '✓', fail: '✕', warn: '!', info: 'i' } as const;
 
-/** Status chip for a design: which regime it fits, or that it fails. */
-export function designBadge(d: Design): { text: string; tone: 'B' | 'C' | 'bad' } {
-  if (d.feasible) return { text: `Fits ${d.regime}`, tone: d.regime === 'C' ? 'C' : 'B' };
-  return { text: d.totals ? 'Fails' : 'N/A', tone: 'bad' };
+/** Status chip for a design: the building regime it fits (`Mid-rise (B)` / `High-rise (C)`), or that it fails. */
+export function designBadge(d: Design): { text: string; tone: 'B' | 'C' | 'bad'; title: string } {
+  const r = d.regime === 'C' ? 'C' : 'B';
+  if (d.feasible) return { text: REGIMES[r].short, tone: r, title: `Fits the ${regimeTooltip(r)}` };
+  return {
+    text: d.totals ? 'Fails' : 'N/A',
+    tone: 'bad',
+    title: d.totals ? `Fails a ${REGIMES[r].short} check: ${d.reason ?? ''}` : (d.reason ?? 'No buildable massing'),
+  };
 }
 
 /** One compact KPI line for the dock: `13,200 m² · 24 fl · 248 u`. */
@@ -80,6 +87,8 @@ export function DesignBreakdown({ design: d, type }: { design: Design; type: Bui
               <span>parking</span>
             </div>
           </div>
+
+          <RegimeExplainer compact current={d.regime === 'C' ? 'C' : 'B'} />
 
           <div className="section-h">Area breakdown</div>
           <table className="areas">

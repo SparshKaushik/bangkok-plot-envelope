@@ -38,9 +38,20 @@ import { ZoneNotice, exampleChip } from './ui/ZoneCard';
 import { DesignDock, PlotMenu, type PlotActions } from './ui/DesignDock';
 import { Modal, Tabs, DISCLAIMER } from './ui/Modal';
 import { StreetViewBar } from './ui/StreetViewBar';
-import { fitPlot, flyStreet, resetLimits, restoreCamera, saveCamera, streetEdges, type CameraState } from './ui/camera';
+import { StreetMenu } from './ui/StreetMenu';
+import {
+  fitPlot,
+  flyStreet,
+  googleStreetViewUrl,
+  resetLimits,
+  restoreCamera,
+  saveCamera,
+  streetEdges,
+  streetShot,
+  type CameraState,
+} from './ui/camera';
 import { fmt, useDismiss } from './ui/hooks';
-import { IconCheck, IconChevron, IconGear, IconOrbit, IconPen, IconPin, IconRules, IconShare, IconStreet } from './ui/icons';
+import { IconCheck, IconChevron, IconGear, IconMoon, IconPen, IconPin, IconRules, IconShare, IconSun } from './ui/icons';
 
 const INITIAL = readUrlState();
 const GoogleStreetViewAR = lazy(() => import('./map/GoogleStreetViewAR').then((m) => ({ default: m.GoogleStreetViewAR })));
@@ -61,9 +72,18 @@ const PLOT_OUTLINE = 0x38bdf8;
 const plotReach = (p: PlotGeom) => Math.max(...p.xy.map(([x, y]) => Math.hypot(x, y)));
 
 type Pop = 'site' | 'legend' | null;
-
-const ORBIT_HINT = 'Orbit mode (1-finger drag to rotate & tilt) · Shortcut: hold Option/Alt + drag';
 type ModalId = 'rules' | 'assume' | 'breakdown' | null;
+export type Theme = 'dark' | 'light';
+
+const THEME_KEY = 'bkk-theme';
+/** Dark unless the viewer picked light before (storage may be blocked: fall back to dark). */
+function initialTheme(): Theme {
+  try {
+    return localStorage.getItem(THEME_KEY) === 'light' ? 'light' : 'dark';
+  } catch {
+    return 'dark';
+  }
+}
 
 export function App() {
   const mapRef = useRef<MapHandle>(null);
@@ -91,15 +111,18 @@ export function App() {
   const [rulesTab, setRulesTab] = useState<'rules' | 'env'>('rules');
   const [street, setStreet] = useState<{ edge: number; saved: CameraState } | null>(null);
   const [googleSV, setGoogleSV] = useState(false);
-  // Orbit mode: a one-finger / primary drag turns & tilts the camera instead of panning.
-  const [orbitMode, setOrbitMode] = useState(false);
-  const [orbitHint, setOrbitHint] = useState(false);
-  useEffect(() => {
-    setOrbitHint(orbitMode);
-    if (!orbitMode) return;
-    const t = setTimeout(() => setOrbitHint(false), 4500);
-    return () => clearTimeout(t);
-  }, [orbitMode]);
+
+  // Theme: <html data-theme> drives the CSS variables; the `bkk-theme` event lets the map restyle itself.
+  const [theme, setTheme] = useState<Theme>(initialTheme);
+  useLayoutEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    window.dispatchEvent(new CustomEvent('bkk-theme', { detail: theme }));
+    try {
+      localStorage.setItem(THEME_KEY, theme);
+    } catch {
+      /* private mode: theme just won't persist */
+    }
+  }, [theme]);
 
   useEffect(() => {
     loadZones().then(setZones, (e) => setZonesError(String(e)));
@@ -466,7 +489,6 @@ export function App() {
   const startDrawing = () => {
     closeAll();
     setGoogleSV(false);
-    setOrbitMode(false); // drawing clicks must always place vertices
     if (street) exitStreet();
     mapRef.current?.startDrawing();
   };
@@ -507,26 +529,22 @@ export function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, [drawing, googleSV, modal, pop, selectedEdge, street, exitStreet]);
 
-  // Camera shortcuts: Q / E turn 30° left / right, O toggles orbit mode. Not while typing, in a modal or in Google Street View.
+  // Camera shortcuts: Q / E turn 30° left / right. Not while typing, in a modal or in Google Street View.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.ctrlKey || e.metaKey || e.altKey || modal || googleSV) return;
       const t = e.target as HTMLElement | null;
       if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
       const key = e.key.toLowerCase();
-      if (key === 'q' || key === 'e') {
-        const map = mapRef.current?.getMap();
-        if (!map) return;
-        map.easeTo({ bearing: map.getBearing() + (key === 'q' ? -30 : 30), duration: 350 });
-      } else if (key === 'o') {
-        if (e.repeat || drawing || !ready) return;
-        setOrbitMode((v) => !v);
-      } else return;
+      if (key !== 'q' && key !== 'e') return;
+      const map = mapRef.current?.getMap();
+      if (!map) return;
+      map.easeTo({ bearing: map.getBearing() + (key === 'q' ? -30 : 30), duration: 350 });
       e.preventDefault();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [drawing, googleSV, modal, ready]);
+  }, [googleSV, modal]);
 
   // Popovers close on outside click (their trigger buttons count as inside).
   const siteRef = useRef<HTMLDivElement>(null);
@@ -554,6 +572,13 @@ export function App() {
   const siteWarnings =
     !!plot && (wHits.length > 0 || plot.area > LARGE_PLOT || (zone?.straddles.length ?? 0) > 0 || (supported && roadsPending));
   const typeInfo = TYPES.find((t) => t.id === type)!;
+  // Google Maps Street View link for the road the 3D view would face (the current one while in street view).
+  const facingEdge = street?.edge ?? svEdges[0];
+  const mapsUrl = useMemo(() => {
+    if (!plot || facingEdge == null || facingEdge >= plot.edges.length) return null;
+    const shot = streetShot(plot, facingEdge);
+    return googleStreetViewUrl(shot.eye, shot.heading);
+  }, [plot, facingEdge]);
   const edgeOpen = plot && selectedEdge != null && rows[selectedEdge] && !drawing && !street ? selectedEdge : null;
 
   const zonePill = plot ? (
@@ -582,7 +607,6 @@ export function App() {
         initialZoom={16.3}
         onPlotChange={onPlotChange}
         onDrawingChange={setDrawing}
-        orbitMode={orbitMode}
         onReady={() => setReady(true)}
         onEdgeSelect={(i) => {
           if (street) return;
@@ -728,34 +752,14 @@ export function App() {
               </button>
             </div>
 
-            <button
-              className={`pill tool orbit-btn${orbitMode ? ' on' : ''}`}
-              disabled={!ready || drawing}
-              aria-pressed={orbitMode}
-              aria-label="Orbit mode"
-              title={`${ORBIT_HINT} · Toggle: O · Turn: Q / E`}
-              onClick={() => setOrbitMode((v) => !v)}
-            >
-              <IconOrbit />
-              <span className="tool-label">Orbit</span>
-            </button>
-
-            <button
-              className={`pill tool${street || googleSV ? ' on' : ''}`}
+            <StreetMenu
               disabled={!plot || !ready}
-              aria-pressed={!!street || googleSV}
-              title={
-                googleSV
-                  ? 'Close Street View (Esc)'
-                  : street
-                    ? 'Exit 3D street view (Esc)'
-                    : 'Eye-level 3D street view (with Google Street View AR option)'
-              }
-              onClick={() => (googleSV ? setGoogleSV(false) : street ? exitStreet() : enterStreet())}
-            >
-              <IconStreet />
-              <span className="tool-label">Street</span>
-            </button>
+              active={!!street || googleSV}
+              mapsUrl={mapsUrl}
+              onGoogleAR={openGoogleStreetView}
+              onEyeLevel={() => enterStreet(street?.edge ?? svEdges[0])}
+              onExit={() => (googleSV ? setGoogleSV(false) : exitStreet())}
+            />
 
             {supported && hasResults && (
               <button
@@ -794,17 +798,40 @@ export function App() {
               <span className="tool-label">{copied ? 'Copied' : 'Share'}</span>
             </button>
 
-            {orbitMode && orbitHint && pop !== 'legend' && (
-              <div className="orbit-hint glass" role="status">
-                {ORBIT_HINT}
-              </div>
-            )}
+            <button
+              className="pill tool icon-only theme-btn"
+              aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+              title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+              onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+            >
+              {theme === 'dark' ? <IconSun /> : <IconMoon />}
+            </button>
 
             {pop === 'legend' && (
               <div ref={legendRef} className="float-card glass legend-pop" role="dialog" aria-label="Map legend">
-                <MapLegend show={show} envelopes={envelopes} massing={showMassing && designs.length > 0} type={type} hasPlot={!!plot} />
+                <MapLegend
+                  theme={theme}
+                  show={show}
+                  envelopes={envelopes}
+                  massing={showMassing && designs.length > 0}
+                  type={type}
+                  hasPlot={!!plot}
+                />
               </div>
             )}
+          </div>
+
+          {/* Bottom-left, beside the scale bar: how to drive the camera (desktop pointers only; phones get it in the legend) */}
+          <div className="cam-hints" aria-label="Camera controls">
+            <span>
+              <kbd>Drag</kbd> pan
+            </span>
+            <span>
+              <kbd>Option/Alt</kbd>+drag or <kbd>Right-drag</kbd> rotate &amp; tilt
+            </span>
+            <span>
+              <kbd>Q</kbd>/<kbd>E</kbd> turn
+            </span>
           </div>
 
           {/* Bottom: design dock, or street-view bar */}
@@ -925,7 +952,10 @@ export function App() {
           title={design.name}
           subtitle={
             <>
-              <span className={`pill-badge ${designBadge(design).tone}`}>{designBadge(design).text}</span> {typeInfo.label} ·{' '}
+              <span className={`pill-badge ${designBadge(design).tone}`} title={designBadge(design).title}>
+                {designBadge(design).text}
+              </span>{' '}
+              {typeInfo.label} ·{' '}
               {plot ? `${fmt(plot.area)} m² site` : ''}
             </>
           }
