@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { analyseSite, cornerSplays, edgeSetback, hotelParking, openSpaceRequired, requiredParking, roadSetbackR3 } from './analysis';
+import {
+  analyseSite,
+  cornerSplays,
+  edgeSetback,
+  floorsUnder23,
+  hotelParking,
+  openSpaceRequired,
+  requiredParking,
+  roadSetbackR3,
+} from './analysis';
+import { FLOOR } from './constants';
 import { buildEnvelope } from './envelope';
 import { DEFAULT_TOGGLES, type EdgeSpec, type SiteInput } from './types';
 import type { XY } from '../geo/local';
@@ -274,5 +284,87 @@ describe('governing road per regime and corner relaxation', () => {
     const { a } = run(box(30, 200), [road(10, 'front'), priv, road(30, 'back'), priv], true);
     expect(a.governing.B?.key).toBe('front');
     expect(a.governing.B?.effWidth).toBe(10);
+  });
+});
+
+describe('condo over shops and dormitory', () => {
+  it('both are housing: the condo use gate (ข้อ ๑๔ (๑๑)) and 30% open space', () => {
+    for (const type of ['mixed', 'dorm'] as const) {
+      const a = analyseSite(site({ type }));
+      expect(a.use.gfaCap).toBe(10000);
+      expect(a.rules.find((r) => r.id === 'use')!.clause).toBe('ข้อ ๑๔ (๑๑), ๓๖(๔), ๓๗');
+      expect(analyseSite(site({ type, stationDistance: 450 })).use.gfaCap).toBe(Infinity);
+      expect(analyseSite(site({ type, edges: [road(30), priv, priv, priv] })).use.eligible).toBe(true);
+      expect(openSpaceRequired(type, 2000, 1000, 500).land).toBeCloseTo(600);
+      expect(openSpaceRequired(type, 2000, 1000, 2500).floor).toBeCloseTo(750);
+      expect(a.rules.find((r) => r.id === 'land-open')!.value).toMatch(/^≥ 30% of site/);
+    }
+  });
+  it('shops follow the ย.7 commerce tiers (ข้อ ๑๔ (๑๒)): 5,000 m² anywhere, 10,000 m² on a 16 m road, more on 30 m or near a station', () => {
+    const cap = (over: Partial<SiteInput>) => analyseSite(site({ type: 'mixed', ...over })).use.retailCap;
+    expect(cap({})).toBe(5000); // 12 m road, station 900 m away
+    expect(cap({ edges: [road(16), priv, priv, priv] })).toBe(10000);
+    expect(cap({ edges: [road(30), priv, priv, priv] })).toBe(Infinity);
+    expect(cap({ stationDistance: 300 })).toBe(Infinity);
+    // the 16 m tier needs 16 m of frontage on that road, and a road that runs through
+    const narrow: XY[] = [
+      [0, 0],
+      [12, 0],
+      [12, 50],
+      [0, 50],
+    ];
+    expect(cap({ plot: narrow, edges: [road(16), priv, priv, priv] })).toBe(5000);
+    expect(cap({ edges: [road(16), priv, priv, priv], toggles: { ...DEFAULT_TOGGLES, roadConnects: false } })).toBe(5000);
+    for (const type of ['condo', 'dorm', 'hotel', 'office'] as const) {
+      expect(analyseSite(site({ type })).use.retailCap).toBe(Infinity);
+      expect(analyseSite(site({ type })).rules.find((r) => r.id === 'use-retail')).toBeUndefined();
+    }
+    const r = analyseSite(site({ type: 'mixed' })).rules.find((x) => x.id === 'use-retail')!;
+    expect(r.clause).toBe('ข้อ ๑๔ (๑๒), ๓๖, ๓๗');
+    expect(r.value).toMatch(/shops capped at 5,000 m²/);
+    expect(r.status).toBe('applies');
+    expect(analyseSite(site({ type: 'mixed', stationDistance: 300 })).rules.find((x) => x.id === 'use-retail')!.status).toBe('pass');
+  });
+  it('parking: shops at 1 per 60 m² plus large units, rounded per use; the 1 per 120 m² floor covers the whole building', () => {
+    // small building: shops alone, rounded up
+    expect(requiredParking({ type: 'mixed', gfaExParking: 900, height: 9, largeUnits: 0, retailArea: 130 }).spaces).toBe(3);
+    expect(requiredParking({ type: 'mixed', gfaExParking: 900, height: 9, largeUnits: 2, retailArea: 130 }).spaces).toBe(5);
+    // large building: 6,000 m² → 50; 1,800 m² of shops alone would need 30
+    const big = requiredParking({ type: 'mixed', gfaExParking: 6000, height: 22, largeUnits: 0, retailArea: 1800 });
+    expect(big.spaces).toBe(50);
+    expect(big.byUse).toBe(30);
+    expect(big.basis).toMatch(/^large building: 1 per 120 m² \(by use 30: shops 1 per 60 m²/);
+    // a shop-heavy building: the use sum governs
+    expect(requiredParking({ type: 'mixed', gfaExParking: 6000, height: 22, largeUnits: 0, retailArea: 4000 }).spaces).toBe(67);
+    // dormitory rooms < 60 m² carry no per-room rate: only the large-building floor applies
+    expect(requiredParking({ type: 'dorm', gfaExParking: 900, height: 9, largeUnits: 0 }).spaces).toBe(0);
+    expect(requiredParking({ type: 'dorm', gfaExParking: 6000, height: 22, largeUnits: 0 }).spaces).toBe(50);
+    const rule = analyseSite(site({ type: 'mixed' })).rules.find((r) => r.id === 'parking')!;
+    expect(rule.value).toMatch(/^Shops 1 per 60 m² \+ 1 per unit ≥ 60 m²/);
+    expect(rule.detail).toMatch(/MR7 \(Bangkok\)/);
+  });
+  it('room minimums (R20) and floor-to-floor heights (R19)', () => {
+    const dorm = analyseSite(site({ type: 'dorm' }));
+    const rooms = dorm.rules.find((r) => r.id === 'rooms')!;
+    expect(rooms.value).toMatch(/^Dormitory room ≥ 12 m² and ≥ 3 m wide; apartment unit ≥ 20 m² → designs use 22 m² studios/);
+    expect(rooms.clause).toBe('MR55 ข้อ19–21; BMA27, BMA30 (R20)');
+    expect(analyseSite(site({ type: 'mixed' })).rules.find((r) => r.id === 'rooms')!.value).toMatch(/^Unit ≥ 20 m²/);
+    expect(analyseSite(site({ type: 'hotel' })).rules.find((r) => r.id === 'rooms')).toBeUndefined();
+    // compact dormitory floors: 4.2 + 6 × 2.85 = 21.3 m, seven storeys under 23 m
+    expect(floorsUnder23(FLOOR.dorm)).toBe(7);
+    expect(floorsUnder23(FLOOR.condo)).toBe(7);
+    expect(dorm.rules.find((r) => r.id === 'storeys')!.value).toBe('Rooms ≥ 2.60 m → designs use 2.85 m over a 4.2 m lobby');
+    const mixed = analyseSite(site({ type: 'mixed' })).rules.find((r) => r.id === 'storeys')!;
+    expect(mixed.value).toBe('Shops ≥ 3.50 m, rooms ≥ 2.60 m → designs use 4.5 m shop floor, 3.00 m above');
+    expect(mixed.clause).toBe('MR55 ข้อ22 (R19)');
+  });
+  it('EIA: 80 rooms / units or 4,000 m² usable (shops included); the 2025 commercial notice is flagged for shops', () => {
+    expect(analyseSite(site({ type: 'dorm' })).rules.find((r) => r.id === 'eia')!.value).toMatch(/^≥ 80 rooms or ≥ 4,000 m² usable → EIA/);
+    const m = analyseSite(site({ type: 'mixed' }));
+    expect(m.rules.find((r) => r.id === 'eia')!.value).toMatch(/^≥ 80 units or ≥ 4,000 m² usable \(shops included\)/);
+    const c = m.rules.find((r) => r.id === 'eia-retail')!;
+    expect(c.clause).toBe('MNRE (ฉบับที่ 2) 2568 (R33)');
+    expect(c.status).toBe('info');
+    expect(analyseSite(site({ type: 'condo' })).rules.find((r) => r.id === 'eia-retail')).toBeUndefined();
   });
 });

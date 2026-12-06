@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { analyseSite } from './analysis';
+import { analyseSite, requiredParking } from './analysis';
 import { buildEnvelope } from './envelope';
-import { generateDesigns, MAX_TOWER_FLOORS, TOWER_GAP, type Design } from './designs';
+import { DESIGN, FLOOR } from './constants';
+import { generateDesigns, MAX_TOWER_FLOORS, MAX_TOWERS_PHASE, PHASE_PODIUM, PREFERRED_PLATE, TOWER_GAP, type Design } from './designs';
 import { DEFAULT_TOGGLES, type BuildingType, type EdgeSpec, type SiteInput } from './types';
 import { signedArea, type XY } from '../geo/local';
 
@@ -26,9 +27,9 @@ function reconcile(d: Design) {
   const t = d.totals!;
   const sum = d.floors.reduce((s, f) => s + f.area, 0);
   expect(Math.abs(sum - t.grossAll)).toBeLessThan(0.5);
-  expect(Math.abs(t.mainGross + t.parkingGross + t.lobbyGross - t.grossAll)).toBeLessThan(0.5);
+  expect(Math.abs(t.mainGross + t.parkingGross + t.lobbyGross + t.retailGross - t.grossAll)).toBeLessThan(0.5);
   expect(Math.abs(t.net + t.core - t.mainGross)).toBeLessThan(0.5);
-  for (const f of d.floors) expect(Math.abs(f.mainArea + f.parkingArea + f.lobbyArea - f.area)).toBeLessThan(0.5);
+  for (const f of d.floors) expect(Math.abs(f.mainArea + f.retailArea + f.parkingArea + f.lobbyArea - f.area)).toBeLessThan(0.5);
   expect(d.checks.find((c) => c.id === 'setbacks')?.status).toBe('pass');
   const plane = d.checks.find((c) => c.id === 'plane');
   if (plane) expect(plane.status).toBe('pass');
@@ -293,8 +294,22 @@ describe('EIA-light terraces', () => {
     reconcile(e);
   });
   it('2 main floors: no terraces', () => {
-    const e = run(rect(60, 80), [road(30), priv, priv, priv], 'condo', 300).designs.find((d) => d.id === 'eialight')!;
+    const e = run(rect(50, 50), [road(30), priv, priv, priv], 'condo', null).designs.find((d) => d.id === 'eialight')!;
+    expect(e.floors.filter((f) => f.level > 1)).toHaveLength(2);
     expect(e.tagline).not.toMatch(/terraced/);
+  });
+  it('a plot too large for the capped programme gets a compact block on the street, not a 2-storey slab', () => {
+    // 4,800 m²: < 80 units would spread as a 3,359 m² two-storey slab over the whole plot
+    const e = run(rect(60, 80), [road(30), priv, priv, priv], 'condo', 300).designs.find((d) => d.id === 'eialight')!;
+    expect(e.feasible).toBe(true);
+    expect(e.floors.length).toBeGreaterThanOrEqual(3);
+    expect(e.totals!.footprint).toBeLessThan(0.5 * 4800);
+    expect(e.notes.some((n) => /^Large site: the EIA-light programme is capped/.test(n))).toBe(true);
+    expect(e.totals!.units).toBeLessThan(80);
+    expect(e.totals!.usable).toBeLessThan(4000);
+    expect(front(e.floors[0].rings)).toBeLessThan(2.01); // on the street setback line
+    expect(e.checks.filter((c) => c.status === 'fail')).toEqual([]);
+    reconcile(e);
   });
 });
 
@@ -423,13 +438,26 @@ describe('tower clusters on large plots', () => {
     expect(tower.totals!.deck).toBeLessThan(130);
   });
 
-  it('a 10 ha plot caps every tower at 45 floors and the cluster at 4 towers', () => {
-    const tower = towerOf(run(rect(400, 250), [roadK(40, 'a'), priv, priv, priv], 'condo', 100).designs);
+  it('a 10 ha plot is phase 1 of a masterplan: ≤ 6 towers of ≤ 45 floors on a street-side parcel', () => {
+    const { a, designs } = run(rect(400, 250), [roadK(40, 'a'), priv, priv, priv], 'condo', 100);
+    const tower = towerOf(designs);
     expect(tower.feasible).toBe(true);
+    expect(tower.checks.filter((c) => c.status === 'fail')).toEqual([]);
+    for (const id of MUST_PASS) expect(tower.checks.find((c) => c.id === id)?.status, id).toBe('pass');
     const tf = tower.floors.filter((f) => f.part === 'tower');
     expect(tf.length).toBeLessThanOrEqual(MAX_TOWER_FLOORS);
-    expect(tf[0].rings.length).toBe(4);
-    expect(tower.name).toBe('4-tower cluster on podium');
+    const n = tf[0].rings.length;
+    expect(n).toBeGreaterThanOrEqual(2);
+    expect(n).toBeLessThanOrEqual(MAX_TOWERS_PHASE);
+    expect(tower.name).toBe(`${n}-tower cluster on podium`);
+    for (const r of tf[0].rings) expect(signedArea(r)).toBeGreaterThan(600);
+    // one podium of ≤ 20,000 m² on the street, not a 9 ha pancake; the rest of the GFA cap waits for later phases
+    const t = tower.totals!;
+    expect(t.footprint).toBeLessThanOrEqual(PHASE_PODIUM + 1);
+    expect(front(tower.floors[0].rings)).toBeLessThan(6.01);
+    expect(t.gfa).toBeLessThan(a.gfaFar);
+    expect(tower.tagline).toMatch(/^Phase 1: /);
+    expect(tower.notes.some((n) => /phase 1 of a multi-phase masterplan/.test(n))).toBe(true);
     reconcile(tower);
   });
 
@@ -459,5 +487,163 @@ describe('tower clusters on large plots', () => {
     expect(tf[0].area).toBeGreaterThan(600);
     expect(tf[0].area / box).toBeGreaterThan(0.97); // a rectangle aligned with the road
     expect(tower.checks.find((c) => c.id === 'roofpad')?.status).toBe('pass');
+  });
+});
+
+// ------------------------------------------------------------------------------------- giant plots
+
+describe('giant plots', () => {
+  it('a capped mid-rise on 10 ha stands as a compact block on the street, not a one-storey slab or a sliver', () => {
+    const mid = run(rect(400, 250), [road(40), priv, priv, priv], 'condo', 100).designs[0];
+    expect(mid.feasible).toBe(true);
+    expect(mid.checks.filter((c) => c.status === 'fail')).toEqual([]);
+    expect(mid.floors.length).toBeGreaterThanOrEqual(5);
+    expect(mid.totals!.deck).toBeLessThan(23);
+    expect(mid.totals!.footprint).toBeLessThan(1.5 * PREFERRED_PLATE);
+    const xs = mid.floors[0].rings[0].map((p) => p[0]);
+    const ys = mid.floors[0].rings[0].map((p) => p[1]);
+    expect(Math.min(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys))).toBeGreaterThan(15); // no razor strip
+    expect(front(mid.floors[0].rings)).toBeLessThan(2.01);
+    expect(mid.notes.some((n) => /^Large site: the mid-rise programme is capped/.test(n))).toBe(true);
+    reconcile(mid);
+  });
+});
+
+// ------------------------------------------------------------------------------------- condo over shops
+
+describe('condo over shops', () => {
+  const plots: [string, XY[], EdgeSpec[], number | null][] = [
+    ['2,000 m² on a 12 m road', rect(40, 50), [road(12), priv, priv, priv], null],
+    ['4,800 m² on a 30 m road near a station', rect(60, 80), [road(30), priv, priv, priv], 300],
+    ['3,600 m² corner', rect(60, 60), [roadK(20, 'a'), roadK(12, 'b'), priv, priv], null],
+  ];
+  for (const [label, plot, edges, st] of plots)
+    it(`${label}: shops on the ground floor only, areas reconcile, every check passes`, () => {
+      const { a, designs } = run(plot, edges, 'mixed', st);
+      for (const d of designs) {
+        expect(d.totals, d.name).toBeTruthy();
+        expect(d.feasible, summary(d)).toBe(true);
+        expect(d.checks.filter((c) => c.status === 'fail')).toEqual([]);
+        reconcile(d);
+        const t = d.totals!;
+        const [ground, ...upper] = d.floors;
+        expect(ground.retailArea).toBeGreaterThan(300);
+        for (const f of upper) expect(f.retailArea).toBe(0);
+        expect(Math.abs(t.retailGross - ground.retailArea)).toBeLessThan(1e-6);
+        // ≤ 65% of the ground floor left after the residential lobby, and within the ย.7 commerce cap
+        expect(ground.retailArea).toBeLessThanOrEqual(DESIGN.mixed.retailShare * (ground.area - ground.lobbyArea) + 0.5);
+        expect(t.retailGross).toBeLessThanOrEqual(Math.min(a.use.retailCap, DESIGN.mixed.retailMax));
+        expect(d.checks.find((c) => c.id === 'use-retail')?.status).toBe('pass');
+        // shops count toward GFA and the EIA usable area
+        expect(Math.abs(t.usable - (t.mainGross + t.lobbyGross + t.retailGross))).toBeLessThan(0.5);
+        // parking: shops 1 per 60 m² + units ≥ 60 m², or 1 per 120 m² of the whole building when larger
+        const req = requiredParking({
+          type: 'mixed',
+          gfaExParking: t.mainGross + t.lobbyGross + t.retailGross,
+          height: t.deck,
+          largeUnits: 0,
+          retailArea: t.retailGross,
+        });
+        expect(t.parkingRequired).toBe(req.spaces);
+        expect(t.parkingRequired).toBeGreaterThanOrEqual(Math.ceil(t.retailGross / 60));
+        expect(t.parkingSupplied).toBeGreaterThanOrEqual(t.parkingRequired);
+        // the shop floor clears MR55 ข้อ22's 3.50 m
+        expect(ground.z1 - ground.z0).toBeGreaterThanOrEqual(3.5);
+        const storeys = d.checks.find((c) => c.id === 'storeys')!;
+        expect(storeys.status).toBe('pass');
+        expect(storeys.value).toMatch(/^shop floor 4\.50 m/);
+        expect(d.checks.find((c) => c.id === 'eia-retail')?.status).toBe('info');
+      }
+    });
+
+  it('a corner plot lines both street faces with shops', () => {
+    const one = run(rect(60, 60), [roadK(20, 'a'), priv, priv, priv], 'mixed', null).designs[0];
+    const two = run(rect(60, 60), [roadK(20, 'a'), roadK(12, 'b'), priv, priv], 'mixed', null).designs[0];
+    expect(two.totals!.retailGross).toBeGreaterThan(1.3 * one.totals!.retailGross);
+    expect(two.street).toHaveLength(2);
+    expect(one.street).toHaveLength(1);
+  });
+
+  it('no edge marked as a road: the shops face the front, and the missing road access is flagged', () => {
+    const mid = run(rect(40, 50), [priv, priv, priv, priv], 'mixed', null).designs[0];
+    expect(mid.totals!.retailGross).toBeGreaterThan(0);
+    expect(mid.street).toHaveLength(1);
+    expect(mid.checks.find((c) => c.id === 'access')?.status).toBe('fail');
+  });
+
+  it('EIA-light counts the shops in the usable area and stays under both triggers', () => {
+    for (const plot of [rect(40, 50), rect(60, 80)]) {
+      const e = run(plot, [road(12), priv, priv, priv], 'mixed', null).designs.find((d) => d.id === 'eialight')!;
+      expect(e.feasible).toBe(true);
+      expect(e.totals!.retailGross).toBeGreaterThan(0);
+      expect(e.totals!.units).toBeLessThan(80);
+      expect(e.totals!.usable).toBeLessThan(4000);
+      expect(e.checks.find((c) => c.id === 'eia')!.value).toMatch(/shops included/);
+      reconcile(e);
+    }
+  });
+
+  it('a giant plot keeps the shops within the ย.7 commerce cap and under the 10,000 m² commercial EIA line', () => {
+    const capped = run(rect(500, 500), [roadK(12, 'a'), roadK(12, 'b'), priv, priv], 'mixed', null);
+    expect(capped.a.use.retailCap).toBe(5000);
+    const near = run(rect(500, 500), [roadK(40, 'a'), roadK(20, 'b'), priv, priv], 'mixed', 100);
+    expect(near.a.use.retailCap).toBe(Infinity);
+    for (const [r, cap] of [
+      [capped, 5000],
+      [near, DESIGN.mixed.retailMax],
+    ] as const)
+      for (const d of r.designs) {
+        expect(d.totals, d.name).toBeTruthy();
+        expect(d.totals!.retailGross).toBeLessThanOrEqual(cap + 0.5);
+        expect(d.totals!.retailGross).toBeGreaterThan(300);
+        expect(d.checks.find((c) => c.id === 'use-retail')?.status).toBe('pass');
+        reconcile(d);
+      }
+  });
+});
+
+// ------------------------------------------------------------------------------------- dormitory / serviced apartment
+
+describe('serviced apartment / dormitory', () => {
+  it('compact rooms: more rooms than condo units on the same plot, room-size check passes', () => {
+    for (const [plot, edges, st] of [
+      [rect(40, 50), [road(12), priv, priv, priv], null],
+      [rect(60, 80), [road(30), priv, priv, priv], 300],
+    ] as [XY[], EdgeSpec[], number | null][]) {
+      const dorm = run(plot, edges, 'dorm', st).designs;
+      const condo = run(plot, edges, 'condo', st).designs;
+      for (const id of ['midrise', 'tower'] as const) {
+        const d = dorm.find((x) => x.id === id)!;
+        const c = condo.find((x) => x.id === id)!;
+        expect(d.feasible, summary(d)).toBe(true);
+        expect(d.checks.filter((x) => x.status === 'fail')).toEqual([]);
+        reconcile(d);
+        expect(d.totals!.units).toBeGreaterThan(1.4 * c.totals!.units);
+        expect(d.totals!.retailGross).toBe(0);
+        const unit = d.checks.find((x) => x.id === 'unit')!;
+        expect(unit.label).toBe('Room size');
+        expect(unit.status).toBe('pass');
+        expect(unit.limit).toMatch(/dormitory room ≥ 12 m², ≥ 3 m wide/);
+        expect(d.checks.find((x) => x.id === 'eia')!.value).toMatch(/ rooms · /);
+        // 2.85 m room floors over a 4.2 m lobby (podium floors keep the 3.0 m parking height)
+        for (const f of d.floors.filter((x) => x.level > 1 && x.part !== 'podium' && x.parkingArea === 0))
+          expect(f.z1 - f.z0).toBeCloseTo(FLOOR.dorm.typical, 6);
+        expect(d.floors[0].z1 - d.floors[0].z0).toBeCloseTo(FLOOR.dorm.ground, 6);
+        expect(d.checks.find((x) => x.id === 'storeys')?.status).toBe('pass');
+        // parking: no per-room rate for rooms < 60 m², so the large-building 1 per 120 m² governs
+        const t = d.totals!;
+        expect(t.parkingRequired).toBe(Math.ceil((t.mainGross + t.lobbyGross) / 120));
+      }
+    }
+  });
+
+  it('dormitory towers are slimmer (20 m deep) and EIA-light stays under 80 rooms', () => {
+    const { designs } = run(rect(60, 80), [road(30), priv, priv, priv], 'dorm', 300);
+    expect(towerOf(designs).notes.some((n) => /20 m deep/.test(n))).toBe(true);
+    const e = designs.find((d) => d.id === 'eialight')!;
+    expect(e.feasible).toBe(true);
+    expect(e.totals!.units).toBeLessThan(80);
+    expect(e.totals!.usable).toBeLessThan(4000);
+    reconcile(e);
   });
 });

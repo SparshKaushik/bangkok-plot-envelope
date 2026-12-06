@@ -1,7 +1,9 @@
 // Concept-design massing as procedural architecture: textured facades (canvas textures with lit evening
 // windows, cached per building type and floor use), slab bands, balconies, fins and mullions per building
 // type, roof parapets, plant, crowns and rooftop amenities, landscaped podium decks and courtyards, and
-// the site's planted ground with instanced low-poly tropical trees and shrubs.
+// the site's planted ground with instanced low-poly tropical trees and shrubs. Condo over shops puts a lit
+// shopfront arcade with sign transoms and awning blades on the street faces of its ground floor; the
+// dormitory runs compact studio bays with Juliet rails.
 //
 // Everything stays on or inside the legal floor outlines the engine produced: the glazing is recessed
 // behind the slab edge instead of slab edges projecting out, and roof items stay under the 1.5 m
@@ -35,7 +37,7 @@ interface FacadeSet {
   storeys: number;
 }
 
-type FacadeKind = BuildingType | 'parking' | 'ground';
+type FacadeKind = BuildingType | 'parking' | 'ground' | 'retail';
 
 function rng(seed: number) {
   let a = seed >>> 0;
@@ -169,6 +171,74 @@ function paintOffice(p: Painter, rand: () => number, rowH: number) {
   for (let i = 0; i <= panels; i++) rect(p, i * pw - 2, 0, 4, TEX, '#98a7b9', 0.22);
 }
 
+/** Dormitory / serviced apartment: five compact studio bays per tile in sage-cream plaster, Juliet rails at the sills. */
+function paintDorm(p: Painter, rand: () => number, rowH: number) {
+  rect(p, 0, 0, TEX, TEX, '#cbcdb5', 0.9);
+  const bays = 5;
+  const bw = TEX / bays;
+  for (let row = 0; row < STOREYS; row++) {
+    const y0 = row * rowH;
+    rect(p, 0, y0 + rowH - 4, TEX, 3, '#b3b79d', 0.92); // floor joint
+    for (let b = 0; b < bays; b++) {
+      const x = b * bw + 17;
+      const w = bw - 34;
+      const wy = y0 + 10;
+      const wh = rowH - 19;
+      const r = rand();
+      const lit = r < 0.52;
+      const cool = r < 0.18; // desk lamps and screens: a few cool rooms among the warm ones
+      rect(p, x - 4, wy - 4, w + 8, wh + 8, '#8e927d', 0.6); // reveal
+      rect(p, x, wy, w, wh, lit ? vgrad(p.c, wy, wy + wh, cool ? '#5f6e78' : '#7d674c', '#40372c') : vgrad(p.c, wy, wy + wh, '#2c3842', '#1a2128'), 0.1);
+      if (lit) {
+        p.e.fillStyle = vgrad(p.e, wy, wy + wh, cool ? '#cfe2ff' : WARM[Math.floor(rand() * WARM.length)], cool ? '#3b4a66' : '#6b4a26');
+        p.e.fillRect(x, wy, w, wh);
+      }
+      rect(p, x + w / 2 - 1, wy, 2, wh * 0.62, '#3c3f3a', 0.45); // casement split
+      // Juliet balcony: slim rail and balusters across the lower part of the window
+      const ry = wy + wh * 0.6;
+      rect(p, x - 3, ry, w + 6, 3, '#3f4541', 0.35);
+      for (let k = x + 3; k < x + w - 1; k += 7) rect(p, k, ry, 2, wh - (ry - wy), '#3f4541', 0.35);
+      // a small split-type AC ledge under every other window
+      if (b % 2 === 0) rect(p, x + w + 7, wy + wh * 0.66, 9, 14, '#d9dbd0', 0.5);
+    }
+    // sage spandrel strip under the windows
+    rect(p, 0, y0 + 2, TEX, 5, '#a9b296', 0.85);
+  }
+}
+
+/** Shopfront: one tall storey, three shop bays per tile, each with a lit sign transom over full-height glazing. */
+function paintRetail(p: Painter, rand: () => number) {
+  rect(p, 0, 0, TEX, TEX, '#2b2723', 0.6);
+  const bays = 3;
+  const bw = TEX / bays;
+  const sign = Math.round(TEX * 0.2);
+  const base = 12;
+  const SIGNS = ['#b8432f', '#1f6f7f', '#d29a28', '#2f7a4f', '#7b4a8f', '#c4572a', '#30455c'];
+  for (let b = 0; b < bays; b++) {
+    const x = b * bw;
+    const hue = SIGNS[Math.floor(rand() * SIGNS.length)];
+    // sign transom: coloured panel, glowing lettering strip
+    rect(p, x + 6, 8, bw - 12, sign - 14, hue, 0.45, '#120c08');
+    const lw = (bw - 40) * (0.5 + rand() * 0.4);
+    rect(p, x + (bw - lw) / 2, sign * 0.36, lw, sign * 0.26, '#fff4dc', 0.3, '#ffe9c0');
+    // shop glazing with a bright interior
+    const gy = sign + 4;
+    const gh = TEX - gy - base;
+    rect(p, x + 8, gy, bw - 16, gh, vgrad(p.c, gy, gy + gh, '#d8c49c', '#8a7350'), 0.06);
+    p.e.fillStyle = vgrad(p.e, gy, gy + gh, rand() < 0.3 ? '#f2f6ff' : '#ffe2b0', rand() < 0.5 ? '#a06a32' : '#7a5a3a');
+    p.e.fillRect(x + 8, gy, bw - 16, gh);
+    // shelves and displays, darker silhouettes low in the window
+    for (let k = 0; k < 3; k++) rect(p, x + 18 + k * ((bw - 36) / 3), gy + gh * 0.62, (bw - 36) / 3 - 10, gh * 0.12, '#5a4632', 0.5, '#2a1c10');
+    // glass door in the middle of each bay
+    rect(p, x + bw / 2 - 22, gy + gh * 0.18, 44, gh * 0.82, vgrad(p.c, gy, gy + gh, '#a68a62', '#5f4a34'), 0.05);
+    rect(p, x + bw / 2 - 1, gy + gh * 0.18, 2, gh * 0.82, '#2d2b28', 0.4);
+    // mullions and the transom line
+    rect(p, x + 6, gy - 4, bw - 12, 4, '#3a3632', 0.4);
+    for (const mx of [x + 8, x + bw / 3, x + (2 * bw) / 3, x + bw - 10]) rect(p, mx, gy, 3, gh, '#3a3632', 0.4);
+  }
+  rect(p, 0, TEX - base, TEX, base, '#4f4a44', 0.8); // stone plinth
+}
+
 function paintParking(p: Painter, _rand: () => number, rowH: number) {
   rect(p, 0, 0, TEX, TEX, '#14171c', 0.9, '#0b0d10');
   for (let row = 0; row < STOREYS; row++) {
@@ -206,8 +276,9 @@ function paintGround(p: Painter, rand: () => number) {
 
 const facadeCache = new Map<string, FacadeSet>();
 
+/** Facade of a floor: the main use's (a condo over shops has the condo's above its shopfront), or parking / lobby. */
 function facadeKind(type: BuildingType, use: FloorUse): FacadeKind {
-  return use === 'main' ? type : use;
+  return use === 'main' ? (type === 'mixed' ? 'condo' : type) : use;
 }
 
 function facade(kind: FacadeKind): FacadeSet {
@@ -222,10 +293,12 @@ function facade(kind: FacadeKind): FacadeSet {
   const p: Painter = { c: cv[0].getContext('2d')!, r: cv[1].getContext('2d')!, e: cv[2].getContext('2d')! };
   const rand = rng(hashStr(kind));
   const rowH = TEX / STOREYS;
-  if (kind === 'condo') paintCondo(p, rand, rowH);
+  if (kind === 'condo' || kind === 'mixed') paintCondo(p, rand, rowH);
+  else if (kind === 'dorm') paintDorm(p, rand, rowH);
   else if (kind === 'hotel') paintHotel(p, rand, rowH);
   else if (kind === 'office') paintOffice(p, rand, rowH);
   else if (kind === 'parking') paintParking(p, rand, rowH);
+  else if (kind === 'retail') paintRetail(p, rand);
   else paintGround(p, rand);
   const tex = (canvas: HTMLCanvasElement, srgb: boolean) => {
     const t = new THREE.CanvasTexture(canvas);
@@ -239,7 +312,7 @@ function facade(kind: FacadeKind): FacadeSet {
     map: tex(cv[0], true),
     roughnessMap: tex(cv[1], false),
     emissiveMap: tex(cv[2], true),
-    storeys: kind === 'ground' ? 1 : STOREYS,
+    storeys: kind === 'ground' || kind === 'retail' ? 1 : STOREYS,
   };
   facadeCache.set(kind, set);
   return set;
@@ -351,10 +424,13 @@ function shared<T extends THREE.Material>(key: string, make: () => T): T {
 
 const LOOK: Record<FacadeKind, { metalness: number; glow: number }> = {
   condo: { metalness: 0.05, glow: 1.0 },
+  mixed: { metalness: 0.05, glow: 1.0 },
+  dorm: { metalness: 0.04, glow: 0.92 },
   hotel: { metalness: 0.2, glow: 1.1 },
   office: { metalness: 0.3, glow: 0.95 },
   parking: { metalness: 0.1, glow: 0.6 },
   ground: { metalness: 0.15, glow: 1.15 },
+  retail: { metalness: 0.12, glow: 1.3 },
 };
 
 /** Facade material; `warm` tints the same textures towards sandstone (EIA-light's boutique palette). */
@@ -375,15 +451,17 @@ function facadeMaterial(kind: FacadeKind, warm = false): THREE.MeshStandardMater
   });
 }
 
-const SLAB_COLOR: Record<BuildingType, number> = { condo: 0xbdb3a2, hotel: 0xcbb690, office: 0x5f6f86 };
+const SLAB_COLOR: Record<BuildingType, number> = { condo: 0xbdb3a2, mixed: 0xbdb3a2, dorm: 0xd8d8c4, hotel: 0xcbb690, office: 0x5f6f86 };
 /** EIA-light: warm sandstone slab edges instead of the standard greys. */
-const BOUTIQUE_SLAB: Record<BuildingType, number> = { condo: 0xd0a77c, hotel: 0xc99b6b, office: 0xa48d72 };
+const BOUTIQUE_SLAB: Record<BuildingType, number> = { condo: 0xd0a77c, mixed: 0xd0a77c, dorm: 0xd6b88e, hotel: 0xc99b6b, office: 0xa48d72 };
 
 /** Rooftop crown per type: frame colour, illuminated accent, fin spacing, and a solid band (office) or open fins. */
 const CROWN: Record<BuildingType, { frame: number; glow: number; every: number; band: boolean; metal: number }> = {
   hotel: { frame: 0xd6b377, glow: 0xffc96a, every: 1.2, band: false, metal: 0.65 },
   office: { frame: 0xe3eef6, glow: 0x9feaff, every: 0.9, band: true, metal: 0.45 },
   condo: { frame: 0xeadfcd, glow: 0xffd8a4, every: 1.8, band: false, metal: 0.1 },
+  mixed: { frame: 0xeadfcd, glow: 0xffd8a4, every: 1.8, band: false, metal: 0.1 },
+  dorm: { frame: 0xe2e6d4, glow: 0xe8f5c8, every: 1.2, band: false, metal: 0.1 },
 };
 
 const plain = (key: string, color: number, roughness = 0.85, extra: THREE.MeshStandardMaterialParameters = {}) =>
@@ -453,7 +531,11 @@ const MAT = {
   crown: (t: BuildingType) => plain(`crown:${t}`, CROWN[t].frame, 0.35, { metalness: CROWN[t].metal }),
   crownGlow: (t: BuildingType) => plain(`crown-glow:${t}`, CROWN[t].glow, 0.4, { emissive: CROWN[t].glow, emissiveIntensity: 0.9 }),
   glowWarm: () => plain('glow-warm', 0xffe0b0, 0.5, { emissive: 0xffc878, emissiveIntensity: 1.3 }),
+  rail: () => plain('rail', 0x3a403c, 0.4, { metalness: 0.6 }),
+  // shop awnings: a few canvas colours, chosen per blade
+  awning: (k: number) => plain(`awning:${k % AWNINGS.length}`, AWNINGS[k % AWNINGS.length], 0.8, { emissive: AWNINGS[k % AWNINGS.length], emissiveIntensity: 0.08 }),
 };
+const AWNINGS = [0xb3472f, 0x24707a, 0xc99a2e, 0x2f6b4a, 0x3b4656];
 
 // ---------------------------------------------------------------------------------------------------
 // Geometry helpers
@@ -832,8 +914,12 @@ interface ScatterOpts {
   planter?: boolean; // raised round planter under each tree (podium decks)
 }
 
-/** Grid cells over the bounding box of `polys` (absolute coordinates, quantised spacing). */
-function gridCells(polys: { outer: XY[] }[], spacing: number, area: number, max: number) {
+/**
+ * Grid cells over `polys` (absolute coordinates, quantised spacing, so planting stays put while a vertex is dragged).
+ * A thin band (edge planting around a big site) would visit every cell of a huge bounding box for a sliver of hits:
+ * there only the cells along its outlines are visited.
+ */
+function gridCells(polys: { outer: XY[]; holes?: XY[][] }[], spacing: number, area: number, max: number, thin = false) {
   const sp = Math.ceil(Math.max(spacing, Math.sqrt(area / max)) / 1.5) * 1.5;
   let x0 = Infinity;
   let x1 = -Infinity;
@@ -847,7 +933,32 @@ function gridCells(polys: { outer: XY[] }[], spacing: number, area: number, max:
       y1 = Math.max(y1, q[1]);
     }
   const cells: [number, number][] = [];
-  for (let i = Math.floor(x0 / sp); i <= Math.ceil(x1 / sp); i++) for (let j = Math.floor(y0 / sp); j <= Math.ceil(y1 / sp); j++) cells.push([i, j]);
+  const nx = Math.ceil(x1 / sp) - Math.floor(x0 / sp) + 1;
+  const ny = Math.ceil(y1 / sp) - Math.floor(y0 / sp) + 1;
+  if (!thin || nx * ny <= 4 * max) {
+    for (let i = Math.floor(x0 / sp); i <= Math.ceil(x1 / sp); i++) for (let j = Math.floor(y0 / sp); j <= Math.ceil(y1 / sp); j++) cells.push([i, j]);
+    return { sp, cells };
+  }
+  const seen = new Set<number>();
+  const add = (i: number, j: number) => {
+    const k = (i + 32768) * 65536 + (j + 32768);
+    if (seen.has(k)) return;
+    seen.add(k);
+    cells.push([i, j]);
+  };
+  for (const p of polys)
+    for (const r of [p.outer, ...(p.holes ?? [])])
+      for (let e = 0; e < r.length; e++) {
+        const a = r[e];
+        const b = r[(e + 1) % r.length];
+        const L = Math.hypot(b[0] - a[0], b[1] - a[1]);
+        const k = Math.max(1, Math.ceil(L / (sp / 2)));
+        for (let s = 0; s <= k; s++) {
+          const i = Math.floor((a[0] + ((b[0] - a[0]) * s) / k) / sp);
+          const j = Math.floor((a[1] + ((b[1] - a[1]) * s) / k) / sp);
+          for (let di = -1; di <= 1; di++) for (let dj = -1; dj <= 1; dj++) add(i + di, j + dj);
+        }
+      }
   return { sp, cells };
 }
 
@@ -877,10 +988,10 @@ function scatterTrees(kit: Kit, region: PathsD, z: number, o: ScatterOpts) {
   }
 }
 
-function scatterShrubs(kit: Kit, region: PathsD, z: number, spacing: number, max: number, salt: string, scale = 1) {
+function scatterShrubs(kit: Kit, region: PathsD, z: number, spacing: number, max: number, salt: string, scale = 1, thin = false) {
   const polys = polygons(region);
   if (!polys.length) return;
-  const { sp, cells } = gridCells(polys, spacing, pathsArea(region), max);
+  const { sp, cells } = gridCells(polys, spacing, pathsArea(region), max, thin);
   for (const [i, j] of cells) {
     if (kit.shrubs.length >= MAX_SHRUBS) return;
     const r = rng(hashStr(`${salt}:${i}:${j}`));
@@ -1038,7 +1149,7 @@ function deckGarden(kit: Kit, region: PathsD, z: number, o: GardenOpts) {
     scale: 0.85,
     planter: true,
   });
-  scatterShrubs(kit, minus(minus(inset(lawn, 0.5), inset(lawn, 1.5)), busy), z, 2.4, 500, `${o.salt}:edge`);
+  scatterShrubs(kit, minus(minus(inset(lawn, 0.5), inset(lawn, 1.5)), busy), z, 2.4, 500, `${o.salt}:edge`, 1, true);
 }
 
 /** Open timber pergola over a placed rectangle: posts, two beams along its length, slats across. */
@@ -1235,9 +1346,10 @@ function roofItems(c: RoofCtx, f: Floor, roofPs: PathsD, floorPs: PathsD, o: { h
     return;
   }
 
-  allowed = skyDeck(kit, type, allowed, fr, z);
+  // dormitories: a communal roof garden rather than a pool deck
+  if (type !== 'dorm') allowed = skyDeck(kit, type, allowed, fr, z);
   // low-rise blocks: the rest of the roof becomes a garden (tower roofs keep their plant and crown)
-  if (!o.crown) roofGarden(kit, allowed, fr, z, d.id === 'eialight', `roof:${d.id}:${f.level}`);
+  if (!o.crown || type === 'dorm') roofGarden(kit, allowed, fr, z, d.id === 'eialight', `roof:${d.id}:${f.level}`);
 }
 
 /** Condo / hotel roof amenities: a glowing pool with a timber sky-deck, then a shade frame (condo) or a lounge (hotel). Returns the roof still free. */
@@ -1258,7 +1370,7 @@ function skyDeck(kit: Kit, type: BuildingType, allowed: PathsD, fr: Frame, z: nu
   if (!fits(deckAt.ring, allowed)) return allowed;
   kit.buf(MAT.deck()).box(deckAt.ring, z, z + 0.22);
   take(deckAt.ring, 0.6);
-  if (type === 'condo') {
+  if (type === 'condo' || type === 'mixed') {
     // warm timber shade frame over the sky-deck (open slats, within the plant allowance)
     shadeFrame(kit.buf(MAT.timber()), fr, deckAt, L, dw, z);
     return allowed;
@@ -1330,24 +1442,76 @@ function shadeFrame(buf: Buf, fr: Frame, deck: Placed, L: number, W: number, z: 
 // Facade articulation per building type (all of it between the slab edge and the recessed glazing)
 
 interface Articulation {
-  recess: number; // glazing behind the slab edge (condo: a balcony)
+  recess: number; // glazing behind the slab edge (condo: a balcony; shops: an arcade)
   band: number; // slab-edge / spandrel band at the top of each floor
   every: number; // fin / mullion spacing
   finW: number;
   fin: 'slab' | 'bronze' | 'alu';
   balcony: boolean; // glass balustrade at the slab edge
+  juliet?: boolean; // a slim metal rail just in front of the glazing, at sill height
 }
 
 const ARTIC: Record<FacadeKind, Articulation> = {
   // projecting balcony rhythm: deep recess, glass balustrades, solid privacy fins between residential bays
   condo: { recess: 1.15, band: 0.3, every: 4.2, finW: 0.2, fin: 'slab', balcony: true },
+  mixed: { recess: 1.15, band: 0.3, every: 4.2, finW: 0.2, fin: 'slab', balcony: true },
+  // compact studios: shallow window reveals, narrow plaster fins every 2.4 m, Juliet rails
+  dorm: { recess: 0.45, band: 0.26, every: 2.4, finW: 0.14, fin: 'slab', balcony: false, juliet: true },
   // bronze / champagne mullions over the warm hotel glazing
   hotel: { recess: 0.5, band: 0.34, every: 3, finW: 0.12, fin: 'bronze', balcony: false },
   // sleek aluminium curtain-wall mullions and a pronounced spandrel band
   office: { recess: 0.34, band: 0.72, every: 3, finW: 0.1, fin: 'alu', balcony: false },
   parking: { recess: 0.28, band: 0.32, every: 6, finW: 0.2, fin: 'slab', balcony: false },
   ground: { recess: 0.28, band: 0.32, every: 6, finW: 0.2, fin: 'slab', balcony: false },
+  // shopfront arcade: glazing 1.2 m behind the slab edge between stout piers, a deep sign band above
+  retail: { recess: 1.2, band: 0.45, every: 6, finW: 0.45, fin: 'slab', balcony: false },
 };
+
+/** Does a wall with outward normal `n` face one of the streets? */
+const facesStreet = (n: XY, street: readonly XY[]) => street.some((q) => q[0] * n[0] + q[1] * n[1] > 0.7);
+
+/** Facade walls along `ring`, the street-facing edges in `onStreet`'s material, the rest in `other`'s (same tiling). */
+function wallsByStreet(onStreet: Buf, other: Buf, ring: XY[], z0: number, z1: number, street: readonly XY[]) {
+  let s = 0;
+  for (let i = 0; i < ring.length; i++) {
+    const a = ring[i];
+    const b = ring[(i + 1) % ring.length];
+    const L = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    if (L < 0.01) continue;
+    const n: XY = [(b[1] - a[1]) / L, -(b[0] - a[0]) / L];
+    (facesStreet(n, street) ? onStreet : other).quad([a[0], a[1], z0], [b[0], b[1], z0], [b[0], b[1], z1], [a[0], a[1], z1], [s / TILE_W, 0, (s + L) / TILE_W, 1]);
+    s += L;
+  }
+}
+
+/**
+ * Shop awnings: canvas blades in the arcade on the street faces, between the piers `fins` puts there (same spacing),
+ * kept 1.3 m from every corner so blades on neighbouring faces never overlap. Inside the outline, in front of the
+ * recessed shop glazing.
+ */
+function shopAwnings(kit: Kit, ring: XY[], street: readonly XY[], z: number) {
+  const A = ARTIC.retail;
+  for (let i = 0; i < ring.length; i++) {
+    const a = ring[i];
+    const b = ring[(i + 1) % ring.length];
+    const L = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    if (L < 4) continue;
+    const t: XY = [(b[0] - a[0]) / L, (b[1] - a[1]) / L];
+    const n: XY = [t[1], -t[0]];
+    if (!facesStreet(n, street)) continue;
+    const k = Math.max(1, Math.round(L / A.every));
+    const piers = L >= Math.max(4, 1.4 * A.every) ? [0.4, ...Array.from({ length: k - 1 }, (_, j) => ((j + 1) * L) / k), L - 0.4] : [0, L];
+    for (let j = 0; j + 1 < piers.length; j++) {
+      const s0 = Math.max(piers[j] + A.finW / 2 + 0.12, A.recess + 0.1);
+      const s1 = Math.min(piers[j + 1] - A.finW / 2 - 0.12, L - A.recess - 0.1);
+      if (s1 - s0 < 1.2) continue;
+      const p0: XY = [a[0] + t[0] * s0, a[1] + t[1] * s0];
+      const p1: XY = [a[0] + t[0] * s1, a[1] + t[1] * s1];
+      const tint = hashStr(`${p0[0].toFixed(1)},${p0[1].toFixed(1)}`);
+      edgeBox(kit.buf(MAT.awning(tint)), p0, p1, n, 0.06, A.recess - 0.08, z, z + 0.12);
+    }
+  }
+}
 
 /** Hotel arrival: a double-height champagne portal with a lit soffit on the street side of the ground floor. */
 function arrivalPortal(kit: Kit, floors: Floor[]) {
@@ -1461,7 +1625,7 @@ function siteGround(group: THREE.Group, kit: Kit, d: Design, site: XY[] | null, 
       group.add(mesh);
       // canopies (radius ≤ 2.4 m) stay clear of facades: trunks ≥ 2.6 m in from the building / fire road edge
       scatterTrees(kit, inset(planted, 2.6), 0.12, { spacing: 6, max: 260, salt: 'site', palms: 0.18 });
-      scatterShrubs(kit, minus(inset(planted, 0.6), inset(planted, 1.4)), 0.14, 2.6, 420, 'site:edge');
+      scatterShrubs(kit, minus(inset(planted, 0.6), inset(planted, 1.4)), 0.14, 2.6, 420, 'site:edge', 1, true);
     }
   }
 }
@@ -1475,6 +1639,8 @@ export function designObject(d: Design, type: BuildingType, plot?: XY[]): THREE.
   const warm = d.id === 'eialight'; // boutique palette: sandstone slab edges, terracotta fins and planters
   const slabMat = MAT.slab(type, warm);
   const ctx: RoofCtx = { d, type, kit };
+  const mainKind = facadeKind(type, 'main');
+  const street = d.street ?? [];
 
   // memo per call: tower floors repeat the same plate many times
   const insetMemo = new Map<string, XY[][]>();
@@ -1486,7 +1652,7 @@ export function designObject(d: Design, type: BuildingType, plot?: XY[]): THREE.
   const endRun = () => {
     if (!run) return;
     const A = ARTIC[run.kind];
-    const mat = warm && run.kind === type ? MAT.terracotta() : A.fin === 'bronze' ? MAT.bronze() : A.fin === 'alu' ? MAT.alu() : slabMat;
+    const mat = warm && run.kind === mainKind ? MAT.terracotta() : A.fin === 'bronze' ? MAT.bronze() : A.fin === 'alu' ? MAT.alu() : slabMat;
     // Set condo privacy fins cleanly behind the glass balcony rail (18 cm vs 4 cm) so they never z-fight.
     const finSetback = A.balcony ? 0.18 : 0.02;
     for (const r of run.rings) fins(kit.buf(mat), r, run.z0, run.z1, A.every, A.finW, A.recess, finSetback);
@@ -1497,9 +1663,11 @@ export function designObject(d: Design, type: BuildingType, plot?: XY[]): THREE.
     const rings = ringsOf(f);
     if (!rings.length) return;
     const key = ringKey(rings);
-    const kind = facadeKind(type, f.use);
+    // condo over shops: the ground floor's street faces are a shopfront arcade
+    const shopfront = type === 'mixed' && f.level === 1 && f.retailArea > 0.5 && street.length > 0;
+    const kind: FacadeKind = shopfront ? 'retail' : facadeKind(type, f.use);
     const A = ARTIC[kind];
-    const storeys = kind === 'ground' ? 1 : STOREYS;
+    const storeys = kind === 'ground' || kind === 'retail' ? 1 : STOREYS;
     const k = (f.level - 1) % storeys;
     const v0 = k / storeys;
     const v1 = (k + 1) / storeys;
@@ -1515,8 +1683,16 @@ export function designObject(d: Design, type: BuildingType, plot?: XY[]): THREE.
       glazing = r.length ? r : rings;
       insetMemo.set(gKey, glazing);
     }
-    const fac = kit.buf(facadeMaterial(kind, warm));
-    for (const g of glazing) walls(fac, g, f.z0, zt, v0, v1);
+    if (shopfront) {
+      const shops = kit.buf(facadeMaterial('retail', warm));
+      const lobby = kit.buf(facadeMaterial('ground', warm));
+      for (const g of glazing) wallsByStreet(shops, lobby, g, f.z0, zt, street);
+      // awning blades under the sign transom (the texture's top fifth)
+      for (const r of rings) shopAwnings(kit, r, street, Math.min(3.0, 0.72 * zt));
+    } else {
+      const fac = kit.buf(facadeMaterial(kind, warm));
+      for (const g of glazing) walls(fac, g, f.z0, zt, v0, v1);
+    }
 
     let cps = capMemo.get(key);
     if (!cps) {
@@ -1551,6 +1727,19 @@ export function designObject(d: Design, type: BuildingType, plot?: XY[]): THREE.
         .map(ccw);
       for (const r of balRings.length ? balRings : rings) kit.buf(MAT.glass()).sides(r, f.z0 + 0.05, f.z0 + 1.05);
     }
+    if (A.juliet && f.level > 1) {
+      // Juliet rails: a slim metal bar 7 cm in front of the glazing at sill height, between the fins
+      const jKey = `${key}#juliet`;
+      let jr = insetMemo.get(jKey);
+      if (!jr) {
+        jr = inset(floorPs, A.recess - 0.07)
+          .map(fromPath)
+          .filter((q) => Math.abs(signedArea(q)) > 0.5)
+          .map(ccw);
+        insetMemo.set(jKey, jr);
+      }
+      for (const r of jr) kit.buf(MAT.rail()).sides(r, f.z0 + 0.96, f.z0 + 1.02);
+    }
 
     if (run && run.key === key && run.kind === kind) run.z1 = zt;
     else {
@@ -1564,7 +1753,7 @@ export function designObject(d: Design, type: BuildingType, plot?: XY[]): THREE.
     // one helipad: on the largest ring of the top floor
     const pad = rings.reduce((b, r, i) => (Math.abs(signedArea(r)) > Math.abs(signedArea(rings[b])) ? i : b), 0);
     // one resort pool per podium, on its largest deck (towers can split the deck into pieces)
-    let poolDeck = podiumTop && (type === 'condo' || type === 'hotel');
+    let poolDeck = podiumTop && (type === 'condo' || type === 'mixed' || type === 'hotel');
     rings.forEach((r, ri) => {
       const mine = rings.length > 1 ? meet(exposed, [toPath(r)]) : exposed;
       if (pathsArea(mine) < 2) return;

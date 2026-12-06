@@ -2,9 +2,9 @@
 import { describe, expect, it } from 'vitest';
 import { analyseSite } from './analysis';
 import { buildEnvelope } from './envelope';
-import { generateDesigns } from './designs';
+import { MAX_TOWER_FLOORS, MAX_TOWERS_PHASE, PHASE_PODIUM, generateDesigns } from './designs';
 import { DEFAULT_TOGGLES, type BuildingType, type EdgeSpec, type SiteInput } from './types';
-import type { XY } from '../geo/local';
+import { signedArea, type XY } from '../geo/local';
 
 const road = (W: number): EdgeSpec => ({ kind: 'road', roadWidth: W, isPublic: true, roadName: 'Rd', roadKey: 'r' + W });
 const priv: EdgeSpec = { kind: 'private' };
@@ -142,4 +142,62 @@ describe('robustness', () => {
     const { B } = run(rect(40, 50), [road(12), { kind: 'water', waterWidth: 30, largeWater: false }, priv, priv]);
     expect(B.footprintArea).toBeGreaterThan(0);
   });
+});
+
+// Giant plots (5–25 ha, irregular and concave): designs stay sensible and fast for every building type.
+describe('giant plots', () => {
+  const TYPES: BuildingType[] = ['condo', 'mixed', 'dorm', 'hotel', 'office'];
+  const L: XY[] = [
+    [0, 0],
+    [500, 0],
+    [500, 180],
+    [180, 180],
+    [180, 500],
+    [0, 500],
+  ];
+  const star: XY[] = Array.from({ length: 24 }, (_, i) => {
+    const r = i % 2 ? 160 : 290;
+    const th = (2 * Math.PI * i) / 24;
+    return [r * Math.cos(th), r * Math.sin(th)] as XY;
+  });
+  const cases: [string, XY[], EdgeSpec[], number | null][] = [
+    ['10 ha rectangle', rect(400, 250), [road(40), priv, priv, priv], 100],
+    ['25 ha corner square', rect(500, 500), [road(40), road(20), priv, priv], null],
+    ['17 ha L-shape', L, [road(30), priv, priv, priv, priv, priv], 300],
+    ['15 ha concave star', star, star.map((_, i) => (i < 3 ? road(30) : priv)), 300],
+  ];
+  /** Twice the area over the perimeter: a w × d block gives ≥ min(w, d) / 2, a razor strip ≈ its width. */
+  const thickness = (r: XY[]) => {
+    let per = 0;
+    for (let i = 0; i < r.length; i++) per += Math.hypot(r[(i + 1) % r.length][0] - r[i][0], r[(i + 1) % r.length][1] - r[i][1]);
+    return (2 * Math.abs(signedArea(r))) / per;
+  };
+  for (const [label, plot, edges, st] of cases)
+    for (const type of TYPES)
+      it(`${label}, ${type}: never empty, no pancake or sliver, under 250 ms`, () => {
+        // best of 3: wall-clock on a shared box measures the scheduler as much as the code
+        let best = Infinity;
+        let out = run(plot, edges, type, st);
+        for (let i = 0; i < 3 && (best = Math.min(best, out.ms)) >= 250; i++) out = run(plot, edges, type, st);
+        expect(best).toBeLessThan(250);
+        const { designs } = out;
+        expect(designs.some((d) => d.feasible)).toBe(true);
+        for (const d of designs) {
+          expect(d.totals, `${d.name}: ${d.reason}`).toBeTruthy();
+          const t = d.totals!;
+          expect(t.gfa).toBeGreaterThan(1000);
+          if (d.feasible) expect(d.floors.length, d.name).toBeGreaterThanOrEqual(2); // no one-storey pancake
+          for (const f of d.floors)
+            for (const r of f.rings) expect(thickness(r), `${d.name} level ${f.level}`).toBeGreaterThan(6);
+          if (d.id === 'tower') {
+            const tf = d.floors.filter((f) => f.part === 'tower');
+            if (tf.length) {
+              expect(tf.length).toBeLessThanOrEqual(MAX_TOWER_FLOORS);
+              expect(tf[0].rings.length).toBeLessThanOrEqual(MAX_TOWERS_PHASE);
+              for (const r of tf[0].rings) expect(signedArea(r)).toBeGreaterThan(500);
+            }
+            expect(t.footprint).toBeLessThanOrEqual(PHASE_PODIUM + 1);
+          } else expect(t.deck).toBeLessThan(23);
+        }
+      });
 });

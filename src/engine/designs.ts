@@ -14,9 +14,24 @@ import {
   type PathD,
   type PathsD,
 } from 'clipper2-ts';
-import { interiorPoint, pointInRing, type XY } from '../geo/local';
-import { openSpaceRequired, requiredParking, type SiteAnalysis } from './analysis';
-import { CAR_AREA, DESIGN, EIA, EXTRA_LARGE_GFA, FLOOR, HIGH_RISE_H, PARAPET, PARKING_MODULE_WIDTH, ZONE_Y7 } from './constants';
+import { interiorPoint, pointInRing, signedArea, type XY } from '../geo/local';
+import { floorsUnder23, openSpaceRequired, requiredParking, type PlaneLine, type SiteAnalysis } from './analysis';
+import {
+  CAR_AREA,
+  DESIGN,
+  EIA,
+  EIA_COMMERCIAL,
+  EXTRA_LARGE_GFA,
+  FLOOR,
+  FLOOR_OPEN_SPACE,
+  HIGH_RISE_H,
+  LAND_OPEN_SPACE,
+  MIN_STOREY,
+  PARAPET,
+  PARKING_MODULE_WIDTH,
+  ROOM_MIN,
+  ZONE_Y7,
+} from './constants';
 import {
   clipAbove,
   fromPath,
@@ -29,7 +44,7 @@ import {
   type Envelope,
   type Plane,
 } from './envelope';
-import type { BuildingType, Regime, SiteInput } from './types';
+import { isResidential, type BuildingType, type Regime, type SiteInput } from './types';
 
 const PREC = 3;
 const DECK_MAX = HIGH_RISE_H - 0.1; // roof deck strictly below 23.00 m, with a 10 cm margin
@@ -41,11 +56,14 @@ export interface Floor {
   z0: number;
   z1: number;
   rings: XY[][];
+  /** area = mainArea + retailArea + parkingArea + lobbyArea */
   area: number;
   use: FloorUse;
   parkingArea: number;
   mainArea: number;
   lobbyArea: number;
+  /** Street-front shops (condo over shops, ground floor only); 0 for every other type and floor. */
+  retailArea: number;
   part: 'podium' | 'tower' | 'block';
 }
 
@@ -61,13 +79,15 @@ export interface Check {
 
 export interface Totals {
   gfa: number; // counted GFA (parking per toggle D1)
-  grossAll: number; // all enclosed floor area
+  grossAll: number; // all enclosed floor area = main + retail + parking + lobby
   mainGross: number;
   parkingGross: number;
   lobbyGross: number;
+  /** Street-front shops on the ground floor (condo over shops); 0 otherwise. */
+  retailGross: number;
   core: number; // core & circulation within main floors
   net: number; // saleable / lettable / key area
-  units: number; // condo units, hotel keys (0 for office)
+  units: number; // condo units, dormitory / apartment rooms, hotel keys (0 for office)
   parkingRequired: number;
   parkingSupplied: number;
   parkingBasis: string;
@@ -79,7 +99,7 @@ export interface Totals {
   openRequired: number;
   openGoverns: string;
   far: number;
-  usable: number; // GFA excl. parking (EIA usable-area proxy)
+  usable: number; // GFA excl. parking (EIA usable-area proxy), shops included
 }
 
 /**
@@ -105,9 +125,13 @@ export interface Design {
   checks: Check[];
   notes: string[];
   site?: SiteRings;
+  /** Outward unit normals of the plot edges on roads: the street faces (shopfronts face these). */
+  street?: XY[];
 }
 
 const fmt = (n: number, d = 0) => n.toLocaleString('en-US', { maximumFractionDigits: d, minimumFractionDigits: d });
+/** An area for notes: m² up to 2 ha, hectares beyond. */
+const fmtArea = (m2: number) => (m2 >= 20000 ? `${fmt(m2 / 10000, 1)} ha` : `${fmt(m2)} m²`);
 const area = pathsArea;
 
 export function insetPaths(ps: PathsD, d: number): PathsD {
@@ -171,33 +195,63 @@ interface Params {
   cap: number; // counted-GFA cap
   grossCap: number; // total floor area incl. parking (regime thresholds)
   roomCap: number;
-  usableCap: number; // cap on main + lobby (EIA-light)
+  usableCap: number; // cap on main + lobby + shops (EIA-light)
   mainCap: number; // cap on main-use gross (EIA-light units)
+  /** Condo over shops: share of the ground floor (after the lobby) given to shops, and the cap on their area. */
+  retailShare: number;
+  retailCap: number;
   excludeParking: boolean;
   /** Direction along which partial floors are cut (keeps full depth). */
   cutDir: XY;
+  /** Outward unit normals of the street faces (road edges of the plot). */
+  street: XY[];
 }
 
-/** Units / keys and parking demand for a given main-use gross area. */
-function program(p: Params, mainGross: number, lobby: number, height: number) {
-  let net = 0;
-  let units = 0;
-  if (p.type === 'condo') {
-    net = mainGross * DESIGN.condo.netToGross;
-    units = Math.floor(net / DESIGN.condo.avgUnit);
-  } else if (p.type === 'hotel') {
-    net = mainGross * DESIGN.hotel.netToGross;
-    units = Math.floor(net / DESIGN.hotel.avgKey);
-  } else {
-    net = mainGross * DESIGN.office.netToGross;
+/** Length of a plate's walls that face a street: outward normal within ~45° of a road's (m). */
+export function streetFrontage(rings: PathsD, street: XY[]): number {
+  let L = 0;
+  for (const path of rings)
+    for (let i = 0; i < path.length; i++) {
+      const a = path[i];
+      const b = path[(i + 1) % path.length];
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const len = Math.hypot(dx, dy);
+      // clipper paths: outer rings counter-clockwise, holes clockwise, so the solid is always on the left
+      if (len > 1e-6 && street.some((q) => (q[0] * dy - q[1] * dx) / len > 0.7)) L += len;
+    }
+  return L;
+}
+
+/** Net-to-gross and the average unit / room / key of the main use (null for office: no units). */
+export function unitModel(type: BuildingType): { netToGross: number; unit: number } | null {
+  switch (type) {
+    case 'condo':
+      return { netToGross: DESIGN.condo.netToGross, unit: DESIGN.condo.avgUnit };
+    case 'mixed':
+      return { netToGross: DESIGN.mixed.netToGross, unit: DESIGN.mixed.avgUnit };
+    case 'dorm':
+      return { netToGross: DESIGN.dorm.netToGross, unit: DESIGN.dorm.avgUnit };
+    case 'hotel':
+      return { netToGross: DESIGN.hotel.netToGross, unit: DESIGN.hotel.avgKey };
+    default:
+      return null;
   }
+}
+
+/** Units / rooms / keys and parking demand for a given main-use gross area (plus lobby and shops). */
+function program(p: Params, mainGross: number, lobby: number, retail: number, height: number) {
+  const m = unitModel(p.type);
+  const net = mainGross * (m ? m.netToGross : DESIGN.office.netToGross);
+  const units = m ? Math.floor(net / m.unit) : 0;
   const req = requiredParking({
     type: p.type,
-    gfaExParking: mainGross + lobby,
+    gfaExParking: mainGross + lobby + retail,
     height,
-    largeUnits: 0, // average unit 35 m² < 60 m²
+    largeUnits: 0, // average units 22–35 m² < 60 m²
     rooms: units,
     officeArea: mainGross,
+    retailArea: retail,
   });
   return { net, units, req };
 }
@@ -300,6 +354,7 @@ function reshapeFloor(f: Floor, rings: PathsD): Floor {
     mainArea: f.mainArea * k,
     parkingArea: f.parkingArea * k,
     lobbyArea: f.lobbyArea * k,
+    retailArea: f.retailArea * k,
   };
 }
 
@@ -355,22 +410,34 @@ function allocate(p: Params, plates: Plate[], spaces: number): Floor[] {
     const a = area(pl.rings);
     if (a < 1) break;
     let lobbyArea = i === 0 ? lobbyFor(p.type, a) : 0;
-    let parkingArea = pl.part === 'tower' ? 0 : Math.min(a - lobbyArea, parkLeft);
-    let mainArea = a - lobbyArea - parkingArea;
+    // condo over shops: street-front shops take a share of the ground floor left after the residential lobby
+    // shops: a share of what is left of the ground floor (or of the capped programme, when that is smaller) after the
+    // lobby, at most one shop depth along the street faces, the ย.7 commerce cap and the design cap
+    let retailArea = 0;
+    if (i === 0 && p.retailShare > 0) {
+      const budget = Math.min(a, p.cap - gfa, p.grossCap - gross, p.usableCap - usable) - lobbyArea;
+      const front = DESIGN.mixed.shopDepth * streetFrontage(pl.rings, p.street);
+      retailArea = Math.max(0, Math.min(budget * p.retailShare, p.retailCap, front));
+    }
+    let parkingArea = pl.part === 'tower' ? 0 : Math.min(a - lobbyArea - retailArea, parkLeft);
+    let mainArea = a - lobbyArea - retailArea - parkingArea;
     // caps: counted GFA (FAR, use gating), total floor area (regime thresholds), main-use caps
-    const counted = () => mainArea + lobbyArea + (p.excludeParking ? 0 : parkingArea);
-    const total = () => mainArea + lobbyArea + parkingArea;
-    const roomMain = Math.min(mLim - mainSum, p.usableCap - usable - lobbyArea);
+    const counted = () => mainArea + lobbyArea + retailArea + (p.excludeParking ? 0 : parkingArea);
+    const total = () => mainArea + lobbyArea + retailArea + parkingArea;
+    const roomMain = Math.min(mLim - mainSum, p.usableCap - usable - lobbyArea - retailArea);
     if (mainArea > roomMain) mainArea = Math.max(0, roomMain);
+    // shops give way before the lobby when the usable-area cap (EIA-light) is tighter than the ground floor
+    if (usable + lobbyArea + retailArea > p.usableCap) retailArea = Math.max(0, p.usableCap - usable - lobbyArea);
     const trim = (over: () => number, includesParking: boolean) => {
       if (over() <= 0) return;
       mainArea -= Math.min(mainArea, over());
       if (over() > 0.01 && includesParking) parkingArea = Math.max(0, parkingArea - over());
+      if (over() > 0.01) retailArea = Math.max(0, retailArea - over());
       if (over() > 0.01) lobbyArea = Math.max(0, lobbyArea - over());
     };
     trim(() => counted() - (p.cap - gfa), !p.excludeParking);
     trim(() => total() - (p.grossCap - gross), true);
-    const na = mainArea + lobbyArea + parkingArea;
+    const na = mainArea + lobbyArea + retailArea + parkingArea;
     if (na < a - 0.5) {
       if (i > 0 && na < 0.4 * a) break;
       if (na < 30) break;
@@ -388,13 +455,14 @@ function allocate(p: Params, plates: Plate[], spaces: number): Floor[] {
       parkingArea: parkingArea * k,
       mainArea: mainArea * k,
       lobbyArea: lobbyArea * k,
+      retailArea: retailArea * k,
       part: pl.part,
     });
     parkLeft -= parkingArea * k;
-    gfa += (mainArea + lobbyArea + (p.excludeParking ? 0 : parkingArea)) * k;
-    gross += (mainArea + lobbyArea + parkingArea) * k;
+    gfa += (mainArea + lobbyArea + retailArea + (p.excludeParking ? 0 : parkingArea)) * k;
+    gross += (mainArea + lobbyArea + retailArea + parkingArea) * k;
     mainSum += mainArea * k;
-    usable += (mainArea + lobbyArea) * k;
+    usable += (mainArea + lobbyArea + retailArea) * k;
     if (gfa >= p.cap - 1 || gross >= p.grossCap - 1 || mainSum >= mLim - 1 || usable >= p.usableCap - 1) break;
   }
   return floors;
@@ -411,8 +479,9 @@ function solveStack(p: Params, plates: Plate[]): { floors: Floor[]; ok: boolean;
     const floors = allocate(p, plates, spaces);
     const main = floors.reduce((s, f) => s + f.mainArea, 0);
     const lobby = floors.reduce((s, f) => s + f.lobbyArea, 0);
+    const retail = floors.reduce((s, f) => s + f.retailArea, 0);
     const deck = floors.length ? floors[floors.length - 1].z1 : 0;
-    const req = program(p, main, lobby, deck).req.spaces;
+    const req = program(p, main, lobby, retail, deck).req.spaces;
     const supplied = spacesIn(floors.reduce((s, f) => s + f.parkingArea, 0));
     return { floors, req, supplied, shortfall: req - supplied };
   };
@@ -447,10 +516,11 @@ function totalsOf(p: Params, floors: Floor[]): Totals {
   const mainGross = floors.reduce((s, f) => s + f.mainArea, 0);
   const parkingGross = floors.reduce((s, f) => s + f.parkingArea, 0);
   const lobbyGross = floors.reduce((s, f) => s + f.lobbyArea, 0);
-  const grossAll = mainGross + parkingGross + lobbyGross;
-  const gfa = mainGross + lobbyGross + (p.excludeParking ? 0 : parkingGross);
+  const retailGross = floors.reduce((s, f) => s + f.retailArea, 0);
+  const grossAll = mainGross + parkingGross + lobbyGross + retailGross;
+  const gfa = mainGross + lobbyGross + retailGross + (p.excludeParking ? 0 : parkingGross);
   const deck = floors.length ? floors[floors.length - 1].z1 : 0;
-  const { net, units, req } = program(p, mainGross, lobbyGross, deck);
+  const { net, units, req } = program(p, mainGross, lobbyGross, retailGross, deck);
   const footprint = floors.length ? Math.max(...floors.filter((f) => f.level === 1).map((f) => f.area), 0) : 0;
   const largest = floors.reduce((m, f) => Math.max(m, f.area), 0);
   const os = openSpaceRequired(p.type, p.site, gfa, largest);
@@ -460,6 +530,7 @@ function totalsOf(p: Params, floors: Floor[]): Totals {
     mainGross,
     parkingGross,
     lobbyGross,
+    retailGross,
     core: mainGross - net,
     net,
     units,
@@ -474,7 +545,7 @@ function totalsOf(p: Params, floors: Floor[]): Totals {
     openRequired: os.required,
     openGoverns: os.governs,
     far: gfa / p.site,
-    usable: mainGross + lobbyGross,
+    usable: mainGross + lobbyGross + retailGross,
   };
 }
 
@@ -493,6 +564,8 @@ function paramsFor(input: SiteInput, a: SiteAnalysis, regime: Regime, mainCap = 
       }
     });
   }
+  const shops = input.type === 'mixed';
+  const nIn: XY = [cutDir[1], -cutDir[0]];
   return {
     type: input.type,
     site: a.area,
@@ -501,8 +574,11 @@ function paramsFor(input: SiteInput, a: SiteAnalysis, regime: Regime, mainCap = 
     roomCap: a.use.roomCap,
     mainCap,
     usableCap,
+    retailShare: shops ? DESIGN.mixed.retailShare : 0,
+    retailCap: shops ? Math.min(DESIGN.mixed.retailMax, a.use.retailCap) : 0,
     excludeParking: input.toggles.excludeParkingFromGfa,
     cutDir,
+    street: streetNormals(input, [-nIn[0], -nIn[1]]),
   };
 }
 
@@ -602,25 +678,153 @@ function failed(id: Design['id'], name: string, tagline: string, regime: Regime,
   return { id, name, tagline, regime, feasible: false, reason, floors: [], totals: null, checks: [], notes: [] };
 }
 
+/** A mid-rise plate a developer would draw: roughly a 20 m deep double-loaded slab, 60–70 m long (m²). */
+export const PREFERRED_PLATE = 1400;
+/** Smallest compact plate: a core plus a 16 m two-sided parking module and still some units (m²). */
+const MIN_PLATE = 600;
+/** A cap-limited stack of ≤ 2 storeys on plates bigger than this reads as a pancake, not a building (m²). */
+const FLAT_PLATE = 3000;
+
+/** A street frontage in the road frame: its front line `u` and its run `v0`–`v1` along the street. */
+type Frontage = { u: number; v0: number; v1: number };
+
+/**
+ * Where the governing road meets the plot, in the road frame of `n`: the plot edges on that road that face along
+ * `n`. Null without such an edge.
+ */
+function roadFront(input: SiteInput, pl: PlaneLine | undefined, n: XY): Frontage | null {
+  if (!pl) return null;
+  const { plot, edges } = input;
+  const t: XY = [-n[1], n[0]];
+  let u = Infinity;
+  let v0 = Infinity;
+  let v1 = -Infinity;
+  edges.forEach((e, i) => {
+    if (e.kind !== 'road' || (e.roadKey ?? `edge-${i}`) !== pl.roadKey) return;
+    const a = plot[i];
+    const b = plot[(i + 1) % plot.length];
+    const L = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    if (L < 1 || Math.abs(((b[0] - a[0]) * n[0] + (b[1] - a[1]) * n[1]) / L) > 0.1) return; // a side street, not this front
+    for (const q of [a, b]) {
+      u = Math.min(u, n[0] * q[0] + n[1] * q[1]);
+      const v = t[0] * q[0] + t[1] * q[1];
+      v0 = Math.min(v0, v);
+      v1 = Math.max(v1, v);
+    }
+  });
+  return Number.isFinite(u) ? { u, v0, v1 } : null;
+}
+
+/**
+ * A compact building plot inside `base`, on the street: a road-aligned rectangle (≈ 1.6 : 1, long side on the
+ * street) of `target` m², as close to the governing road's frontage (`front`, from `roadFront`) as it fits wholly
+ * inside, i.e. on the setback line and centred on the frontage of an ordinary plot. Concave plots reach out past
+ * the frontage line; those far reaches are only used when nothing fits behind it. It prefers the part of the
+ * footprint where a full-height stack already clears the 2 : 1 plane (`full`). Where no such rectangle fits (narrow
+ * or ragged plots), the overlap of a growing front rectangle with the footprint. Null when there is nothing to
+ * gain, or the overlap comes out in pieces (comb plots) or with a hole.
+ */
+export function compactFootprint(base: PathsD, target: number, n: XY, full?: PathsD, front?: Frontage | null): PathsD | null {
+  const region = full && area(full) >= 1.3 * target ? full : base;
+  if (!region.length || area(region) < 1.05 * target) return null;
+  const b = uvBounds(region, n);
+  let fr = front ?? null;
+  if (!fr) {
+    // no road known: the front strip of the footprint stands in for the frontage
+    const strip = intersectD(region, [rectUV(n, b.uMin - 1, b.uMin + 25, b.vMin - 1, b.vMax + 1)], FillRule.NonZero, PREC);
+    const fb = strip.length ? uvBounds(strip, n) : b;
+    fr = { u: b.uMin, v0: (fb.vMin + fb.vMax) / 2, v1: (fb.vMin + fb.vMax) / 2 };
+  }
+  const rect = inscribedRect(region, target, n, fr, fr.u) ?? (fr.u > b.uMin ? inscribedRect(region, target, n, fr, -Infinity) : null);
+  if (rect) return rect;
+  const u0 = Math.min(Math.max(fr.u, b.uMin), b.uMax);
+  const vc = (fr.v0 + fr.v1) / 2;
+  const D0 = Math.sqrt(target / 1.6);
+  const L0 = 1.6 * D0;
+  const at = (s: number) =>
+    intersectD(region, [rectUV(n, u0 - 1, u0 + s * D0, vc - (s * L0) / 2, vc + (s * L0) / 2)], FillRule.NonZero, PREC);
+  let lo = 0.5;
+  let hi = 1;
+  let best = at(hi);
+  while (area(best) < target && hi < 64) best = at((hi *= 2));
+  if (area(best) < 0.98 * target) return null;
+  for (let i = 0; i < 16; i++) {
+    const mid = (lo + hi) / 2;
+    const r = at(mid);
+    if (area(r) >= target) {
+      hi = mid;
+      best = r;
+    } else lo = mid;
+  }
+  const clean = openPaths(best, 6, 30);
+  if (clean.length !== 1 || hasHole(clean)) return null;
+  return clean;
+}
+
+/**
+ * The road-aligned rectangle of `target` m² wholly inside `region` (long side on the street, 1.6 : 1, or squarer /
+ * longer where that sits closer) nearest the frontage `front`, scanning back from `uStart`: on an ordinary plot the
+ * front-most one, centred on the frontage. Ties keep the preferred aspect. Null if none fits.
+ */
+function inscribedRect(region: PathsD, target: number, n: XY, front: Frontage, uStart: number): PathsD | null {
+  const s = uvScan(region, n);
+  if (!s) return null;
+  const du = Math.max(0.5, (s.uMax - s.uMin) / 240);
+  const dv = (s.vMax - s.vMin) / s.vs.length; // scanline spacing
+  const vc = (front.v0 + front.v1) / 2;
+  const fLen = front.v1 - front.v0;
+  // how far a candidate's street face is from the frontage: set back from its line, plus the length of the face
+  // that misses it (beyond what a frontage shorter than the face makes unavoidable), plus any distance along it
+  const gap = (uA: number, c: number, L: number) => {
+    const overlap = Math.max(0, Math.min(c + L / 2, front.v1) - Math.max(c - L / 2, front.v0));
+    const apart = Math.max(0, front.v0 - (c + L / 2), c - L / 2 - front.v1);
+    return Math.max(0, uA - front.u) + Math.max(0, Math.min(L, fLen) - overlap) + apart;
+  };
+  let best: { r: PathsD; gap: number } | null = null;
+  for (const aspect of [1.6, 1.25, 2.2, 1, 3]) {
+    const D = Math.sqrt(target / aspect);
+    const L = aspect * D;
+    if (D > s.uMax - s.uMin || L > s.vMax - s.vMin) continue;
+    for (let uA = Math.max(s.uMin, uStart); uA + D <= s.uMax + 1e-6; uA += du) {
+      if (best && uA - front.u >= best.gap - 1e-6) break; // everything further back is further from the street
+      // sampled runs first (cheap); exact run ends only where a long enough run may exist
+      if (!bandRuns(s, uA, uA + D).some(([v0, v1]) => v1 - v0 >= L - 2 * dv)) continue;
+      let at: number | null = null;
+      for (const [v0, v1] of bandRuns(s, uA, uA + D, true)) {
+        if (v1 - v0 < L) continue;
+        const c = Math.max(v0 + L / 2, Math.min(v1 - L / 2, vc));
+        if (at === null || Math.abs(c - vc) < Math.abs(at - vc)) at = c;
+      }
+      if (at === null) continue;
+      const g = gap(uA, at, L);
+      if (best && g >= best.gap - 1e-6) continue;
+      // the scanlines sample the outline; clip off anything that pokes past it between them
+      const r = openPaths(intersectD(region, [rectUV(n, uA, uA + D, at - L / 2, at + L / 2)], FillRule.NonZero, PREC), 6, 30);
+      if (r.length === 1 && !hasHole(r) && area(r) >= 0.97 * target) best = { r, gap: g };
+    }
+  }
+  return best?.r ?? null;
+}
+
 export function midRiseDesign(input: SiteInput, a: SiteAnalysis, env: Envelope, variant: 'midrise' | 'eialight' = 'midrise'): Design {
   const isEia = variant === 'eialight';
+  const roomsWord = input.type === 'hotel' || input.type === 'dorm' ? 'rooms' : 'units';
   const name = isEia ? 'EIA-light block' : 'Mid-rise block';
   const tagline = isEia
-    ? `Under ${EIA.units} ${input.type === 'hotel' ? 'rooms' : 'units'} and ${fmt(EIA.usableArea)} m² usable — avoids a 6–12 month EIA`
+    ? `Under ${EIA.units} ${roomsWord} and ${fmt(EIA.usableArea)} m² usable — avoids a 6–12 month EIA`
     : 'Stepped block below 23 m, fills envelope B';
   if (!env.available) return failed(variant, name, tagline, 'B', env.reason);
   const F = FLOOR[input.type];
   let mainCap = Infinity;
   let usableCap = Infinity;
-  if (isEia) {
-    const ntg = input.type === 'hotel' ? DESIGN.hotel.netToGross : DESIGN.condo.netToGross;
-    const unitA = input.type === 'hotel' ? DESIGN.hotel.avgKey : DESIGN.condo.avgUnit;
-    mainCap = ((EIA.units - 1) * unitA) / ntg - 1;
+  const um = unitModel(input.type);
+  if (isEia && um) {
+    mainCap = ((EIA.units - 1) * um.unit) / um.netToGross - 1;
     usableCap = EIA.usableArea - 1;
   }
   const p = paramsFor(input, a, 'B', mainCap, usableCap);
   const planes21 = env.planes.filter((pl) => pl.kind === 'plane');
-  const base = ringsToPaths(env.footprint);
+  let base = ringsToPaths(env.footprint);
   const n = frontNormal(p);
   /**
    * Candidate plates bottom-up: ground, then typical floors; roof deck < 23 m; each under the 2:1 plane
@@ -649,9 +853,9 @@ export function midRiseDesign(input: SiteInput, a: SiteAnalysis, env: Envelope, 
     }
     return out;
   };
-  const solve = (courtFrom: number) => {
+  const solve = (courtFrom: number, from = base) => {
     let valid = true;
-    const r = coverageLimited(p, base, (fp) => {
+    const r = coverageLimited(p, from, (fp) => {
       const plates = platesFor(fp, courtFrom);
       if (!plates) {
         valid = false;
@@ -661,8 +865,40 @@ export function midRiseDesign(input: SiteInput, a: SiteAnalysis, env: Envelope, 
     });
     return valid && r.floors.length ? r : null;
   };
-  const solid = solve(0);
+  let solid = solve(0);
   if (!solid) return failed(variant, name, tagline, 'B', 'No floor fits under the envelope');
+  // Large plots: the capped programme (mid-rise < 10,000 m², EIA-light < 4,000 m² usable) would spread over one or
+  // two storeys of a huge plate: a single-storey pancake, or a full-depth strip cut along the road. Re-plan it as a
+  // compact block on the street side, as many storeys as the programme needs (up to the 23 m line).
+  let compact: { floors: number; open: number } | null = null;
+  const solidFloors = solid.floors.length;
+  const plateMax = Math.max(...solid.floors.map((f) => f.area));
+  const g0 = plateShape(ringsToPaths(solid.floors[0].rings), n);
+  const flat =
+    (solid.floors.length === 1 && plateMax > 1.5 * PREFERRED_PLATE) || (solid.floors.length === 2 && plateMax > FLAT_PLATE);
+  // a capped programme cut out of a deep plot along the road: a full-depth strip a few metres wide
+  const sliver = Math.min(g0.du, g0.dv) < 12 && g0.area < 0.9 * area(base);
+  if (flat || sliver) {
+    const t0 = totalsOf(p, solid.floors);
+    const programme = (x: Totals) => x.mainGross + x.retailGross;
+    const nMax = floorsUnder23(F);
+    const nF = Math.max(1, Math.min(nMax, Math.round(t0.grossAll / PREFERRED_PLATE)));
+    const full = clipAbove(base, planes21, F.ground + (nMax - 1) * F.typical + PARAPET);
+    const front = roadFront(input, a.planes.B[0], n);
+    for (const grow of [1, 1.3, 1.7]) {
+      const fp = compactFootprint(base, Math.max(MIN_PLATE, (t0.grossAll / nF) * grow), n, full, front);
+      if (!fp) break;
+      const alt = solve(0, fp);
+      if (!alt) continue;
+      const ta = totalsOf(p, alt.floors);
+      // the same programme (units / rooms / offices and shops); a smaller lobby on a compact plate is fine
+      if (ta.mainGross <= 0 || programme(ta) < 0.98 * programme(t0)) continue;
+      base = fp;
+      solid = alt;
+      compact = { floors: alt.floors.length, open: p.site - Math.max(...alt.floors.filter((f) => f.level === 1).map((f) => f.area)) };
+      break;
+    }
+  }
   const t = totalsOf(p, solid.floors);
   if (t.mainGross <= 0)
     return {
@@ -671,9 +907,17 @@ export function midRiseDesign(input: SiteInput, a: SiteAnalysis, env: Envelope, 
       totals: t,
     };
   const pkFloors = solid.floors.filter((f) => f.use === 'parking').length;
-  const groundNote = (floors: Floor[], k: number) =>
-    `Ground floor: lobby + ${fmt(Math.floor(floors[0].parkingArea / CAR_AREA))} parking bays; ${k} parking floor${k === 1 ? '' : 's'} above. No basement, so the planted open space stays on natural ground.`;
+  const groundNote = (floors: Floor[], k: number) => {
+    const shops = floors[0].retailArea > 0.5 ? ` + ${fmt(floors[0].retailArea)} m² of street-front shops` : '';
+    return `Ground floor: lobby${shops} + ${fmt(Math.floor(floors[0].parkingArea / CAR_AREA))} parking bays; ${k} parking floor${k === 1 ? '' : 's'} above. No basement, so the planted open space stays on natural ground.`;
+  };
   const planeNote = `Upper floors step back where the 2 : 1 plane cuts in (parapet ${PARAPET} m included).`;
+  const compactNote = (floors: Floor[]) =>
+    compact
+      ? [
+          `Large site: the ${isEia ? 'EIA-light' : 'mid-rise'} programme is capped (${isEia ? `< ${EIA.units} ${roomsWord}, < ${fmt(EIA.usableArea)} m² usable` : '< 23 m and < 10,000 m²'}), so it stands as a compact ${floors.length}-storey block on the street side instead of ${sliver && !flat ? 'a thin full-depth strip' : `a ${fmt(plateMax)} m² ${solidFloors === 1 ? 'single-storey' : 'two-storey'} slab`}; ${fmtArea(compact.open)} of the plot stays open.`,
+        ]
+      : [];
   const make = (floors: Floor[], tag: string, notes: string[]) =>
     finish(
       { id: variant, name, tagline: tag, regime: 'B', feasible: true, floors, totals: totalsOf(p, floors), checks: [], notes },
@@ -688,6 +932,7 @@ export function midRiseDesign(input: SiteInput, a: SiteAnalysis, env: Envelope, 
     const floors = terraced?.floors ?? solid.floors;
     const notes = [
       'Sized to stay under both EIA triggers; a developer trading size for a faster permit.',
+      ...compactNote(floors),
       groundNote(floors, pkFloors),
       planeNote,
     ];
@@ -698,7 +943,7 @@ export function midRiseDesign(input: SiteInput, a: SiteAnalysis, env: Envelope, 
     return make(floors, terraced ? `${tagline}; terraced top floors` : tagline, notes);
   }
 
-  const solidDesign = make(solid.floors, tagline, [groundNote(solid.floors, pkFloors), planeNote]);
+  const solidDesign = make(solid.floors, tagline, [...compactNote(solid.floors), groundNote(solid.floors, pkFloors), planeNote]);
   // Courtyard variant: floors above the parking keep a U-shaped daylight court open to the road.
   const courtFrom = Math.max(1, solid.floors.filter((f) => f.parkingArea > 0.5).length);
   const cr = courtFrom < solid.floors.length ? solve(courtFrom) : null;
@@ -710,9 +955,10 @@ export function midRiseDesign(input: SiteInput, a: SiteAnalysis, env: Envelope, 
   const courtPk = cr.floors.filter((f) => f.use === 'parking').length;
   const levels =
     courtFrom + 1 === cr.floors.length ? `Floor ${cr.floors.length} wraps` : `Floors ${courtFrom + 1}–${cr.floors.length} wrap`;
-  const who = input.type === 'office' ? 'every desk is near a window' : `every ${input.type === 'hotel' ? 'room' : 'unit'} faces daylight`;
+  const who = input.type === 'office' ? 'every desk is near a window' : `every ${roomsWord === 'rooms' ? 'room' : 'unit'} faces daylight`;
   const deck = courtFrom === 1 ? 'the ground floor' : `the ${courtFrom}-storey base that holds the parking`;
   const courtDesign = make(cr.floors, 'U-shaped courtyard block below 23 m, ~15 m deep daylit wings', [
+    ...compactNote(cr.floors),
     `${levels} a U-shaped courtyard open to the street: wings ≈ ${court.wing} m deep so ${who}, around a ${fmt(court.court)} m² court on the roof of ${deck}.`,
     groundNote(cr.floors, courtPk),
     planeNote,
@@ -752,10 +998,26 @@ export const TOWER_COMFORT_FLOORS = 34;
 export const TOWER_GAP = 16;
 const TOWER_GAP_MAX = 28; // siblings in one row stand at most this far apart, so a cluster reads as one composition
 const MAX_TOWERS = 4;
+/** A phase-1 masterplan parcel on a very large plot carries up to this many towers (two rows of three). */
+export const MAX_TOWERS_PHASE = 6;
 const TOWER_LEN = { max: 54, min: 30 } as const;
 const CLUSTER_MIN_FLOORS = 8;
 /** Floors each sibling steps down from the tallest tower (index 0), by tower count: composed, not copy-pasted. */
-const STAGGER: Record<number, readonly number[]> = { 1: [0], 2: [0, 3], 3: [0, 2, 4], 4: [0, 2, 4, 3] };
+const STAGGER: Record<number, readonly number[]> = {
+  1: [0],
+  2: [0, 3],
+  3: [0, 2, 4],
+  4: [0, 2, 4, 3],
+  5: [0, 2, 4, 3, 5],
+  6: [0, 2, 4, 3, 5, 6],
+};
+/**
+ * Largest podium one phase carries (m²). A high-rise footprint beyond ~1.2× this (plots of roughly 3 ha and up) is
+ * built as phase 1 of a masterplan: a compact parcel on the street front, sized to the programme, the rest left open.
+ */
+export const PHASE_PODIUM = 20000;
+/** Podium area per m² of the GFA cap when sizing a phase-1 parcel (≈ parking at 1 per 120 m² over three floors). */
+const PHASE_PODIUM_SHARE = 0.08;
 /** A tower plate smaller than this, or longer than this aspect ratio, is a sliver rather than a tower. */
 const PLATE = { minArea: 180, maxAspect: 4.5 } as const;
 /** Plots above this area get a 3-storey podium under a tower cluster rather than a 2-storey slab. */
@@ -991,11 +1253,27 @@ export function towerDesign(input: SiteInput, a: SiteAnalysis, env: Envelope): D
   const F = FLOOR[input.type];
   const p = paramsFor(input, a, 'C');
   const planes21: Plane[] = env.planes;
-  const base = ringsToPaths(env.footprint);
-  const depth = input.type === 'office' ? 28 : input.type === 'hotel' ? 22 : 24;
+  let base = ringsToPaths(env.footprint);
+  // plate depth by use: offices deeper, hotel keys and dormitory studios on shallower double-loaded plates
+  const depth = input.type === 'office' ? 28 : input.type === 'hotel' ? 22 : input.type === 'dorm' ? 20 : 24;
   const maxLen = TOWER_LEN.max;
   const n = plane0.n;
   const t: XY = [-n[1], n[0]];
+  // Very large plots: one podium spread over the whole high-rise footprint is a pancake, and no tower count fills it.
+  // Build phase 1 on a compact parcel along the street, sized to the programme; the rest stays open for later phases.
+  const fullFootprint = area(base);
+  let phase: { parcel: number } | null = null;
+  if (fullFootprint > 1.2 * PHASE_PODIUM) {
+    const target = Math.max(3000, Math.min(PHASE_PODIUM, PHASE_PODIUM_SHARE * p.cap));
+    // on the part of the footprint where the podium and ~10 tower floors clear the 2 : 1 plane, laid out from the street
+    const clear = clipAbove(base, planes21, F.ground + 3 * FLOOR.parking + 10 * F.typical + PARAPET);
+    const parcel = compactFootprint(base, target, n, clear, roadFront(input, plane0, n));
+    if (parcel) {
+      base = parcel;
+      phase = { parcel: area(parcel) };
+    }
+  }
+  const maxTowers = phase ? MAX_TOWERS_PHASE : MAX_TOWERS;
 
   const towerPlate = (podium: PathsD, zTop: number): PathsD => {
     const P = clipAbove(podium, planes21, zTop + PARAPET);
@@ -1094,7 +1372,7 @@ export function towerDesign(input: SiteInput, a: SiteAnalysis, env: Envelope): D
     const slotsFor = towerSlotter(clipAbove(fp, planes21, deck(TOWER_COMFORT_FLOORS) + PARAPET), n, depth);
     let best = solo;
     let bestGfa = one.gfa;
-    for (let N = 2; N <= MAX_TOWERS; N++) {
+    for (let N = 2; N <= maxTowers; N++) {
       const slots = slotsFor(N);
       if (slots.length < N) break;
       const c = cluster(fp, slots, deck, podiumArea);
@@ -1160,7 +1438,10 @@ export function towerDesign(input: SiteInput, a: SiteAnalysis, env: Envelope): D
     break;
   }
   if (!chosen || !chosen.floors.some((f) => f.part === 'tower')) {
-    const capHit = chosen && chosen.floors.length && totalsOf(p, chosen.floors).gfa >= p.cap - 50;
+    const tc = chosen && chosen.floors.length ? totalsOf(p, chosen.floors) : null;
+    const capHit = !!tc && tc.gfa >= p.cap - 50;
+    // tower plates were laid out but the room cap ran out in the podium (its top floor < 40% full is dropped)
+    const roomHit = !!tc && (chosen?.scheme?.levels.length ?? 0) > 0 && Number.isFinite(mainLimit(p));
     return failed(
       'tower',
       name,
@@ -1168,7 +1449,9 @@ export function towerDesign(input: SiteInput, a: SiteAnalysis, env: Envelope): D
       'C',
       capHit
         ? `The GFA cap (${fmt(p.cap)} m²) is already reached in the podium, so a tower adds nothing here`
-        : 'The 6 m insets and the 2 : 1 plane leave no room for a tower floor plate',
+        : roomHit
+          ? `The ${fmt(p.roomCap)}-${p.type === 'hotel' ? 'room' : 'unit'} cap is already reached in the podium, so a tower adds nothing here`
+          : 'The 6 m insets and the 2 : 1 plane leave no room for a tower floor plate',
     );
   }
   const regions = chosen.scheme?.regions ?? [];
@@ -1184,11 +1467,19 @@ export function towerDesign(input: SiteInput, a: SiteAnalysis, env: Envelope): D
           'This scheme stays below 23 m and 10,000 m² because a cap binds first, so it pays the 6 m setbacks without needing them; the mid-rise block is the better fit here.',
         ]
       : [];
-  const podiumUse = `parking first, the rest ${input.type === 'condo' ? 'units' : input.type === 'hotel' ? 'rooms' : 'offices'}`;
-  const podiumNote = `Podium: ground lobby + ${chosen.pk} floor${chosen.pk === 1 ? '' : 's'} (${podiumUse})`;
+  const mainWord = input.type === 'office' ? 'offices' : input.type === 'hotel' || input.type === 'dorm' ? 'rooms' : 'units';
+  const podiumUse = `parking first, the rest ${mainWord}`;
+  const shopsNote = tt.retailGross > 0.5 ? ` + ${fmt(tt.retailGross)} m² of street-front shops` : '';
+  const podiumNote = `Podium: ground lobby${shopsNote} + ${chosen.pk} floor${chosen.pk === 1 ? '' : 's'} (${podiumUse})`;
   const towerArea = towerFloors.reduce((s, f) => s + f.area, 0);
   const tallest = MAX_TOWER_FLOORS * F.typical;
   const notes = [...lowNote];
+  if (phase) {
+    const left = p.cap - tt.gfa;
+    notes.push(
+      `Large site (${fmtArea(p.site)}): phase 1 of a multi-phase masterplan. One podium over the whole ${fmt(fullFootprint)} m² high-rise footprint would be a pancake no tower count could fill, so this phase stands on a ${fmt(phase.parcel)} m² parcel along the street and ${fmtArea(p.site - tt.footprint)} stays open${left > 50 ? `; ${fmt(left)} m² of the GFA cap is left for later phases` : ''}.`,
+    );
+  }
   if (N > 1) {
     // the lowest tower level holds every tower of the cluster
     notes.push(
@@ -1224,10 +1515,12 @@ export function towerDesign(input: SiteInput, a: SiteAnalysis, env: Envelope): D
       name: N > 1 ? `${clusterName} on podium` : name,
       tagline:
         N > 1
-          ? `Parking podium + ${N === 2 ? 'twin towers' : `${N} towers`} stepping down from ${perTower[0]} floors${crown ? ', sky-terrace crowns' : ''}, envelope C`
+          ? `${phase ? 'Phase 1: parking' : 'Parking'} podium + ${N === 2 ? 'twin towers' : `${N} towers`} stepping down from ${perTower[0]} floors${crown ? ', sky-terrace crowns' : ''}, envelope C`
           : crown
-            ? 'Parking podium + slender tower with a stepped sky-terrace crown, envelope C'
-            : tagline,
+            ? `${phase ? 'Phase 1: parking' : 'Parking'} podium + slender tower with a stepped sky-terrace crown, envelope C`
+            : phase
+              ? 'Phase 1: parking podium + slender tower on a street-front parcel, envelope C'
+              : tagline,
       regime: 'C',
       feasible: true,
       floors,
@@ -1335,6 +1628,24 @@ function siteRings(input: SiteInput, regime: Regime, ground: PathsD): SiteRings 
   };
 }
 
+/** Outward unit normals of the plot edges on roads (`fallback`, the front, if no edge is marked as a road). */
+function streetNormals(input: SiteInput, fallback: XY): XY[] {
+  const plot = input.plot;
+  const s = signedArea(plot) >= 0 ? 1 : -1; // CCW: the interior is on the left, so outward is on the right
+  const out: XY[] = [];
+  input.edges.forEach((e, i) => {
+    if (e.kind !== 'road') return;
+    const a = plot[i];
+    const b = plot[(i + 1) % plot.length];
+    const L = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    if (L < 2) return;
+    const nOut: XY = [(s * (b[1] - a[1])) / L, (-s * (b[0] - a[0])) / L];
+    if (!out.some((q) => q[0] * nOut[0] + q[1] * nOut[1] > 0.999)) out.push(nOut);
+  });
+  if (!out.length) out.push(fallback);
+  return out;
+}
+
 function finish(d: Design, input: SiteInput, a: SiteAnalysis, env: Envelope, p: Params): Design {
   const t = d.totals!;
   const checks: Check[] = [];
@@ -1369,14 +1680,31 @@ function finish(d: Design, input: SiteInput, a: SiteAnalysis, env: Envelope, p: 
       status: st(t.units <= a.use.roomCap),
     });
   } else {
+    const res = isResidential(input.type);
     checks.push({
       id: 'use',
-      label: input.type === 'condo' ? 'Condo size (use gating)' : 'Office size (use gating)',
+      label:
+        input.type === 'mixed'
+          ? 'Whole building size (use gating)'
+          : input.type === 'dorm'
+            ? 'Dormitory size (use gating)'
+            : res
+              ? 'Condo size (use gating)'
+              : 'Office size (use gating)',
       value: `${fmt(t.gfa)} m²`,
       limit: Number.isFinite(a.use.gfaCap) ? `≤ ${fmt(a.use.gfaCap)} m²` : 'no cap (eligible)',
-      clause: input.type === 'condo' ? 'ข้อ ๑๔ (๑๑), ๓๖, ๓๗' : 'ข้อ ๑๔ (๑๓)',
+      clause: res ? 'ข้อ ๑๔ (๑๑), ๓๖(๔), ๓๗' : 'ข้อ ๑๔ (๑๓)',
       status: st(t.gfa <= a.use.gfaCap + 0.5),
     });
+    if (input.type === 'mixed')
+      checks.push({
+        id: 'use-retail',
+        label: 'Shop floor area (use gating)',
+        value: `${fmt(t.retailGross)} m² of shops`,
+        limit: Number.isFinite(a.use.retailCap) ? `≤ ${fmt(a.use.retailCap)} m²` : 'no cap (eligible)',
+        clause: 'ข้อ ๑๔ (๑๒), ๓๖, ๓๗',
+        status: st(t.retailGross <= a.use.retailCap + 0.5),
+      });
   }
 
   // open space
@@ -1399,17 +1727,17 @@ function finish(d: Design, input: SiteInput, a: SiteAnalysis, env: Envelope, p: 
     clause: 'ข้อ ๑๔(๒)',
     status: st(planted + 0.5 >= osr / 2),
   });
-  const landShare = input.type === 'condo' ? 0.3 : 0.1;
+  const landShare = LAND_OPEN_SPACE[input.type];
   checks.push({
     id: 'land',
     label: `Open space ≥ ${landShare * 100}% of land`,
     value: `${fmt((t.openSpace / p.site) * 100, 1)}%`,
     limit: `≥ ${landShare * 100}% (${fmt(landShare * p.site)} m²)`,
-    clause: 'BMA52 / MR33 ข้อ6 (R12)',
+    clause: `BMA52 / MR33 ข้อ6 (R12)${input.type === 'mixed' ? ': shops with housing take the residential share' : ''}`,
     status: st(t.openSpace + 0.5 >= landShare * p.site),
   });
   const largest = d.floors.reduce((m, f) => Math.max(m, f.area), 0);
-  const floorShare = input.type === 'condo' ? 0.3 : 0.1;
+  const floorShare = FLOOR_OPEN_SPACE[input.type];
   checks.push({
     id: 'floor-open',
     label: `Open space ≥ ${floorShare * 100}% of largest floor`,
@@ -1520,16 +1848,34 @@ function finish(d: Design, input: SiteInput, a: SiteAnalysis, env: Envelope, p: 
       status: w >= PARKING_MODULE_WIDTH ? 'pass' : 'warn',
     });
   }
-  if (input.type === 'condo') {
+  const um = unitModel(input.type);
+  if (um && isResidential(input.type)) {
+    const dorm = input.type === 'dorm';
     checks.push({
       id: 'unit',
-      label: 'Unit size',
-      value: `${DESIGN.condo.avgUnit} m² average`,
-      limit: '≥ 20 m²',
-      clause: 'MR55 ข้อ19 (R20)',
-      status: 'pass',
+      label: dorm ? 'Room size' : 'Unit size',
+      value: dorm ? `${um.unit} m² studios` : `${um.unit} m² average`,
+      limit: dorm
+        ? `apartment unit ≥ ${ROOM_MIN.unit} m² (dormitory room ≥ ${ROOM_MIN.dormRoom} m², ≥ ${ROOM_MIN.dormWidth} m wide)`
+        : `≥ ${ROOM_MIN.unit} m²`,
+      clause: dorm ? 'MR55 ข้อ19; BMA27, BMA30 (R20)' : 'MR55 ข้อ19 (R20)',
+      status: st(um.unit >= ROOM_MIN.unit),
     });
   }
+  // R19 floor-to-floor minimums: rooms 2.60 m, offices 3.00 m, shops 3.50 m (the shop floor is the ground floor)
+  const F = FLOOR[input.type];
+  const minTypical = input.type === 'office' ? MIN_STOREY.office : MIN_STOREY.room;
+  const shops = t.retailGross > 0.5;
+  checks.push({
+    id: 'storeys',
+    label: 'Floor-to-floor heights',
+    value: shops ? `shop floor ${fmt(F.ground, 2)} m · ${fmt(F.typical, 2)} m above` : `${fmt(F.typical, 2)} m typical`,
+    limit: shops
+      ? `shops ≥ ${fmt(MIN_STOREY.shop, 2)} m, rooms ≥ ${fmt(MIN_STOREY.room, 2)} m`
+      : `≥ ${fmt(minTypical, 2)} m (${input.type === 'office' ? 'offices' : 'rooms'})`,
+    clause: 'MR55 ข้อ22 (R19)',
+    status: st(F.typical >= minTypical - 1e-9 && (!shops || F.ground >= MIN_STOREY.shop - 1e-9)),
+  });
 
   // flags
   if (input.type !== 'office') {
@@ -1538,11 +1884,24 @@ function finish(d: Design, input: SiteInput, a: SiteAnalysis, env: Envelope, p: 
     checks.push({
       id: 'eia',
       label: eia ? 'EIA required' : near ? 'Close to the EIA threshold' : 'No EIA needed',
-      value: `${t.units} ${input.type === 'hotel' ? 'rooms' : 'units'} · ${fmt(t.usable)} m² usable`,
+      value: `${t.units} ${input.type === 'hotel' || input.type === 'dorm' ? 'rooms' : 'units'} · ${fmt(t.usable)} m² usable${shops ? ' (shops included)' : ''}`,
       limit: `EIA if ≥ ${EIA.units} or ≥ ${fmt(EIA.usableArea)} m²`,
       clause: 'MNRE 2561 items 30–31 (R33)',
       status: eia ? 'warn' : near ? 'warn' : 'info',
     });
+    if (shops) {
+      // 2025 notice: retail, department-store and office + retail buildings ≥ 10,000 m² or ≥ 23 m. A condo over
+      // shops is not named, so this is a flag; it warns once the shops near the 10,000 m² a retail building triggers.
+      const nearRetail = t.retailGross >= 0.9 * EIA_COMMERCIAL.area;
+      checks.push({
+        id: 'eia-retail',
+        label: nearRetail ? 'Shops close to the commercial EIA size' : 'Commercial EIA (2025 notice)',
+        value: `${fmt(t.retailGross)} m² of shops`,
+        limit: `retail buildings ≥ ${fmt(EIA_COMMERCIAL.area)} m² or ≥ ${EIA_COMMERCIAL.height} m (condo over shops not named)`,
+        clause: 'MNRE (ฉบับที่ 2) 2568 (R33)',
+        status: nearRetail ? 'warn' : 'info',
+      });
+    }
   } else if (t.deck >= HIGH_RISE_H || t.grossAll >= EXTRA_LARGE_GFA) {
     checks.push({
       id: 'eia',
@@ -1568,6 +1927,7 @@ function finish(d: Design, input: SiteInput, a: SiteAnalysis, env: Envelope, p: 
     ...d,
     checks,
     site: siteRings(input, d.regime, ground),
+    street: p.street,
     feasible,
     reason: feasible
       ? undefined

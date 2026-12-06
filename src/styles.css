@@ -501,6 +501,7 @@ button.pill.on { border-color: rgba(56, 189, 248, .55); box-shadow: var(--shadow
 .design-tag { margin: 0 0 12px; color: var(--ink-2); font-size: 13px; }
 .designs > .callout { margin: 0 0 12px; }
 .dkpis { display: grid; grid-template-columns: repeat(6, 1fr); gap: 6px; }
+.dkpis.k7 { grid-template-columns: repeat(7, 1fr); }
 .dkpis div { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 8px 10px; display: flex; flex-direction: column; }
 .dkpis b { font-size: 16px; font-variant-numeric: tabular-nums; letter-spacing: -0.01em; }
 .dkpis span { font-size: 11px; color: var(--muted); }
@@ -704,6 +705,7 @@ kbd {
   .rules-btn { width: auto; padding: 0 8px 0 11px; }
   .street-menu .tool { width: auto; padding: 0 8px 0 11px; gap: 4px; }
   .dock { max-width: calc(100% - 120px); }
+  .type-seg button { padding: 0 9px; }
   .cam-hints > span:first-child { display: none; }
   .cam-hints > span:nth-child(2)::before { content: none; }
   .dcard { flex-basis: 170px; }
@@ -717,6 +719,12 @@ kbd {
   .cam-hints { display: none; }
 }
 
+/* ---------- laptops: five building types no longer fit beside the brand and site pills, under the right toolbar */
+@media (min-width: 721px) and (max-width: 1280px) {
+  .hud-left .hud-row { display: grid; grid-template-columns: auto auto; justify-content: start; }
+  .hud-left .hud-row > .type-seg { grid-column: 1 / -1; justify-self: start; }
+}
+
 /* ---------- phones */
 @media (max-width: 720px) {
   :root { --hud-gap: 8px; --dock-bottom: 40px; }
@@ -726,6 +734,8 @@ kbd {
   .brand { padding: 0 10px 0 4px; }
   .brand-text small { display: none; }
   .seg-pill button { padding: 0 10px; height: 28px; }
+  .type-seg { gap: 0; }
+  .type-seg button { padding: 0 7px; font-size: 12px; }
   .hud-right { flex-direction: column; flex-wrap: nowrap; align-items: flex-end; }
   .layers { flex-direction: column; height: auto; border-radius: 19px; }
   .layer { min-width: 30px; padding: 0 6px; }
@@ -770,7 +780,8 @@ kbd {
   .modal-subhead { padding: 0 16px 8px; }
   .modal-body { padding: 12px 16px 16px; }
   .modal-foot { padding: 10px 16px 12px; flex-wrap: wrap; }
-  .dkpis { grid-template-columns: repeat(3, 1fr); }
+  .dkpis, .dkpis.k7 { grid-template-columns: repeat(3, 1fr); }
+  .dkpis.k7 > :last-child { grid-column: 1 / -1; }
 
   /* touch: pinch/rotate replaces the zoom buttons; scale bar would collide with the dock */
   .maplibregl-ctrl-bottom-right .maplibregl-ctrl-group, .maplibregl-ctrl-bottom-left { display: none; }

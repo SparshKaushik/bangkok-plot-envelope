@@ -5,10 +5,16 @@ import { fmt } from './hooks';
 import { REGIMES, regimeTooltip } from './regimes';
 import { RegimeExplainer } from './EnvelopeCard';
 
-const MAIN_LABEL: Record<BuildingType, string> = { condo: 'Residential', hotel: 'Hotel', office: 'Office' };
-const NET_LABEL: Record<BuildingType, string> = { condo: 'Saleable area (NSA)', hotel: 'Room area (net)', office: 'Lettable area (NLA)' };
-const UNIT_LABEL: Record<BuildingType, string> = { condo: 'units', hotel: 'keys', office: '' };
-const UNIT_SHORT: Record<BuildingType, string> = { condo: 'u', hotel: 'keys', office: '' };
+const MAIN_LABEL: Record<BuildingType, string> = { condo: 'Residential', mixed: 'Residential', dorm: 'Room', hotel: 'Hotel', office: 'Office' };
+const NET_LABEL: Record<BuildingType, string> = {
+  condo: 'Saleable area (NSA)',
+  mixed: 'Saleable area (NSA)',
+  dorm: 'Lettable room area (net)',
+  hotel: 'Room area (net)',
+  office: 'Lettable area (NLA)',
+};
+const UNIT_LABEL: Record<BuildingType, string> = { condo: 'units', mixed: 'units', dorm: 'rooms', hotel: 'keys', office: '' };
+const UNIT_SHORT: Record<BuildingType, string> = { condo: 'u', mixed: 'u', dorm: 'rooms', hotel: 'keys', office: '' };
 const STATUS = { pass: '✓', fail: '✕', warn: '!', info: 'i' } as const;
 
 /** Status chip for a design: the building regime it fits (`Mid-rise (B)` / `High-rise (C)`), or that it fails. */
@@ -22,13 +28,14 @@ export function designBadge(d: Design): { text: string; tone: 'B' | 'C' | 'bad';
   };
 }
 
-/** One compact KPI line for the dock: `13,200 m² · 24 fl · 248 u`. */
+/** One compact KPI line for the dock: `13,200 m² · 24 fl · 248 u` (`+ 1,300 m² shops` for a condo over shops). */
 export function designKpiLine(d: Design, type: BuildingType): string {
   const t = d.totals;
   if (!t) return 'No buildable massing';
   const parts = [`${fmt(t.gfa)} m²`, `${t.floors} fl`];
   if (type === 'office') parts.push(`${fmt(t.net)} m² NLA`);
   else parts.push(`${t.units} ${UNIT_SHORT[type]}`);
+  if (t.retailGross > 0.5) parts.push(`${fmt(t.retailGross)} m² shops`);
   return parts.join(' · ');
 }
 
@@ -45,6 +52,7 @@ export function checkScore(checks: Check[]) {
 export function DesignBreakdown({ design: d, type }: { design: Design; type: BuildingType }) {
   const [showFloors, setShowFloors] = useState(false);
   const t = d.totals;
+  const shops = type === 'mixed' || (t?.retailGross ?? 0) > 0.5;
   return (
     <div className="designs">
       <p className="design-tag">{d.tagline}</p>
@@ -52,7 +60,7 @@ export function DesignBreakdown({ design: d, type }: { design: Design; type: Bui
       {t && (
         <>
           {!d.feasible && <div className="callout bad">Fails: {d.reason}</div>}
-          <div className="dkpis">
+          <div className={`dkpis${shops ? ' k7' : ''}`}>
             <div>
               <b>{fmt(t.gfa)}</b>
               <span>GFA m²</span>
@@ -86,6 +94,12 @@ export function DesignBreakdown({ design: d, type }: { design: Design; type: Bui
               </b>
               <span>parking</span>
             </div>
+            {shops && (
+              <div title="Street-front shops on the ground floor">
+                <b>{fmt(t.retailGross)}</b>
+                <span>shops m²</span>
+              </div>
+            )}
           </div>
 
           <RegimeExplainer compact current={d.regime === 'C' ? 'C' : 'B'} />
@@ -109,6 +123,12 @@ export function DesignBreakdown({ design: d, type }: { design: Design; type: Bui
                 <td>Lobby & services</td>
                 <td>{fmt(t.lobbyGross)}</td>
               </tr>
+              {shops && (
+                <tr>
+                  <td>Street-front shops (ground floor)</td>
+                  <td>{fmt(t.retailGross)}</td>
+                </tr>
+              )}
               <tr>
                 <td>Parking ({t.parkingSupplied} bays × 28 m²)</td>
                 <td>{fmt(t.parkingGross)}</td>
@@ -153,7 +173,12 @@ export function DesignBreakdown({ design: d, type }: { design: Design; type: Bui
                       {fmt(f.z0, 1)}–{fmt(f.z1, 1)}
                     </td>
                     <td>
-                      {[f.mainArea > 1 && MAIN_LABEL[type].toLowerCase(), f.parkingArea > 1 && 'parking', f.lobbyArea > 1 && 'lobby']
+                      {[
+                        f.mainArea > 1 && MAIN_LABEL[type].toLowerCase(),
+                        f.retailArea > 1 && 'shops',
+                        f.parkingArea > 1 && 'parking',
+                        f.lobbyArea > 1 && 'lobby',
+                      ]
                         .filter(Boolean)
                         .join(' + ')}
                       {f.part === 'tower' ? ' · tower' : f.part === 'podium' ? ' · podium' : ''}
