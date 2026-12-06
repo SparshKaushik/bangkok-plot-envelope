@@ -1,8 +1,8 @@
-import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, type ComponentType, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { MapView, type MapHandle } from './map/MapView';
 import { buildPlot, type PlotGeom } from './geo/plot';
-import type { LngLat } from './geo/local';
+import type { LngLat, XY } from './geo/local';
 import { EXAMPLE_SITES, SUPPORTED_ZONE, loadZones, lookupPlotZone, onFullZonesReady, type ZoneLookup } from './data/zones';
 import { disposeGroup, outline } from './map/meshes';
 import { RulesCard } from './ui/RulesCard';
@@ -40,7 +40,7 @@ import { Modal, Tabs, DISCLAIMER } from './ui/Modal';
 import { StreetViewBar } from './ui/StreetViewBar';
 import { StreetMenu } from './ui/StreetMenu';
 import { CollisionBanner } from './ui/CollisionBanner';
-import type { CollisionReport } from './map/collision';
+import type { CollisionReport, OnSiteBuilding } from './map/collision';
 import {
   fitPlot,
   flyStreet,
@@ -53,7 +53,7 @@ import {
   type CameraState,
 } from './ui/camera';
 import { fmt, useDismiss } from './ui/hooks';
-import { IconCheck, IconChevron, IconGear, IconMoon, IconPen, IconPin, IconRules, IconShare, IconSun } from './ui/icons';
+import { IconCheck, IconChevron, IconGear, IconMoon, IconPen, IconPin, IconRules, IconSatellite, IconShare, IconSun } from './ui/icons';
 
 const INITIAL = readUrlState();
 const GoogleStreetViewAR = lazy(() => import('./map/GoogleStreetViewAR').then((m) => ({ default: m.GoogleStreetViewAR })));
@@ -75,17 +75,60 @@ const plotReach = (p: PlotGeom) => Math.max(...p.xy.map(([x, y]) => Math.hypot(x
 
 type Pop = 'site' | 'legend' | null;
 type ModalId = 'rules' | 'assume' | 'breakdown' | null;
-export type Theme = 'dark' | 'light';
+/** Basemap theme: dark / light vector maps, or Esri World Imagery with labels (satellite hybrid). */
+export type Theme = 'dark' | 'light' | 'satellite';
 
 const THEME_KEY = 'bkk-theme';
-/** Dark unless the viewer picked light before (storage may be blocked: fall back to dark). */
+const THEMES: { id: Theme; label: string; icon: ComponentType }[] = [
+  { id: 'dark', label: 'Dark map', icon: IconMoon },
+  { id: 'light', label: 'Light map', icon: IconSun },
+  { id: 'satellite', label: 'Satellite hybrid', icon: IconSatellite },
+];
+/** Dark unless the viewer picked another basemap before (storage may be blocked: fall back to dark). */
 function initialTheme(): Theme {
   try {
-    return localStorage.getItem(THEME_KEY) === 'light' ? 'light' : 'dark';
+    const v = localStorage.getItem(THEME_KEY);
+    return v === 'light' || v === 'satellite' ? v : 'dark';
   } catch {
     return 'dark';
   }
 }
+
+/** Highlights for existing buildings that collide with the plot (standing on it, or crowding it). */
+export interface CollisionHighlights {
+  onSiteIds: string[];
+  nearbyIds: string[];
+  hoveredId: string | null;
+}
+/** Where the plot's main road is (local metres): the demolition crane parks on it. */
+export interface DemolitionRoadHint {
+  edge: number;
+  /** Edge midpoint and outward unit normal in the plot's local frame. */
+  mid: XY;
+  normal: XY;
+  midLngLat: LngLat;
+  isRoad: boolean;
+  roadWidth?: number;
+}
+/**
+ * MapHandle with the per-building collision API. Optional until the map side lands, so this compiles
+ * against either version of MapView.
+ */
+type CollisionMapHandle = Omit<MapHandle, 'demolishBuildings' | 'restoreBuildings'> & {
+  setCollisionHighlights?(h: CollisionHighlights): void;
+  demolishBuildings(buildings: OnSiteBuilding[], onComplete?: () => void, roadHint?: DemolitionRoadHint): void;
+  /** Restore these buildings, or every demolished one when `ids` is omitted. */
+  restoreBuildings(ids?: string[]): void;
+};
+/** Demolition spinner fallback in case the map never reports completion (e.g. an animation was superseded). */
+const DEMOLISH_TIMEOUT_MS = 6000;
+const withIds = (s: ReadonlySet<string>, ids: string[]) => new Set([...s, ...ids]);
+const withoutIds = (s: ReadonlySet<string>, ids: string[]) => {
+  if (!ids.some((id) => s.has(id))) return s as Set<string>;
+  const n = new Set(s);
+  ids.forEach((id) => n.delete(id));
+  return n;
+};
 
 export function App() {
   const mapRef = useRef<MapHandle>(null);
@@ -114,13 +157,17 @@ export function App() {
   const [street, setStreet] = useState<{ edge: number; saved: CameraState } | null>(null);
   const [googleSV, setGoogleSV] = useState(false);
   const [collisions, setCollisions] = useState<CollisionReport>({ onSite: [], nearby: [] });
-  const [demolished, setDemolished] = useState(false);
-  const [demolishing, setDemolishing] = useState(false);
+  const [demolishedIds, setDemolishedIds] = useState<Set<string>>(() => new Set());
+  const [demolishingIds, setDemolishingIds] = useState<Set<string>>(() => new Set());
+  const [hoveredBuildingId, setHoveredBuildingId] = useState<string | null>(null);
+  const mapExt = () => mapRef.current as CollisionMapHandle | null;
 
-  // Theme: <html data-theme> drives the CSS variables; the `bkk-theme` event lets the map restyle itself.
+  // Theme: <html data-theme> drives the CSS variables (satellite keeps the dark glass HUD, crisp over aerial
+  // photos); the `bkk-theme` event carries the full basemap choice so the map restyles itself.
   const [theme, setTheme] = useState<Theme>(initialTheme);
   useLayoutEffect(() => {
-    document.documentElement.dataset.theme = theme;
+    document.documentElement.dataset.theme = theme === 'satellite' ? 'dark' : theme;
+    document.documentElement.dataset.basemap = theme;
     window.dispatchEvent(new CustomEvent('bkk-theme', { detail: theme }));
     try {
       localStorage.setItem(THEME_KEY, theme);
@@ -323,6 +370,25 @@ export function App() {
   }, [analysis, siteInput, envelopes, plot, edgeCount]);
   const design = designs[Math.min(selDesign, designs.length - 1)] ?? null;
 
+  // On a plot switch or a freshly drawn plot, open on the feasible design with the most counted GFA (the
+  // previous index may be N/A here, e.g. a tower on a 6 m soi). Stays armed while the plot's roads are still
+  // being detected (they change which designs work), and disarms as soon as the viewer picks a design.
+  const autoSelectBestRef = useRef(false);
+  useEffect(() => {
+    if (!designs.length) return;
+    if (!autoSelectBestRef.current && selDesign < designs.length) return;
+    const best = designs
+      .map((d, i) => ({ d, i }))
+      .filter(({ d }) => d.feasible && d.floors.length > 0)
+      .sort((a, b) => (b.d.totals?.gfa ?? 0) - (a.d.totals?.gfa ?? 0))[0];
+    setSelDesign(best ? best.i : 0);
+    if (!roadsPending && roadPlotKeyRef.current === plotKey) autoSelectBestRef.current = false;
+  }, [designs, selDesign, roadsPending, plotKey]);
+  const selectDesign = useCallback((i: number) => {
+    autoSelectBestRef.current = false;
+    setSelDesign(i);
+  }, []);
+
   // Where each edge's label sits (5 m outside the edge midpoint, clear of the massing).
   const edgeAnchors: LngLat[] = useMemo(
     () =>
@@ -369,18 +435,18 @@ export function App() {
     if (report) setCollisions(report);
   }, [plot, ready, tilesTick, drawing]);
 
+  // Per-building demolition. `demolishedIds` outlives plot edits: after dragging a corner over more buildings the
+  // earlier ones stay demolished and only the newly covered ones show as standing collisions.
+  const demoOwner = useRef(new Map<string, number>()); // building id → demolish call whose spinner it shows
+  const demoSeq = useRef(0);
   const resetDemolition = useCallback(() => {
-    mapRef.current?.restoreBuildings();
-    setDemolished(false);
-    setDemolishing(false);
+    mapExt()?.restoreBuildings();
+    demoOwner.current.clear();
+    setDemolishedIds(new Set());
+    setDemolishingIds(new Set());
+    setHoveredBuildingId(null);
   }, []);
-
-  const handleDemolish = useCallback(() => {
-    if (!collisions.onSite.length || demolishing) return;
-    setDemolishing(true);
-    setDemolished(true);
-    mapRef.current?.demolishBuildings(collisions.onSite, () => setDemolishing(false));
-  }, [collisions.onSite, demolishing]);
+  const standingOnSite = useMemo(() => collisions.onSite.filter((b) => !demolishedIds.has(b.id)), [collisions.onSite, demolishedIds]);
 
   // 3D scene: plot outline + envelopes + selected design.
   useEffect(() => {
@@ -425,8 +491,9 @@ export function App() {
   }, []);
 
   const loadPlot = useCallback(
-    (r: LngLat[]) => {
+    (r: LngLat[], keepDesign = false) => {
       designsNow.current = true;
+      if (!keepDesign) autoSelectBestRef.current = true;
       mapRef.current?.setPlot(r);
       fitView(r);
     },
@@ -435,7 +502,7 @@ export function App() {
 
   // Restore a shared link once the map is ready.
   useEffect(() => {
-    if (ready && INITIAL.p) loadPlot(INITIAL.p);
+    if (ready && INITIAL.p) loadPlot(INITIAL.p, INITIAL.d != null);
   }, [ready, loadPlot]);
 
   // Keep the URL in sync (debounced).
@@ -472,6 +539,7 @@ export function App() {
     closeAll();
     resetDemolition();
     setOverrides({});
+    autoSelectBestRef.current = true;
     if (s.plot) loadPlot(s.plot);
     else {
       mapRef.current?.clearPlot();
@@ -489,6 +557,64 @@ export function App() {
     });
     return out;
   }, [rows]);
+
+  // The road the scene faces (widest public road first): the demolition crane works from there.
+  const roadHint: DemolitionRoadHint | null = useMemo(() => {
+    const i = svEdges[0];
+    if (!plot || i == null || !plot.edges[i]) return null;
+    const e = plot.edges[i];
+    const mid: XY = [(e.a[0] + e.b[0]) / 2, (e.a[1] + e.b[1]) / 2];
+    const spec = rows[i]?.spec;
+    return { edge: i, mid, normal: e.normal, midLngLat: plot.frame.toLngLat(mid), isRoad: spec?.kind === 'road', roadWidth: spec?.roadWidth };
+  }, [plot, svEdges, rows]);
+
+  const handleDemolish = useCallback(
+    (ids: string[]) => {
+      const targets = collisions.onSite.filter((b) => ids.includes(b.id) && !demolishedIds.has(b.id));
+      if (!targets.length) return;
+      const tIds = targets.map((b) => b.id);
+      const tok = ++demoSeq.current;
+      tIds.forEach((id) => demoOwner.current.set(id, tok));
+      setDemolishedIds((s) => withIds(s, tIds));
+      setDemolishingIds((s) => withIds(s, tIds));
+      let timer = 0;
+      const finish = () => {
+        clearTimeout(timer);
+        const mine = tIds.filter((id) => demoOwner.current.get(id) === tok);
+        mine.forEach((id) => demoOwner.current.delete(id));
+        if (mine.length) setDemolishingIds((s) => withoutIds(s, mine));
+      };
+      timer = window.setTimeout(finish, DEMOLISH_TIMEOUT_MS);
+      mapExt()?.demolishBuildings(targets, finish, roadHint ?? undefined);
+    },
+    [collisions.onSite, demolishedIds, roadHint],
+  );
+
+  const handleRestore = useCallback(
+    (ids?: string[]) => {
+      if (!ids) return resetDemolition();
+      mapExt()?.restoreBuildings(ids);
+      ids.forEach((id) => demoOwner.current.delete(id));
+      setDemolishedIds((s) => withoutIds(s, ids));
+      setDemolishingIds((s) => withoutIds(s, ids));
+    },
+    [resetDemolition],
+  );
+
+  const showCollisionCard = !!plot && !street && !googleSV && (collisions.onSite.length > 0 || collisions.nearby.length > 0);
+  // Map highlights: standing on-site buildings, close neighbours, and the one hovered in the card.
+  const nearbyIds = useMemo(() => collisions.nearby.map((b) => b.id), [collisions.nearby]);
+  const highlightKey = `${standingOnSite.map((b) => b.id).join(',')}|${nearbyIds.join(',')}|${showCollisionCard ? (hoveredBuildingId ?? '') : ''}`;
+  useEffect(() => {
+    if (!ready) return;
+    mapExt()?.setCollisionHighlights?.({
+      onSiteIds: standingOnSite.map((b) => b.id),
+      nearbyIds,
+      hoveredId: showCollisionCard ? hoveredBuildingId : null,
+    });
+    // Keyed on the id lists (not array identity) so tile refreshes that find the same buildings don't re-send.
+  }, [ready, highlightKey]);
+
   const enterStreet = (edge = svEdges[0]) => {
     const map = mapRef.current?.getMap();
     if (!map || !plot || edge == null) return;
@@ -526,6 +652,7 @@ export function App() {
 
   const startDrawing = () => {
     closeAll();
+    autoSelectBestRef.current = true; // the new plot opens on its best design
     setGoogleSV(false);
     if (street) exitStreet();
     mapRef.current?.startDrawing();
@@ -638,10 +765,12 @@ export function App() {
   ) : null;
 
   return (
-    <div className={`app${phone ? ' phone' : ''}${drawing ? ' is-drawing' : ''}${street ? ' is-street' : ''}`}>
+    <div
+      className={`app${phone ? ' phone' : ''}${drawing ? ' is-drawing' : ''}${street ? ' is-street' : ''}${showCollisionCard && !drawing ? ' has-collisions' : ''}`}
+    >
       <MapView
         ref={mapRef}
-        theme={theme}
+        theme={theme === 'light' ? 'light' : 'dark'}
         initialCenter={EXAMPLE_SITES[0].center}
         initialZoom={16.3}
         onPlotChange={onPlotChange}
@@ -837,14 +966,21 @@ export function App() {
               <span className="tool-label">{copied ? 'Copied' : 'Share'}</span>
             </button>
 
-            <button
-              className="pill tool icon-only theme-btn"
-              aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
-              title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
-              onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-            >
-              {theme === 'dark' ? <IconSun /> : <IconMoon />}
-            </button>
+            <div className="pill seg-pill theme-seg" role="radiogroup" aria-label="Basemap">
+              {THEMES.map(({ id, label, icon: Icon }) => (
+                <button
+                  key={id}
+                  role="radio"
+                  aria-checked={theme === id}
+                  aria-label={label}
+                  title={label}
+                  className={`ts-${id}${theme === id ? ' on' : ''}`}
+                  onClick={() => setTheme(id)}
+                >
+                  <Icon />
+                </button>
+              ))}
+            </div>
 
             {pop === 'legend' && (
               <div ref={legendRef} className="float-card glass legend-pop" role="dialog" aria-label="Map legend">
@@ -892,7 +1028,7 @@ export function App() {
                 designs={designs}
                 type={type}
                 selected={Math.min(selDesign, designs.length - 1)}
-                onSelect={setSelDesign}
+                onSelect={selectDesign}
                 onBreakdown={() => {
                   setPop(null);
                   setModal('breakdown');
@@ -912,15 +1048,16 @@ export function App() {
             </div>
           )}
 
-          {plot && !street && !googleSV && (collisions.onSite.length > 0 || collisions.nearby.length > 0) && (
+          {showCollisionCard && (
             <CollisionBanner
-              onSiteCount={collisions.onSite.length}
-              onSiteNames={collisions.onSite.map((b) => b.name).filter((n): n is string => !!n)}
-              nearbyCount={collisions.nearby.length}
-              demolished={demolished}
-              animating={demolishing}
+              onSite={collisions.onSite}
+              nearby={collisions.nearby}
+              demolishedIds={demolishedIds}
+              demolishingIds={demolishingIds}
+              hoveredId={hoveredBuildingId}
               onDemolish={handleDemolish}
-              onRestore={resetDemolition}
+              onRestore={handleRestore}
+              onHoverBuilding={setHoveredBuildingId}
             />
           )}
 
@@ -1013,7 +1150,7 @@ export function App() {
           head={
             <Tabs<Design['id']>
               value={design.id}
-              onChange={(id) => setSelDesign(designs.findIndex((d) => d.id === id))}
+              onChange={(id) => selectDesign(designs.findIndex((d) => d.id === id))}
               items={designs.map((d) => ({
                 id: d.id,
                 label: (
@@ -1037,7 +1174,7 @@ export function App() {
             roadWidths={roadWidths}
             designs={designs}
             selectedDesign={Math.min(selDesign, Math.max(0, designs.length - 1))}
-            onSelectDesign={setSelDesign}
+            onSelectDesign={selectDesign}
             type={type}
             envelopes={envelopes}
             showEnvelopes={show}

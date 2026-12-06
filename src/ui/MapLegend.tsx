@@ -30,10 +30,25 @@ const SW = {
     neighbour: '#64748b',
     water: '#0284c7',
   },
+  // Over aerial photos: translucent frosted context buildings so the imagery reads through.
+  satellite: {
+    mapped: { background: 'rgba(226,232,240,.38)', borderColor: 'rgba(241,245,249,.75)' },
+    est: { background: 'rgba(226,232,240,.18)', borderColor: 'rgba(241,245,249,.55)' },
+    envB: { background: 'rgba(16,185,129,.5)', borderColor: '#34d399' },
+    envC: { background: 'rgba(139,92,246,.45)', borderColor: '#a78bfa' },
+    osr: { background: '#1d3a2b', borderColor: '#2f6a45' },
+    fire: { background: '#2b313c', borderColor: '#64748b' },
+    plot: '#38bdf8',
+    road: '#fb923c',
+    neighbour: '#e2e8f0',
+    water: '#38bdf8',
+  },
 } as const;
 
+export type LegendTheme = keyof typeof SW;
+
 interface Props {
-  theme?: 'dark' | 'light';
+  theme?: LegendTheme;
   hasPlot: boolean;
   envelopes: { B: Envelope; C: Envelope } | null;
   show: { B: boolean; C: boolean };
@@ -92,7 +107,10 @@ export function MapLegend({ theme = 'dark', hasPlot, envelopes, show, massing, t
         <li className="touch-only">Pinch: zoom · twist: rotate</li>
       </ul>
       <p className="legend-foot">
-        Hover a building for its height source. Basemap © OpenFreeMap / OpenStreetMap; buildings © Overture Maps.
+        Hover a building for its height source.{' '}
+        {theme === 'satellite'
+          ? 'Imagery © Esri / Maxar; labels © OpenStreetMap; buildings © Overture Maps.'
+          : 'Basemap © OpenFreeMap / OpenStreetMap; buildings © Overture Maps.'}
       </p>
     </div>
   );
