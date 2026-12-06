@@ -1,10 +1,12 @@
 // Hostile inputs: the engine must never throw, never return NaN, and must say why when nothing fits.
-import { describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import type { Group, InstancedMesh, Mesh } from 'three';
 import { analyseSite } from './analysis';
 import { buildEnvelope } from './envelope';
 import { MAX_TOWER_FLOORS, MAX_TOWERS_PHASE, PHASE_PODIUM, generateDesigns } from './designs';
 import { DEFAULT_TOGGLES, type BuildingType, type EdgeSpec, type SiteInput } from './types';
 import { signedArea, type XY } from '../geo/local';
+import { designObject } from '../map/designMesh';
 
 const road = (W: number): EdgeSpec => ({ kind: 'road', roadWidth: W, isPublic: true, roadName: 'Rd', roadKey: 'r' + W });
 const priv: EdgeSpec = { kind: 'private' };
@@ -200,4 +202,56 @@ describe('giant plots', () => {
           } else expect(t.deck).toBeLessThan(23);
         }
       });
+
+  describe('3D massing budget', () => {
+    // designMesh paints its facades on canvases; Node has none, so hand it an inert 2D context
+    let stubbed = false;
+    beforeAll(() => {
+      if (typeof document !== 'undefined') return;
+      const ctx = new Proxy(
+        {},
+        {
+          get: (_t, k) =>
+            k === 'createLinearGradient' || k === 'createRadialGradient'
+              ? () => ({ addColorStop() {} })
+              : k === 'measureText'
+                ? () => ({ width: 10 })
+                : () => {},
+          set: () => true,
+        },
+      );
+      (globalThis as { document?: unknown }).document = { createElement: () => ({ width: 0, height: 0, getContext: () => ctx, style: {} }) };
+      stubbed = true;
+    });
+    afterAll(() => {
+      if (stubbed) delete (globalThis as { document?: unknown }).document;
+    });
+    for (const [label, plot, edges, st] of cases.filter(([l]) => /25 ha|star/.test(l)))
+      for (const type of TYPES)
+        it(`${label}, ${type}: massing mesh under 120 ms and 80k vertices`, () => {
+          for (const d of run(plot, edges, type, st).designs) {
+            if (!d.floors.length) continue;
+            // best of 3, as above
+            let ms = Infinity;
+            let g!: Group;
+            for (let i = 0; i < 3 && ms >= 120; i++) {
+              const t0 = performance.now();
+              g = designObject(d, type, plot);
+              ms = Math.min(ms, performance.now() - t0);
+            }
+            expect(ms, d.name).toBeLessThan(120);
+            // merged building geometry; trees and shrubs are instanced (one shared mesh each), counted apart
+            let merged = 0;
+            let planted = 0;
+            g.traverse((o) => {
+              const pos = (o as Mesh).geometry?.getAttribute('position');
+              if (!pos) return;
+              if ((o as InstancedMesh).isInstancedMesh) planted += (o as InstancedMesh).count * pos.count;
+              else merged += pos.count;
+            });
+            expect(merged, `${d.name} vertices`).toBeLessThan(80_000);
+            expect(planted, `${d.name} planting instance-vertices`).toBeLessThan(100_000);
+          }
+        });
+  });
 });
