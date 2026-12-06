@@ -104,7 +104,9 @@ interface TilesManifest {
 // `npm run extract-buildings` and is not in git, so a glob (empty when the file is missing) keeps
 // fresh clones, tests and CI building; they fall back to streaming the Overture archive.
 const bundledManifest = Object.values(
-  import.meta.glob<TilesManifest>('../../public/tiles/buildings.json', { eager: true, import: 'default' }),
+  typeof import.meta.glob === 'function'
+    ? import.meta.glob<TilesManifest>('../../public/tiles/buildings.json', { eager: true, import: 'default' })
+    : {},
 )[0] as TilesManifest | undefined;
 
 /** Decompressed z14 tiles, most recently used last, so panning back never refetches or re-inflates a tile. */

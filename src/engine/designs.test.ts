@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'bun:test';
 import { analyseSite, requiredParking } from './analysis';
 import { buildEnvelope, openPaths, pathsArea, ringsToPaths } from './envelope';
 import { DESIGN, FLOOR } from './constants';

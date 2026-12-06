@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from 'bun:test';
 import * as THREE from 'three';
 import type { Map as MLMap } from 'maplibre-gl';
 import {
@@ -486,16 +486,28 @@ describe('createDemolitionController', () => {
       q.forEach((f) => f(now));
     }
   };
+  let origRAF: typeof globalThis.requestAnimationFrame | undefined;
+  let origCAF: typeof globalThis.cancelAnimationFrame | undefined;
+  let nowSpy: ReturnType<typeof spyOn> | null = null;
+  let randSpy: ReturnType<typeof spyOn> | null = null;
   beforeEach(() => {
     now = 1000;
     queue = [];
-    vi.spyOn(performance, 'now').mockImplementation(() => now);
-    vi.stubGlobal('requestAnimationFrame', (f: FrameRequestCallback) => (queue.push(f), queue.length));
-    vi.stubGlobal('cancelAnimationFrame', () => {});
+    origRAF = globalThis.requestAnimationFrame;
+    origCAF = globalThis.cancelAnimationFrame;
+    nowSpy = spyOn(performance, 'now').mockImplementation(() => now);
+    globalThis.requestAnimationFrame = ((f: FrameRequestCallback) => (queue.push(f), queue.length)) as typeof requestAnimationFrame;
+    globalThis.cancelAnimationFrame = (() => {}) as typeof cancelAnimationFrame;
   });
   afterEach(() => {
-    vi.restoreAllMocks();
-    vi.unstubAllGlobals();
+    nowSpy?.mockRestore();
+    nowSpy = null;
+    randSpy?.mockRestore();
+    randSpy = null;
+    if (origRAF === undefined) delete (globalThis as Record<string, unknown>).requestAnimationFrame;
+    else globalThis.requestAnimationFrame = origRAF;
+    if (origCAF === undefined) delete (globalThis as Record<string, unknown>).cancelAnimationFrame;
+    else globalThis.cancelAnimationFrame = origCAF;
   });
 
   const fakeThree = () => {
@@ -513,7 +525,7 @@ describe('createDemolitionController', () => {
     const { layer, root } = fakeThree();
     const ctl = createDemolitionController(layer);
     ctl.forceVariant(v as DemolitionVariant);
-    const done = vi.fn();
+    const done = mock();
     ctl.play([onSite('a', rect(0, 0, 20, 14))], 'satellite', done, { origin: [-40, -12], dir: [1, 0] });
     expect(root.children).toHaveLength(1);
     expect(meshCount(root, `demolition-${v}`)).toBeTruthy();
@@ -535,8 +547,8 @@ describe('createDemolitionController', () => {
     const { layer, root } = fakeThree();
     const ctl = createDemolitionController(layer);
     ctl.forceVariant('implosion');
-    const first = vi.fn();
-    const second = vi.fn();
+    const first = mock();
+    const second = mock();
     ctl.play([onSite('a', rect(0, 0, 10, 10), 30), onSite('b', rect(20, 0, 30, 10), 10)], 'dark', first);
     step(300);
     ctl.play([onSite('c', rect(40, 0, 50, 10))], 'dark', second);
@@ -557,14 +569,14 @@ describe('createDemolitionController', () => {
   it('cancels only the given ids, or everything without completing', () => {
     const { layer, root } = fakeThree();
     const ctl = createDemolitionController(layer);
-    const done = vi.fn();
+    const done = mock();
     ctl.play([onSite('a', rect(0, 0, 10, 10)), onSite('b', rect(20, 0, 30, 10))], 'light', done);
     ctl.cancel(['a']);
     expect(ctl.activeIds()).toEqual(['b']);
     expect(root.children).toHaveLength(1);
     step(3500);
     expect(done).toHaveBeenCalledTimes(1); // 'b' finished
-    const later = vi.fn();
+    const later = mock();
     ctl.play([onSite('c', rect(0, 0, 10, 10))], 'light', later);
     ctl.cancel();
     step(3500);
@@ -617,7 +629,7 @@ describe('createDemolitionController', () => {
   it('demolishes 250 buildings as a dozen heroes plus one merged implosion: few draw calls, done within 4 s, nothing left', () => {
     const { layer, root } = fakeThree();
     const ctl = createDemolitionController(layer);
-    const done = vi.fn();
+    const done = mock();
     const buildings = grid(250);
     const t0 = Date.now();
     ctl.play(buildings, 'satellite', done);
@@ -707,7 +719,7 @@ describe('createDemolitionController', () => {
     const { layer, root } = fakeThree();
     const ctl = createDemolitionController(layer);
     ctl.forceVariant('implosion');
-    const done = vi.fn();
+    const done = mock();
     ctl.play(grid(100), 'light', done);
     expect(root.children).toHaveLength(1); // every implosion, heroes included, in the merged group
     const body = root.getObjectByName('demolition-bulk-body') as THREE.Mesh;
@@ -730,7 +742,7 @@ describe('createDemolitionController', () => {
     expect(root.children).toHaveLength(0);
 
     // Cancelling every id of the group, or everything, disposes it without completing.
-    const later = vi.fn();
+    const later = mock();
     const ids = grid(30, 'z').map((b) => b.id);
     ctl.play(grid(30, 'z'), 'light', later);
     const disposal = trackDisposal(root);
@@ -783,7 +795,7 @@ describe('createDemolitionController', () => {
   it('picks the variation from Math.random per building', () => {
     const { layer, root } = fakeThree();
     const ctl = createDemolitionController(layer);
-    const roll = vi.spyOn(Math, 'random');
+    const roll = (randSpy = spyOn(Math, 'random'));
     for (const [r, name] of [
       [0.1, 'demolition-implosion'],
       [0.5, 'demolition-crane'],

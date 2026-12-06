@@ -1,32 +1,27 @@
+import * as React from 'react';
 import { createElement, isValidElement, type ReactElement, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it, vi } from 'vitest';
-import {
-  CollisionBanner,
-  clearanceText,
-  NEARBY_ROWS,
-  ON_SITE_ROWS,
-  type CardNearby,
-  type CardOnSite,
-  type CollisionBannerProps,
-} from './CollisionBanner';
+import { describe, expect, it, mock } from 'bun:test';
 
 // No DOM in these tests: to click "Show all" and see the card re-render, `mounted()` keeps the card's useState
 // values from one static render to the next, like a mounted component (off by default: plain React).
-const hooks = vi.hoisted(() => ({ on: false, slots: [] as unknown[], i: 0 }));
-vi.mock('react', async (importOriginal) => {
-  const React = await importOriginal<typeof import('react')>();
-  const useState = (init: unknown) => {
-    if (!hooks.on) return React.useState(init);
+const hooks = { on: false, slots: [] as unknown[], i: 0 };
+const realUseState = React.useState;
+mock.module('react', () => ({
+  ...React,
+  useState: (init: unknown) => {
+    if (!hooks.on) return realUseState(init);
     const k = hooks.i++;
     if (!(k in hooks.slots)) hooks.slots[k] = typeof init === 'function' ? (init as () => unknown)() : init;
     const set = (v: unknown) => {
       hooks.slots[k] = typeof v === 'function' ? (v as (prev: unknown) => unknown)(hooks.slots[k]) : v;
     };
     return [hooks.slots[k], set];
-  };
-  return { ...React, useState };
-});
+  },
+}));
+
+const { CollisionBanner, clearanceText, NEARBY_ROWS, ON_SITE_ROWS } = await import('./CollisionBanner');
+import type { CardNearby, CardOnSite, CollisionBannerProps } from './CollisionBanner';
 
 const bldg = (id: string, name?: string, height = 12, overlapArea = 145): CardOnSite => ({ id, name, height, overlapArea });
 const near = (id: string, clearanceM: number, encroaches = false, name?: string): CardNearby => ({ id, name, height: 9, clearanceM, encroaches });
@@ -37,9 +32,9 @@ const base = (): CollisionBannerProps => ({
   demolishedIds: new Set(),
   demolishingIds: new Set(),
   hoveredId: null,
-  onDemolish: vi.fn(),
-  onRestore: vi.fn(),
-  onHoverBuilding: vi.fn(),
+  onDemolish: mock(),
+  onRestore: mock(),
+  onHoverBuilding: mock(),
 });
 const html = (p: Partial<CollisionBannerProps>) => renderToStaticMarkup(createElement(CollisionBanner, { ...base(), ...p }));
 
@@ -193,7 +188,7 @@ describe('CollisionBanner', () => {
     expect(h).not.toContain('Building #26');
     button(tree(p), 'Demolish all').props.onClick();
     expect(p.onDemolish).toHaveBeenCalledWith(onSite.map((b) => b.id));
-    expect((p.onDemolish as ReturnType<typeof vi.fn>).mock.calls[0][0]).toHaveLength(120);
+    expect((p.onDemolish as ReturnType<typeof mock>).mock.calls[0][0]).toHaveLength(120);
   });
 
   it('shows every row on "Show all", and the first 25 again on "Show fewer"', () => {

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'bun:test';
 import { matchEdge, sanitiseBmaWidth, type RoadLine } from './roads';
 import { ringToLineDistance, ringToPointDistance } from './geom';
 import type { XY } from '../geo/local';

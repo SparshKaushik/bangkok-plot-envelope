@@ -1,5 +1,5 @@
 // Hostile inputs: the engine must never throw, never return NaN, and must say why when nothing fits.
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'bun:test';
 import type { Group, InstancedMesh, Mesh } from 'three';
 import { analyseSite } from './analysis';
 import { buildEnvelope } from './envelope';

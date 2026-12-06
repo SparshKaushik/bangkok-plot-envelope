@@ -4,15 +4,16 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "tsc --noEmit && vite build",
-    "preview": "vite preview",
-    "test": "vitest run",
-    "typecheck": "tsc --noEmit",
-    "bake": "node scripts/bake-zones.mjs",
-    "format": "prettier --write \"src/**/*.{ts,tsx}\"",
-    "extract-buildings": "node scripts/extract-buildings.mjs",
-    "deploy": "npm run build && npx -y wrangler@4.166.0 pages deploy dist --project-name bangkok-plot-envelope --branch main"
+    "dev": "bun --bun vite",
+    "build": "bun --bun tsc --noEmit && bun --bun vite build",
+    "preview": "bun --bun vite preview",
+    "test": "bun test",
+    "typecheck": "bun --bun tsc --noEmit",
+    "lint": "bun --bun tsc --noEmit && bunx prettier --check \"src/**/*.{ts,tsx}\"",
+    "format": "bunx prettier --write \"src/**/*.{ts,tsx}\"",
+    "bake": "bun scripts/bake-zones.mjs",
+    "extract-buildings": "bun scripts/extract-buildings.mjs",
+    "deploy": "bun run build && bunx wrangler@4.166.0 pages deploy dist --project-name bangkok-plot-envelope --branch main"
   },
   "dependencies": {
     "clipper2-ts": "3.0.0",
@@ -26,13 +27,13 @@
     "three": "0.187.0"
   },
   "devDependencies": {
+    "@types/bun": "^1.4.5",
     "@types/react": "19.3.1",
     "@types/react-dom": "19.3.0",
     "@types/three": "0.187.0",
     "@vitejs/plugin-react": "6.3.0",
     "prettier": "3.6.2",
     "typescript": "6.0.3",
-    "vite": "8.3.8",
-    "vitest": "5.1.1"
+    "vite": "8.3.8"
   }
 }

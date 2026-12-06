@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'bun:test';
 import { analyseSite } from './analysis';
 import { buildEnvelope, envelopePlate, heightAt, pathsArea, setbackFootprint } from './envelope';
 import { DEFAULT_TOGGLES, type EdgeSpec, type SiteInput } from './types';

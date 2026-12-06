@@ -19,15 +19,16 @@ Scope: zone **ย.7** (medium-density residential) of the **2013 Bangkok Compreh
 ## Run it
 
 ```sh
-npm ci
-npm run dev        # http://localhost:5173
-npm test           # engine unit tests (vitest)
-npm run build      # type-check + production build into dist/
+bun install        # install dependencies from bun.lock
+bun run dev        # http://localhost:5173
+bun test           # unit tests (bun:test)
+bun run lint       # type-check + Prettier check
+bun run build      # type-check + production build into dist/
 ```
 
-Needs Node 20.19+ or 22.12+ (Vite 8). The site is static: `dist/` can be served by any static host.
+Needs Bun 1.2+ (tested on Bun 1.4). The site is static: `dist/` can be served by any static host.
 
-Deploy (Cloudflare Pages): `npm run extract-buildings` once (needs the `pmtiles` CLI), then `npm run deploy` with `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` set.
+Deploy (Cloudflare Pages): `bun run extract-buildings` once (needs the `pmtiles` CLI), then `bun run deploy` with `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` set.
 
 ## How it works
 
