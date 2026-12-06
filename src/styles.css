@@ -692,6 +692,7 @@ kbd {
 /* Desktop: the dock re-centres in the space right of the card so the two never touch. */
 @media (min-width: 1101px) {
   .app.has-collisions .dock, .app.has-collisions .dock-mini { left: calc(50% + 100px); max-width: min(980px, calc(100% - 400px)); }
+  :root[data-basemap='satellite'] { --dock-bottom: 72px; }
 }
 @keyframes cb-in { from { opacity: 0; transform: translateY(6px); } }
 @keyframes cc-in-centred { from { opacity: 0; transform: translate(-50%, 6px); } }

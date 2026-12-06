@@ -344,8 +344,8 @@ export function App() {
   const design = designs[Math.min(selDesign, designs.length - 1)] ?? null;
 
   // On a plot switch or a freshly drawn plot, open on the feasible design with the most counted GFA (the
-  // previous index may be N/A here, e.g. a tower on a 6 m soi). Stays armed while the plot's roads are still
-  // being detected (they change which designs work), and disarms as soon as the viewer picks a design.
+  // previous index may be N/A here, e.g. a tower on a 6 m soi). Stays armed while roads/tiles finish
+  // loading after flyTo, and disarms as soon as the viewer explicitly picks a design.
   const autoSelectBestRef = useRef(false);
   useEffect(() => {
     if (!designs.length) return;
@@ -355,8 +355,7 @@ export function App() {
       .filter(({ d }) => d.feasible && d.floors.length > 0)
       .sort((a, b) => (b.d.totals?.gfa ?? 0) - (a.d.totals?.gfa ?? 0))[0];
     setSelDesign(best ? best.i : 0);
-    if (!roadsPending && roadPlotKeyRef.current === plotKey) autoSelectBestRef.current = false;
-  }, [designs, selDesign, roadsPending, plotKey]);
+  }, [designs, selDesign]);
   const selectDesign = useCallback((i: number) => {
     autoSelectBestRef.current = false;
     setSelDesign(i);
