@@ -2,7 +2,7 @@ import { Suspense, lazy, useCallback, type ComponentType, useEffect, useLayoutEf
 import * as THREE from 'three';
 import { MapView, type MapHandle } from './map/MapView';
 import { buildPlot, type PlotGeom } from './geo/plot';
-import type { LngLat, XY } from './geo/local';
+import type { LngLat } from './geo/local';
 import { EXAMPLE_SITES, SUPPORTED_ZONE, loadZones, lookupPlotZone, onFullZonesReady, type ZoneLookup } from './data/zones';
 import { disposeGroup, outline } from './map/meshes';
 import { RulesCard } from './ui/RulesCard';
@@ -40,7 +40,7 @@ import { Modal, Tabs, DISCLAIMER } from './ui/Modal';
 import { StreetViewBar } from './ui/StreetViewBar';
 import { StreetMenu } from './ui/StreetMenu';
 import { CollisionBanner } from './ui/CollisionBanner';
-import type { CollisionReport, OnSiteBuilding } from './map/collision';
+import type { CollisionReport } from './map/collision';
 import {
   fitPlot,
   flyStreet,
@@ -94,33 +94,7 @@ function initialTheme(): Theme {
   }
 }
 
-/** Highlights for existing buildings that collide with the plot (standing on it, or crowding it). */
-export interface CollisionHighlights {
-  onSiteIds: string[];
-  nearbyIds: string[];
-  hoveredId: string | null;
-}
-/** Where the plot's main road is (local metres): the demolition crane parks on it. */
-export interface DemolitionRoadHint {
-  edge: number;
-  /** Edge midpoint and outward unit normal in the plot's local frame. */
-  mid: XY;
-  normal: XY;
-  midLngLat: LngLat;
-  isRoad: boolean;
-  roadWidth?: number;
-}
-/**
- * MapHandle with the per-building collision API. Optional until the map side lands, so this compiles
- * against either version of MapView.
- */
-type CollisionMapHandle = Omit<MapHandle, 'demolishBuildings' | 'restoreBuildings'> & {
-  setCollisionHighlights?(h: CollisionHighlights): void;
-  demolishBuildings(buildings: OnSiteBuilding[], onComplete?: () => void, roadHint?: DemolitionRoadHint): void;
-  /** Restore these buildings, or every demolished one when `ids` is omitted. */
-  restoreBuildings(ids?: string[]): void;
-};
-/** Demolition spinner fallback in case the map never reports completion (e.g. an animation was superseded). */
+/** Demolition spinner fallback in case the map never reports completion. */
 const DEMOLISH_TIMEOUT_MS = 6000;
 const withIds = (s: ReadonlySet<string>, ids: string[]) => new Set([...s, ...ids]);
 const withoutIds = (s: ReadonlySet<string>, ids: string[]) => {
@@ -160,7 +134,6 @@ export function App() {
   const [demolishedIds, setDemolishedIds] = useState<Set<string>>(() => new Set());
   const [demolishingIds, setDemolishingIds] = useState<Set<string>>(() => new Set());
   const [hoveredBuildingId, setHoveredBuildingId] = useState<string | null>(null);
-  const mapExt = () => mapRef.current as CollisionMapHandle | null;
 
   // Theme: <html data-theme> drives the CSS variables (satellite keeps the dark glass HUD, crisp over aerial
   // photos); the `bkk-theme` event carries the full basemap choice so the map restyles itself.
@@ -440,7 +413,7 @@ export function App() {
   const demoOwner = useRef(new Map<string, number>()); // building id → demolish call whose spinner it shows
   const demoSeq = useRef(0);
   const resetDemolition = useCallback(() => {
-    mapExt()?.restoreBuildings();
+    mapRef.current?.restoreBuildings();
     demoOwner.current.clear();
     setDemolishedIds(new Set());
     setDemolishingIds(new Set());
@@ -558,16 +531,6 @@ export function App() {
     return out;
   }, [rows]);
 
-  // The road the scene faces (widest public road first): the demolition crane works from there.
-  const roadHint: DemolitionRoadHint | null = useMemo(() => {
-    const i = svEdges[0];
-    if (!plot || i == null || !plot.edges[i]) return null;
-    const e = plot.edges[i];
-    const mid: XY = [(e.a[0] + e.b[0]) / 2, (e.a[1] + e.b[1]) / 2];
-    const spec = rows[i]?.spec;
-    return { edge: i, mid, normal: e.normal, midLngLat: plot.frame.toLngLat(mid), isRoad: spec?.kind === 'road', roadWidth: spec?.roadWidth };
-  }, [plot, svEdges, rows]);
-
   const handleDemolish = useCallback(
     (ids: string[]) => {
       const targets = collisions.onSite.filter((b) => ids.includes(b.id) && !demolishedIds.has(b.id));
@@ -584,16 +547,16 @@ export function App() {
         mine.forEach((id) => demoOwner.current.delete(id));
         if (mine.length) setDemolishingIds((s) => withoutIds(s, mine));
       };
-      timer = window.setTimeout(finish, DEMOLISH_TIMEOUT_MS);
-      mapExt()?.demolishBuildings(targets, finish, roadHint ?? undefined);
+      timer = window.setTimeout(finish, Math.max(DEMOLISH_TIMEOUT_MS, targets.length * 250 + 4000));
+      mapRef.current?.demolishBuildings(targets, finish);
     },
-    [collisions.onSite, demolishedIds, roadHint],
+    [collisions.onSite, demolishedIds],
   );
 
   const handleRestore = useCallback(
     (ids?: string[]) => {
       if (!ids) return resetDemolition();
-      mapExt()?.restoreBuildings(ids);
+      mapRef.current?.restoreBuildings(ids);
       ids.forEach((id) => demoOwner.current.delete(id));
       setDemolishedIds((s) => withoutIds(s, ids));
       setDemolishingIds((s) => withoutIds(s, ids));
@@ -607,7 +570,7 @@ export function App() {
   const highlightKey = `${standingOnSite.map((b) => b.id).join(',')}|${nearbyIds.join(',')}|${showCollisionCard ? (hoveredBuildingId ?? '') : ''}`;
   useEffect(() => {
     if (!ready) return;
-    mapExt()?.setCollisionHighlights?.({
+    mapRef.current?.setCollisionHighlights({
       onSiteIds: standingOnSite.map((b) => b.id),
       nearbyIds,
       hoveredId: showCollisionCard ? hoveredBuildingId : null,
@@ -770,7 +733,7 @@ export function App() {
     >
       <MapView
         ref={mapRef}
-        theme={theme === 'light' ? 'light' : 'dark'}
+        theme={theme}
         initialCenter={EXAMPLE_SITES[0].center}
         initialZoom={16.3}
         onPlotChange={onPlotChange}
