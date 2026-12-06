@@ -69,6 +69,7 @@ const PROVIDERS: readonly AiProviderInfo[] = [
       { id: 'gpt-5.2', label: 'GPT-5.2 (recommended)' },
       { id: 'gpt-4.1', label: 'GPT-4.1' },
       { id: 'gpt-4.1-mini', label: 'GPT-4.1 mini (fast)' },
+      { id: 'o4-mini', label: 'o4-mini (reasoning)' },
     ],
   },
   {

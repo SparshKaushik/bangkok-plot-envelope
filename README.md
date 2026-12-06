@@ -38,11 +38,14 @@ src/
     analysis.ts    site analysis: FAR, use gating, setbacks, regime B/C, governing road, rule lines
     envelope.ts    the geometry kernel: setback footprint, 2:1 planes, plate(z), exact volume
     designs.ts     concept designs: floor stacks, parking fixed point, area accounting, checklists
+    customSpec.ts  Zod schema, sanitiser & 4 zero-key presets for custom building concepts
+    customDesign.ts deterministic ย.7 custom concept generator (reconciled areas + compliance)
     roads.ts       matching plot edges to road centrelines
+  ai/          lazy-loaded browser-only Vercel AI SDK client (Claude, OpenAI/Codex, Gemini; memory-only BYOK)
   geo/         local metric frame (equirectangular at the plot centroid), plot edges
   data/        loaders for the baked data, zone lookup, example sites
   map/         MapLibre map, Overture buildings, three.js custom layer, terra-draw plot editing
-  ui/          React panels
+  ui/          React panels & lazy-loaded AI Custom Building Studio
 scripts/       build-time data bakes (BMA zoning, BMA road register, OSM stations)
 public/data/   baked data, served as static files
 ```
@@ -51,6 +54,7 @@ public/data/   baked data, served as static files
 - **Live updates.** The envelope recomputes on every drag frame (typically < 5 ms). Designs are debounced (90 ms) and take 15–50 ms on typical plots.
 - **Roads.** Each plot edge is matched to the BMA road register (right-of-way widths) and to OSM roads read from the basemap tiles already on screen. Widths are labelled by source: *BMA register*, *class default · estimate*, or *your input*. Every edge can be corrected by hand.
 - **Unclear law → conservative default + a visible toggle.** See the *Assumptions* tab: FAR bonus, parking excluded from GFA, corner-plot relaxation, station proximity, road continuity.
+- **AI Custom Building Studio (`✨ Custom`).** Start from 4 zero-key custom presets or describe/refine a custom building in plain English using your own Claude, OpenAI / Codex, or Gemini API key via the Vercel AI SDK (keys stay strictly in React memory — never stored in `localStorage`, `sessionStorage`, cookies, or URLs). AI outputs a Zod-validated `CustomBuildingSpec` (form, floor mix, facade cladding, green walls, sky-gardens, twin-tower sky-bridge, crowns, rooftop and open-area amenities) while the deterministic ย.7 engine still enforces every setback, 2:1 plane, FAR, OSR, and parking rule.
 
 The reasoning behind each technical decision is in [`docs/build-log.md`](docs/build-log.md). The legal research and the build spec are in [`docs/research/`](docs/research/).
 
@@ -67,13 +71,13 @@ The reasoning behind each technical decision is in [`docs/build-log.md`](docs/bu
 | Satellite imagery | Esri World Imagery (© Esri, Maxar, Earthstar Geographics) | streamed in Satellite Hybrid mode |
 | Street-level AR (optional) | Google Maps JavaScript API (Street View) | optional live 3D AR overlay (`VITE_GOOGLE_MAPS_KEY` or session-only BYOK); zero-key 3D Eye-Level View fallback included |
 
-FAR and OSR come from the statutory table in the 2013 regulation, not from GIS attributes. Re-run the bakes with `npm run bake` (zones), `node scripts/bake-roads.mjs` and `node scripts/bake-stations.mjs`.
+FAR and OSR come from the statutory table in the 2013 regulation, not from GIS attributes. Re-run the bakes with `bun run bake` (zones), `bun scripts/bake-roads.mjs` and `bun scripts/bake-stations.mjs`.
 
-Overture keeps each release's PMTiles for only about 60 days (`2026-11-18.0` expires around 2027-01-18), so the deploy carries its own extract: every ย.7 polygon's bounding box plus a 1.3 km margin, unpacked into one gzip file per z14 tile (94 tiles, 59 MB) with a manifest of which tiles exist. Static tiles rather than one PMTiles archive because Cloudflare Pages caps files at 25 MiB and ignores HTTP Range requests. A MapLibre protocol handler (`resolveBuildingsSource` in `src/map/buildings.ts`) fetches and decompresses them. Without the extract (a fresh clone running `npm run dev`), it streams the Overture release instead. To build the extract, install the [`pmtiles` CLI](https://github.com/protomaps/go-pmtiles) and run `node scripts/extract-buildings.mjs`.
+Overture keeps each release's PMTiles for only about 60 days (`2026-11-18.0` expires around 2027-01-18), so the deploy carries its own extract: every ย.7 polygon's bounding box plus a 1.3 km margin, unpacked into one gzip file per z14 tile (94 tiles, 59 MB) with a manifest of which tiles exist. Static tiles rather than one PMTiles archive because Cloudflare Pages caps files at 25 MiB and ignores HTTP Range requests. A MapLibre protocol handler (`resolveBuildingsSource` in `src/map/buildings.ts`) fetches and decompresses them. Without the extract (a fresh clone running `bun run dev`), it streams the Overture release instead. To build the extract, install the [`pmtiles` CLI](https://github.com/protomaps/go-pmtiles) and run `bun scripts/extract-buildings.mjs`.
 
 ## Known limits
 
-- Zone ย.7 only. Condominium, hotel and office only.
+- Zone ย.7 only. Built-in typologies cover condominium, condo over shops, serviced apartment / dormitory, hotel, and office, plus custom concepts derived from them.
 - Most Bangkok buildings have no mapped height in the open data. Those heights are estimates and are marked as such (legend and hover).
 - Road continuity to a wider road (ข้อ ๓๖) can't be checked from data; it is an assumption toggle, on by default and flagged on the rule.
 - Under-construction transit stations are not counted.
