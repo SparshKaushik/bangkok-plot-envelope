@@ -15,23 +15,57 @@ export class ThreeLayer implements CustomLayerInterface {
   readonly root = new THREE.Group();
   private camera = new THREE.Camera();
   private renderer: THREE.WebGLRenderer | null = null;
+  private gl: WebGLRenderingContext | WebGL2RenderingContext | null = null;
   private map: MLMap | null = null;
   private model = new THREE.Matrix4();
   private origin: LngLat = [100.5, 13.7];
 
+  private hemi = new THREE.HemisphereLight();
+  private sun = new THREE.DirectionalLight();
+  private rim = new THREE.DirectionalLight();
+  private theme: 'dark' | 'light' = 'dark';
+
   constructor(id = 'three-layer') {
     this.id = id;
     this.scene.add(this.root);
-    // Dusk studio lighting for the dark basemap: a cool slate sky/ground fill, a warm low key light
-    // from the south-west, and a cool rim from the north-east so facades and slab edges separate.
-    const hemi = new THREE.HemisphereLight(0xb4c6e4, 0x1c2230, 1.55);
-    this.scene.add(hemi);
-    const sun = new THREE.DirectionalLight(0xffd6a8, 2.1);
-    sun.position.set(-0.75, -0.6, 0.85);
-    this.scene.add(sun);
-    const rim = new THREE.DirectionalLight(0x8fb4ff, 0.75);
-    rim.position.set(0.7, 0.8, 0.45);
-    this.scene.add(rim);
+    this.sun.position.set(-0.75, -0.6, 0.85);
+    this.rim.position.set(0.7, 0.8, 0.45);
+    this.scene.add(this.hemi, this.sun, this.rim);
+    this.setTheme('dark');
+  }
+
+  /**
+   * Dark: dusk studio for the dark basemap, a cool slate sky/ground fill, a warm low key light from the
+   * south-west and a cool rim from the north-east so facades and slab edges separate.
+   * Light: bright daylight studio for the pale basemap, a neutral sky with warm bounce from the ground, a
+   * higher white-warm sun and a soft cool rim; lower overall gain so translucent volumes don't wash out.
+   */
+  setTheme(theme: 'dark' | 'light') {
+    this.theme = theme;
+    if (theme === 'light') {
+      this.hemi.color.set(0xf4f7fb);
+      this.hemi.groundColor.set(0xb8ab98);
+      this.hemi.intensity = 1.9;
+      this.sun.color.set(0xfff1dc);
+      this.sun.intensity = 1.7;
+      this.sun.position.set(-0.55, -0.7, 1.15);
+      this.rim.color.set(0xcfe0ff);
+      this.rim.intensity = 0.45;
+    } else {
+      this.hemi.color.set(0xb4c6e4);
+      this.hemi.groundColor.set(0x1c2230);
+      this.hemi.intensity = 1.55;
+      this.sun.color.set(0xffd6a8);
+      this.sun.intensity = 2.1;
+      this.sun.position.set(-0.75, -0.6, 0.85);
+      this.rim.color.set(0x8fb4ff);
+      this.rim.intensity = 0.75;
+    }
+    this.map?.triggerRepaint();
+  }
+
+  getTheme(): 'dark' | 'light' {
+    return this.theme;
   }
 
   setOrigin(origin: LngLat) {
@@ -53,14 +87,21 @@ export class ThreeLayer implements CustomLayerInterface {
 
   onAdd(map: MLMap, gl: WebGLRenderingContext | WebGL2RenderingContext) {
     this.map = map;
-    this.renderer = new THREE.WebGLRenderer({ canvas: map.getCanvas(), context: gl as WebGL2RenderingContext, antialias: true });
-    this.renderer.autoClear = false;
+    // A basemap swap (`setStyle(..., { diff: false })`) drops custom layers without calling onRemove; the
+    // layer is then added again on the same context, so keep the renderer and its uploaded buffers.
+    if (!this.renderer || this.gl !== gl) {
+      this.renderer?.dispose();
+      this.renderer = new THREE.WebGLRenderer({ canvas: map.getCanvas(), context: gl as WebGL2RenderingContext, antialias: true });
+      this.renderer.autoClear = false;
+      this.gl = gl;
+    }
     this.updateModel();
   }
 
   onRemove() {
     this.renderer?.dispose();
     this.renderer = null;
+    this.gl = null;
     this.map = null;
   }
 

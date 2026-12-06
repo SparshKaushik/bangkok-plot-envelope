@@ -1,14 +1,20 @@
 // Overture buildings (PMTiles, z14) as native fill-extrusions.
 // Height chain (spec §4 / research 03 §1.4): mapped height -> floors x 3.3 m -> class default.
-// Buildings with no mapped height or floors are drawn in a flatter, darker charcoal and flagged "estimated" in the legend.
-import { addProtocol, type ExpressionSpecification, type Map as MLMap, type VectorSourceSpecification } from 'maplibre-gl';
+// Buildings with no mapped height or floors are drawn flatter (charcoal on dark, pale stone on light) and flagged "estimated" in the legend.
+import {
+  addProtocol,
+  type ExpressionSpecification,
+  type FilterSpecification,
+  type Map as MLMap,
+  type VectorSourceSpecification,
+} from 'maplibre-gl';
 
 export const OVERTURE_RELEASE = '2026-11-18.0';
 export const OVERTURE_URL = `https://tiles.overturemaps.org/${OVERTURE_RELEASE}/buildings.pmtiles`;
 
 export const FLOOR_HEIGHT = 3.3;
 
-const hasMeasured: ExpressionSpecification = ['any', ['has', 'height'], ['has', 'num_floors']];
+export const hasMeasured: ExpressionSpecification = ['any', ['has', 'height'], ['has', 'num_floors']];
 
 /** Class / subtype defaults for buildings with no height data (Bangkok-tuned, see build log). */
 const CLASS_DEFAULTS: [string[], number][] = [
@@ -159,19 +165,63 @@ export function resolveBuildingsSource(): VectorSourceSpecification {
   return resolved;
 }
 
-/** Dark architectural palette: measured buildings in slate/steel by class, estimated ones in a flatter charcoal. */
-const measuredColor: ExpressionSpecification = [
-  'match',
-  ['coalesce', ['get', 'class'], ''],
-  ['commercial', 'office'],
-  '#2c364d',
-  ['residential', 'apartments'],
-  '#252d3f',
-  '#232938',
-];
+export type MapTheme = 'dark' | 'light';
 
-export function addOvertureBuildings(map: MLMap, source: VectorSourceSpecification, beforeId?: string) {
-  map.addSource('overture-buildings', source);
+/** Context building colours per basemap theme (also used by the 3D demolition replicas). */
+export const BUILDING_PALETTE = {
+  dark: {
+    // slate/steel by class for measured buildings, a flatter charcoal for estimated ones
+    commercial: '#2c364d',
+    residential: '#252d3f',
+    measured: '#232938',
+    estimated: '#1a1f2c',
+    measuredOpacity: 0.94,
+    estimatedOpacity: 0.72,
+  },
+  light: {
+    // warm architectural stone; estimated ones paler so measured massing reads first
+    commercial: '#c9c4bb',
+    residential: '#c9c4bb',
+    measured: '#c9c4bb',
+    estimated: '#e3e0da',
+    measuredOpacity: 0.92,
+    estimatedOpacity: 0.75,
+  },
+} as const;
+
+function measuredColor(theme: MapTheme): ExpressionSpecification {
+  const c = BUILDING_PALETTE[theme];
+  return [
+    'match',
+    ['coalesce', ['get', 'class'], ''],
+    ['commercial', 'office'],
+    c.commercial,
+    ['residential', 'apartments'],
+    c.residential,
+    c.measured,
+  ];
+}
+
+export const BUILDING_LAYERS = ['bldg-measured', 'bldg-estimated'] as const;
+
+/** Layer filters for the context buildings, hiding the given building ids (e.g. demolished on site). */
+export function buildingFilters(hiddenIds: readonly string[] = []): { measured: FilterSpecification; estimated: FilterSpecification } {
+  const notMeasured: ExpressionSpecification = ['!', hasMeasured];
+  if (!hiddenIds.length) return { measured: hasMeasured, estimated: notMeasured };
+  const visible: ExpressionSpecification = ['!', ['in', ['get', 'id'], ['literal', [...hiddenIds]]]];
+  return { measured: ['all', hasMeasured, visible], estimated: ['all', notMeasured, visible] };
+}
+
+/** Hide (or, with no ids, show again) context buildings by Overture id. No-op before the layers exist. */
+export function setHiddenBuildings(map: MLMap, hiddenIds: readonly string[]) {
+  const f = buildingFilters(hiddenIds);
+  if (map.getLayer('bldg-measured')) map.setFilter('bldg-measured', f.measured);
+  if (map.getLayer('bldg-estimated')) map.setFilter('bldg-estimated', f.estimated);
+}
+
+export function addOvertureBuildings(map: MLMap, source: VectorSourceSpecification, beforeId?: string, theme: MapTheme = 'dark') {
+  const pal = BUILDING_PALETTE[theme];
+  if (!map.getSource('overture-buildings')) map.addSource('overture-buildings', source);
   const common = {
     source: 'overture-buildings',
     'source-layer': 'building',
@@ -184,10 +234,10 @@ export function addOvertureBuildings(map: MLMap, source: VectorSourceSpecificati
       ...common,
       filter: hasMeasured,
       paint: {
-        'fill-extrusion-color': measuredColor,
+        'fill-extrusion-color': measuredColor(theme),
         'fill-extrusion-height': buildingHeight,
         'fill-extrusion-base': buildingBase,
-        'fill-extrusion-opacity': 0.94,
+        'fill-extrusion-opacity': pal.measuredOpacity,
         'fill-extrusion-vertical-gradient': true,
       },
     },
@@ -200,10 +250,10 @@ export function addOvertureBuildings(map: MLMap, source: VectorSourceSpecificati
       ...common,
       filter: ['!', hasMeasured],
       paint: {
-        'fill-extrusion-color': '#1a1f2c',
+        'fill-extrusion-color': pal.estimated,
         'fill-extrusion-height': buildingHeight,
         'fill-extrusion-base': buildingBase,
-        'fill-extrusion-opacity': 0.72,
+        'fill-extrusion-opacity': pal.estimatedOpacity,
         'fill-extrusion-vertical-gradient': true,
       },
     },
