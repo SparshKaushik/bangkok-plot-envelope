@@ -132,7 +132,8 @@ function minFloorHeight(basis: BuildingType, ground: boolean, hasShops: boolean)
 export function sanitizeCustomSpec(raw: unknown): CustomBuildingSpec {
   const parsed = CustomBuildingSpecSchema.parse(raw);
   const basis = parsed.legalBasis;
-  const hasShops = basis === 'mixed' || parsed.program.groundRetailShare > 0.05;
+  const retailShare = basis === 'office' ? 0 : Math.max(0, Math.min(0.75, parsed.program.groundRetailShare));
+  const hasShops = basis === 'mixed' || retailShare > 0.05;
   const gMin = minFloorHeight(basis, true, hasShops);
   const tMin = minFloorHeight(basis, false, false);
   const unitMin = basis === 'dorm' ? 15 : basis === 'condo' || basis === 'mixed' ? 20 : 18;
@@ -148,7 +149,7 @@ export function sanitizeCustomSpec(raw: unknown): CustomBuildingSpec {
       avgUnitArea: Math.max(unitMin, Math.min(160, parsed.program.avgUnitArea)),
       netToGross: Math.max(0.58, Math.min(0.84, parsed.program.netToGross)),
       unitLabel: parsed.program.unitLabel.trim().toLowerCase() || 'units',
-      groundRetailShare: basis === 'office' ? 0 : Math.max(0, Math.min(0.75, parsed.program.groundRetailShare)),
+      groundRetailShare: retailShare,
     },
     massing: {
       ...parsed.massing,
