@@ -4,11 +4,14 @@ import type { Map as MLMap } from 'maplibre-gl';
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import { Protocol } from 'pmtiles';
 import 'maplibre-gl/dist/maplibre-gl.css';
-import { addOvertureBuildings, heightInfo, resolveBuildingsSource } from './buildings';
+import { addOvertureBuildings, heightInfo, resolveBuildingsSource, setHiddenBuildings, type MapTheme } from './buildings';
 import { createPlotDraw, type PlotDraw } from './draw';
 import { ThreeLayer } from './threeLayer';
-import { EdgeOverlay } from './edgeOverlay';
+import { EdgeOverlay, type EdgeLabel } from './edgeOverlay';
+import { detectCollisions, extractMapBuildings, type CollisionReport, type OnSiteBuilding } from './collision';
+import { createDemolitionController, type DemolitionController } from './demolition';
 import type { LngLat } from '../geo/local';
+import type { PlotGeom } from '../geo/plot';
 
 maplibregl.setWorkerUrl(workerUrl);
 const protocol = new Protocol();
@@ -25,7 +28,27 @@ function hasWebGL2(): boolean {
   }
 }
 
-const STYLE_URL = 'https://tiles.openfreemap.org/styles/dark';
+export type { MapTheme };
+
+const STYLE_URLS: Record<MapTheme, string> = {
+  dark: 'https://tiles.openfreemap.org/styles/dark',
+  light: 'https://tiles.openfreemap.org/styles/positron',
+};
+
+/** Theme named by a `bkk-theme` event: `detail` is 'dark' | 'light' or `{ theme }`. */
+function themeFromEvent(e: Event): MapTheme | null {
+  const d = (e as CustomEvent<unknown>).detail;
+  const v = typeof d === 'string' ? d : d && typeof d === 'object' ? (d as { theme?: unknown }).theme : null;
+  return v === 'dark' || v === 'light' ? v : null;
+}
+
+function documentTheme(): MapTheme | null {
+  const v = typeof document !== 'undefined' ? document.documentElement.dataset.theme : undefined;
+  return v === 'dark' || v === 'light' ? v : null;
+}
+
+const sameRing = (a: LngLat[] | null, b: LngLat[] | null) =>
+  !!a && !!b && a.length === b.length && a.every((p, i) => p[0] === b[i][0] && p[1] === b[i][1]);
 
 export interface MapHandle {
   startDrawing(): void;
@@ -41,6 +64,15 @@ export interface MapHandle {
   enterStreetView(targetLngLat: LngLat, cameraLngLat: LngLat, bearing: number): void;
   /** Ease back to the aerial camera saved by `enterStreetView`. */
   exitStreetView(): void;
+  /**
+   * Existing buildings on the plot and close neighbours, from the loaded Overture tiles. Reports what the
+   * data holds, including buildings currently hidden by `demolishBuildings`.
+   */
+  scanCollisions(plot: PlotGeom): CollisionReport;
+  /** Hide these buildings on the map and play the 3D demolition (~1.3 s). Ids accumulate until `restoreBuildings`. */
+  demolishBuildings(buildings: OnSiteBuilding[], onComplete?: () => void): void;
+  /** Stop any demolition and show every context building again. */
+  restoreBuildings(): void;
 }
 
 interface SavedCamera {
@@ -59,6 +91,11 @@ interface Props {
   onEdgeSelect?(i: number): void;
   /** One-finger / primary-button drag orbits the camera (bearing + pitch) instead of panning. Default false. */
   orbitMode?: boolean;
+  /**
+   * Basemap theme. Default 'dark'. A `bkk-theme` window event (detail 'dark' | 'light' or `{ theme }`) also
+   * switches it; the latest of the two wins.
+   */
+  theme?: MapTheme;
 }
 
 /** Degrees of bearing per pixel of horizontal drag, and of pitch per pixel of vertical drag. */
@@ -155,8 +192,7 @@ function attachOrbitControls(
     if (orbit || e.target !== canvas) return; // markers / edge labels keep their own clicks
     const alt = e.altKey && e.button === 0;
     const middle = e.button === 1;
-    const mode =
-      opts.orbitMode() && !opts.drawing() && e.isPrimary && (e.pointerType === 'touch' || e.button === 0) && touches.size <= 1;
+    const mode = opts.orbitMode() && !opts.drawing() && e.isPrimary && (e.pointerType === 'touch' || e.button === 0) && touches.size <= 1;
     if (!alt && !middle && !mode) return;
     e.stopPropagation();
     e.preventDefault();
@@ -315,48 +351,102 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
   const cb = useRef(props);
   cb.current = props;
 
-  useImperativeHandle(ref, () => ({
-    startDrawing: () => drawRef.current?.startDrawing(),
-    cancelDrawing: () => drawRef.current?.cancelDrawing(),
-    setPlot: (ring) => drawRef.current?.setPlot(ring),
-    clearPlot: () => drawRef.current?.clear(),
-    flyTo: (center, zoom) => mapRef.current?.flyTo({ center, zoom: zoom ?? mapRef.current.getZoom(), pitch: 55, duration: 1600 }),
-    fitPlot: (ring) => {
-      const map = mapRef.current;
-      if (!map) return;
-      const xs = ring.map((p) => p[0]);
-      const ys = ring.map((p) => p[1]);
-      // keep the plot clear of the full-bleed HUD: top bar and bottom dock
-      const padding =
-        map.getContainer().clientWidth >= 720
-          ? { left: 80, right: 80, top: 96, bottom: 155 }
-          : { left: 32, right: 32, top: 84, bottom: 180 };
-      map.fitBounds(
-        [
-          [Math.min(...xs), Math.min(...ys)],
-          [Math.max(...xs), Math.max(...ys)],
-        ],
-        { padding, pitch: 58, bearing: map.getBearing(), maxZoom: 17.6, duration: 1400 },
-      );
-    },
-    getMap: () => mapRef.current,
-    three: () => threeRef.current,
-    edges: () => edgesRef.current,
-    enterStreetView: (_targetLngLat, cameraLngLat, bearing) => {
-      const map = mapRef.current;
-      if (!map) return;
-      if (!aerialRef.current)
-        aerialRef.current = { center: map.getCenter(), zoom: map.getZoom(), pitch: map.getPitch(), bearing: map.getBearing() };
-      map.easeTo({ center: cameraLngLat, zoom: 19.1, pitch: 82, bearing, duration: 1100 });
-    },
-    exitStreetView: () => {
-      const map = mapRef.current;
-      const saved = aerialRef.current;
-      aerialRef.current = null;
-      if (!map || !saved) return;
-      map.easeTo({ ...saved, duration: 1100 });
-    },
-  }));
+  // Theme: the prop, or a `bkk-theme` event, whichever changed last.
+  const [theme, setTheme] = useState<MapTheme>(() => props.theme ?? documentTheme() ?? 'dark');
+  useEffect(() => {
+    if (props.theme) setTheme(props.theme);
+  }, [props.theme]);
+  useEffect(() => {
+    const onTheme = (e: Event) => {
+      const t = themeFromEvent(e);
+      if (t) setTheme(t);
+    };
+    window.addEventListener('bkk-theme', onTheme);
+    return () => window.removeEventListener('bkk-theme', onTheme);
+  }, []);
+  const themeRef = useRef(theme);
+  themeRef.current = theme;
+  /** Theme of the basemap style currently loaded (or loading). */
+  const appliedThemeRef = useRef<MapTheme>(theme);
+  /** Swaps the basemap to `themeRef.current` once the map is set up; null before. */
+  const syncThemeRef = useRef<(() => void) | null>(null);
+
+  /** Last plot ring terra-draw reported, and the edge labels last shown: restored after a basemap swap. */
+  const ringRef = useRef<LngLat[] | null>(null);
+  const lastEdgesRef = useRef<EdgeLabel[]>([]);
+  const demolishedRef = useRef<string[]>([]);
+  const demolitionRef = useRef<DemolitionController | null>(null);
+
+  useImperativeHandle(ref, () => {
+    const handle: MapHandle = {
+      startDrawing: () => drawRef.current?.startDrawing(),
+      cancelDrawing: () => drawRef.current?.cancelDrawing(),
+      setPlot: (ring) => drawRef.current?.setPlot(ring),
+      clearPlot: () => drawRef.current?.clear(),
+      flyTo: (center, zoom) => mapRef.current?.flyTo({ center, zoom: zoom ?? mapRef.current.getZoom(), pitch: 55, duration: 1600 }),
+      fitPlot: (ring) => {
+        const map = mapRef.current;
+        if (!map) return;
+        const xs = ring.map((p) => p[0]);
+        const ys = ring.map((p) => p[1]);
+        // keep the plot clear of the full-bleed HUD: top bar and bottom dock
+        const padding =
+          map.getContainer().clientWidth >= 720
+            ? { left: 80, right: 80, top: 96, bottom: 155 }
+            : { left: 32, right: 32, top: 84, bottom: 180 };
+        map.fitBounds(
+          [
+            [Math.min(...xs), Math.min(...ys)],
+            [Math.max(...xs), Math.max(...ys)],
+          ],
+          { padding, pitch: 58, bearing: map.getBearing(), maxZoom: 17.6, duration: 1400 },
+        );
+      },
+      getMap: () => mapRef.current,
+      three: () => threeRef.current,
+      edges: () => edgesRef.current,
+      enterStreetView: (_targetLngLat, cameraLngLat, bearing) => {
+        const map = mapRef.current;
+        if (!map) return;
+        if (!aerialRef.current)
+          aerialRef.current = { center: map.getCenter(), zoom: map.getZoom(), pitch: map.getPitch(), bearing: map.getBearing() };
+        map.easeTo({ center: cameraLngLat, zoom: 19.1, pitch: 82, bearing, duration: 1100 });
+      },
+      exitStreetView: () => {
+        const map = mapRef.current;
+        const saved = aerialRef.current;
+        aerialRef.current = null;
+        if (!map || !saved) return;
+        map.easeTo({ ...saved, duration: 1100 });
+      },
+      scanCollisions: (plot) => {
+        const map = mapRef.current;
+        if (!map) return { onSite: [], nearby: [] };
+        return detectCollisions(plot.xy, extractMapBuildings(map, plot));
+      },
+      demolishBuildings: (buildings, onComplete) => {
+        const map = mapRef.current;
+        const ids = new Set(demolishedRef.current);
+        for (const b of buildings) ids.add(b.id);
+        demolishedRef.current = [...ids];
+        if (map) setHiddenBuildings(map, demolishedRef.current);
+        const ctl = demolitionRef.current;
+        if (ctl) ctl.play(buildings, appliedThemeRef.current, onComplete);
+        else onComplete?.();
+      },
+      restoreBuildings: () => {
+        demolitionRef.current?.cancel();
+        demolishedRef.current = [];
+        const map = mapRef.current;
+        if (map) setHiddenBuildings(map, []);
+      },
+    };
+    // Dev-only hook for live checks of collisions, demolition and theme swaps from the console.
+    if (import.meta.env.DEV) (window as unknown as Record<string, unknown>).__mapView = handle;
+    return handle;
+  });
+
+  useEffect(() => syncThemeRef.current?.(), [theme]);
 
   // Orbit mode changes only the cursor here; the controller reads the ref on each press.
   useEffect(() => orbitSyncRef.current?.(), [props.orbitMode]);
@@ -373,7 +463,7 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
     try {
       map = new maplibregl.Map({
         container: container.current!,
-        style: STYLE_URL,
+        style: STYLE_URLS[appliedThemeRef.current],
         center: props.initialCenter,
         zoom: props.initialZoom,
         pitch: 55,
@@ -419,66 +509,143 @@ export const MapView = forwardRef<MapHandle, Props>(function MapView(props, ref)
 
     // Compact attribution (phones) starts expanded over the map; start it collapsed.
     map.once('load', () => map.getContainer().querySelector('.maplibregl-compact-show')?.classList.remove('maplibregl-compact-show'));
+    // Hover a context building to see where its height comes from. Layer-scoped handlers live on the map,
+    // so they survive basemap swaps and are registered once.
+    const hover = new maplibregl.Popup({ closeButton: false, closeOnClick: false, className: 'bldg-pop', offset: 12, maxWidth: '260px' });
+    let hoverId: unknown = null;
+    for (const layer of ['bldg-measured', 'bldg-estimated']) {
+      map.on('mousemove', layer, (e) => {
+        if (drawingRef.current || map.isMoving()) return;
+        const f = e.features?.[0];
+        if (!f) return;
+        if (f.properties.id !== hoverId) {
+          hoverId = f.properties.id;
+          const h = heightInfo(f.properties);
+          const name = f.properties['@name'] ? `<b>${escapeHtml(String(f.properties['@name']))}</b><br>` : '';
+          // 'mapped', not 'map': `.map` is the full-bleed map container class.
+          hover.setHTML(
+            `${name}<span class="hp-h">${h.estimated ? '≈ ' : ''}${h.height.toFixed(0)} m</span> ` +
+              `<span class="hp-tag ${h.estimated ? 'est' : 'mapped'}">${h.estimated ? 'estimated' : 'mapped'}</span>` +
+              `<div class="hp-b">${escapeHtml(h.basis)} · ${h.estimated ? 'footprint' : 'data'}: ${escapeHtml(h.source)}</div>`,
+          );
+        }
+        hover.setLngLat(e.lngLat).addTo(map);
+      });
+      map.on('mouseleave', layer, () => {
+        hoverId = null;
+        hover.remove();
+      });
+    }
+    map.on('movestart', () => hover.remove());
+
+    /** While restoring after a basemap swap, re-emissions of the saved plot are not plot changes. */
+    let restoring: { ring: LngLat[] | null; until: number } | null = null;
+    const onPlotChange = (ring: LngLat[] | null) => {
+      if (restoring) {
+        if (performance.now() < restoring.until && (ring === restoring.ring || sameRing(ring, restoring.ring))) return;
+        restoring = null;
+      }
+      ringRef.current = ring;
+      cb.current.onPlotChange(ring);
+    };
+
+    let ready = false;
+    // Everything this app adds to the style. Runs on the first style load and again after every basemap swap
+    // (`setStyle(..., { diff: false })` replaces all sources and layers).
     map.on('style.load', () => {
       styleLoaded = true;
       setNetError(null);
+      const t = appliedThemeRef.current;
+      const layers = map.getStyle().layers;
       // Hide the basemap's flat OSM buildings; Overture replaces them.
-      if (map.getLayer('building')) map.setLayoutProperty('building', 'visibility', 'none');
+      for (const l of layers) {
+        if (l.id === 'building' || (l.id.startsWith('building') && 'source-layer' in l && l['source-layer'] === 'building'))
+          map.setLayoutProperty(l.id, 'visibility', 'none');
+      }
       // Basemap fonts have no Thai glyphs (labels render as boxes), so show English names only (name:latin falls back to Thai on some Bangkok sois).
-      for (const l of map.getStyle().layers) {
+      for (const l of layers) {
         if (l.type === 'symbol' && map.getLayoutProperty(l.id, 'text-field') != null) {
           map.setLayoutProperty(l.id, 'text-field', ['coalesce', ['get', 'name:en'], ['get', 'name_en'], '']);
         }
       }
-      const firstSymbol = map.getStyle().layers.find((l: { type: string }) => l.type === 'symbol')?.id;
-      addOvertureBuildings(map, buildingsSource, firstSymbol);
-      const three = new ThreeLayer();
-      threeRef.current = three;
-      map.addLayer(three, firstSymbol);
-      edgesRef.current = new EdgeOverlay(map, (i) => cb.current.onEdgeSelect?.(i));
-      drawRef.current = createPlotDraw(
-        map,
-        (ring) => cb.current.onPlotChange(ring),
-        (d) => {
-          drawingRef.current = d;
-          orbitSyncRef.current?.();
-          if (d) hover.remove();
-          cb.current.onDrawingChange(d);
-        },
-      );
-      // Hover a context building to see where its height comes from.
-      const hover = new maplibregl.Popup({ closeButton: false, closeOnClick: false, className: 'bldg-pop', offset: 12, maxWidth: '260px' });
-      let hoverId: unknown = null;
-      for (const layer of ['bldg-measured', 'bldg-estimated']) {
-        map.on('mousemove', layer, (e) => {
-          if (drawingRef.current || map.isMoving()) return;
-          const f = e.features?.[0];
-          if (!f) return;
-          if (f.properties.id !== hoverId) {
-            hoverId = f.properties.id;
-            const h = heightInfo(f.properties);
-            const name = f.properties['@name'] ? `<b>${escapeHtml(String(f.properties['@name']))}</b><br>` : '';
-            hover.setHTML(
-              `${name}<span class="hp-h">${h.estimated ? '≈ ' : ''}${h.height.toFixed(0)} m</span> ` +
-                `<span class="hp-tag ${h.estimated ? 'est' : 'map'}">${h.estimated ? 'estimated' : 'mapped'}</span>` +
-                `<div class="hp-b">${escapeHtml(h.basis)} · ${h.estimated ? 'footprint' : 'data'}: ${escapeHtml(h.source)}</div>`,
-            );
-          }
-          hover.setLngLat(e.lngLat).addTo(map);
-        });
-        map.on('mouseleave', layer, () => {
-          hoverId = null;
-          hover.remove();
-        });
+      const firstSymbol = layers.find((l: { type: string }) => l.type === 'symbol')?.id;
+      addOvertureBuildings(map, buildingsSource, firstSymbol, t);
+      if (demolishedRef.current.length) setHiddenBuildings(map, demolishedRef.current);
+
+      // One ThreeLayer for the map's lifetime: its root (plot, envelopes, massing, a running demolition)
+      // carries over a swap untouched, and App's handle to it stays valid.
+      let three = threeRef.current;
+      if (!three) {
+        three = new ThreeLayer();
+        threeRef.current = three;
+        demolitionRef.current = createDemolitionController(three);
       }
-      map.on('movestart', () => hover.remove());
-      cb.current.onReady?.();
+      three.setTheme(t);
+      map.addLayer(three, firstSymbol);
+
+      const edges = new EdgeOverlay(map, (i) => cb.current.onEdgeSelect?.(i));
+      const update = edges.update.bind(edges);
+      edges.update = (labels) => {
+        lastEdgesRef.current = labels;
+        update(labels);
+      };
+      edgesRef.current = edges;
+      if (lastEdgesRef.current.length) edges.update(lastEdgesRef.current);
+
+      drawRef.current = createPlotDraw(map, onPlotChange, (d) => {
+        drawingRef.current = d;
+        orbitSyncRef.current?.();
+        if (d) hover.remove();
+        cb.current.onDrawingChange(d);
+      });
+      if (restoring?.ring && restoring.ring.length >= 3) {
+        // terra-draw also re-emits on the next frames (selection changes): allow a short window.
+        restoring.until = performance.now() + 800;
+        drawRef.current.setPlot(restoring.ring);
+      } else restoring = null;
+
+      if (!ready) {
+        ready = true;
+        cb.current.onReady?.();
+      }
+      // The theme may have changed while this style was loading.
+      if (themeRef.current !== appliedThemeRef.current) setTimeout(swapTheme, 0);
     });
+
+    /** Swap the basemap to the current theme, carrying the plot, 3D scene, edge labels and demolitions over. */
+    const swapTheme = () => {
+      const next = themeRef.current;
+      if (mapRef.current !== map || !ready || next === appliedThemeRef.current) return;
+      if (!map.isStyleLoaded() && !styleLoaded) return; // the pending style.load handler re-checks
+      appliedThemeRef.current = next;
+      // A half-drawn polygon cannot survive the swap: fall back to the plot from before drawing started.
+      if (drawingRef.current) drawRef.current?.cancelDrawing();
+      const ring = ringRef.current;
+      restoring = { ring, until: Infinity };
+      hover.remove();
+      hoverId = null;
+      // Old edge labels are HTML markers outside the style: clear them, but remember what they showed.
+      const labels = lastEdgesRef.current;
+      edgesRef.current?.clear();
+      lastEdgesRef.current = labels;
+      edgesRef.current = null;
+      drawRef.current?.destroy();
+      drawRef.current = null;
+      styleLoaded = false;
+      map.setStyle(STYLE_URLS[next], { diff: false });
+    };
+    syncThemeRef.current = swapTheme;
 
     return () => {
       detachOrbit();
       orbitSyncRef.current = null;
+      syncThemeRef.current = null;
+      demolitionRef.current?.cancel();
+      demolitionRef.current = null;
+      threeRef.current = null;
+      edgesRef.current = null;
       drawRef.current?.destroy();
+      drawRef.current = null;
       map.remove();
       mapRef.current = null;
     };
