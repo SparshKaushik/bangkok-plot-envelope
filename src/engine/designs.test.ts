@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { analyseSite, requiredParking } from './analysis';
-import { buildEnvelope } from './envelope';
+import { buildEnvelope, openPaths, pathsArea, ringsToPaths } from './envelope';
 import { DESIGN, FLOOR } from './constants';
-import { generateDesigns, MAX_TOWER_FLOORS, MAX_TOWERS_PHASE, PHASE_PODIUM, PREFERRED_PLATE, TOWER_GAP, type Design } from './designs';
+import { cutToArea, generateDesigns, MAX_TOWER_FLOORS, MAX_TOWERS_PHASE, PHASE_PODIUM, PREFERRED_PLATE, TOWER_GAP, type Design } from './designs';
 import { DEFAULT_TOGGLES, type BuildingType, type EdgeSpec, type SiteInput } from './types';
 import { signedArea, type XY } from '../geo/local';
 
@@ -679,5 +679,45 @@ describe('ground-floor parking note', () => {
     const m = designs.find((d) => d.id === 'midrise')!;
     expect(m.totals!.parkingRequired).toBe(0);
     expect(m.notes).toContain('Ground floor: lobby; no parking required, so no parking floors and no basement.');
+  });
+});
+
+describe('partial top floor trimming (no thin sliver wings)', () => {
+  it('cutting a U-shaped courtyard plate never leaves sub-6 m razor wings', () => {
+    // U-shape: 80 m wide × 60 m deep, 15 m wings, 50 × 45 m courtyard opening on y = 0
+    const uRing: XY[] = [
+      [0, 0],
+      [15, 0],
+      [15, 45],
+      [65, 45],
+      [65, 0],
+      [80, 0],
+      [80, 60],
+      [0, 60],
+    ];
+    const uPaths = ringsToPaths([uRing]);
+    const full = pathsArea(uPaths);
+    for (const frac of [0.45, 0.55, 0.65, 0.72, 0.78, 0.85, 0.92]) {
+      const target = full * frac;
+      const cut = cutToArea(uPaths, target, [1, 0]);
+      const a = pathsArea(cut);
+      expect(a).toBeLessThanOrEqual(target + 0.5);
+      expect(a).toBeGreaterThan(0.5 * target);
+      const clean = pathsArea(openPaths(cut, 6, 30));
+      expect(clean / a, `frac=${frac}`).toBeGreaterThanOrEqual(0.95);
+    }
+  });
+
+  it('~5,700 m² dorm plot with 8 m private road leaves no thin sliver wing on its partial top floor', () => {
+    const pRoad: EdgeSpec = { kind: 'road', roadWidth: 8, isPublic: false, roadName: 'Soi', roadKey: 's' };
+    const { designs } = run(rect(85, 67), [pRoad, priv, priv, priv], 'dorm', null);
+    const mid = designs.find((d) => d.id === 'midrise')!;
+    expect(mid.feasible).toBe(true);
+    reconcile(mid);
+    const top = mid.floors[mid.floors.length - 1];
+    const topPaths = ringsToPaths(top.rings);
+    const topA = pathsArea(topPaths);
+    const cleanA = pathsArea(openPaths(topPaths, 6, 30));
+    expect(cleanA / topA).toBeGreaterThanOrEqual(0.95);
   });
 });

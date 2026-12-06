@@ -269,33 +269,70 @@ function lobbyFor(type: BuildingType, a: number): number {
   return Math.min(a, Math.max(lo, Math.min(hi, share * a)));
 }
 
-/** Cut a plate along `dir` (keeping full depth) until its area ≤ target. */
-export function cutToArea(ps: PathsD, target: number, dir: XY): PathsD {
-  const a0 = area(ps);
-  if (a0 <= target) return ps;
-  if (target <= 0) return [];
-  let vMin = Infinity;
-  let vMax = -Infinity;
+/** Binary-search a half-plane cut of `ps` along `axis` (keeping the low or high side) until area ≤ target. */
+function cutAlong(ps: PathsD, target: number, axis: XY, keepHigh: boolean): PathsD {
+  let sMin = Infinity;
+  let sMax = -Infinity;
   for (const path of ps)
     for (const q of path) {
-      const v = dir[0] * q.x + dir[1] * q.y;
-      vMin = Math.min(vMin, v);
-      vMax = Math.max(vMax, v);
+      const s = axis[0] * q.x + axis[1] * q.y;
+      sMin = Math.min(sMin, s);
+      sMax = Math.max(sMax, s);
     }
-  const n: XY = [dir[1], -dir[0]];
-  let lo = vMin;
-  let hi = vMax;
+  const n: XY = [axis[1], -axis[0]];
+  let lo = sMin;
+  let hi = sMax;
   let best: PathsD = [];
   for (let i = 0; i < 24; i++) {
     const mid = (lo + hi) / 2;
-    const r = intersectD(ps, [rectUV(n, -1e4, 1e4, vMin - 1, mid)], FillRule.NonZero, PREC);
-    if (area(r) > target) hi = mid;
-    else {
-      lo = mid;
+    const clip = keepHigh ? rectUV(n, -1e4, 1e4, mid, sMax + 1) : rectUV(n, -1e4, 1e4, sMin - 1, mid);
+    const r = intersectD(ps, [clip], FillRule.NonZero, PREC);
+    if (area(r) > target) {
+      if (keepHigh) lo = mid;
+      else hi = mid;
+    } else {
+      if (keepHigh) hi = mid;
+      else lo = mid;
       best = r;
     }
   }
   return best;
+}
+
+const MIN_ROOM_WING = 6; // m — minimum usable habitable wing width when trimming partial top floors
+
+/**
+ * Cut a plate along `dir` (keeping full depth) until its area ≤ target. If that cut slices a courtyard
+ * wing lengthwise into a thin sliver (< 6 m wide), also try trimming from the road-facing tips back
+ * (shortening U-arms symmetrically) and strip any remaining sub-6 m slivers so partial top floors never
+ * leave unbuildably thin rooms.
+ */
+export function cutToArea(ps: PathsD, target: number, dir: XY): PathsD {
+  const a0 = area(ps);
+  if (a0 <= target) return ps;
+  if (target <= 0) return [];
+  const rawA = cutAlong(ps, target, dir, false);
+  const aRawA = area(rawA);
+  // Only guard against slivers if the source plate itself is ≥ 6 m wide.
+  const canClean = area(openPaths(ps, MIN_ROOM_WING, 30)) >= 0.7 * a0;
+  if (!canClean) return rawA;
+
+  const cleanA = openPaths(rawA, MIN_ROOM_WING, 30);
+  if (area(cleanA) >= 0.96 * aRawA) return rawA;
+
+  // Slicing along `dir` left a thin sliver (e.g. lengthwise through a U-courtyard arm): try trimming
+  // perpendicular to `dir` from the front tips back (keeping the deeper rear under the 2:1 plane).
+  const n: XY = [dir[1], -dir[0]];
+  const rawB = cutAlong(ps, target, n, true);
+  const cleanB = openPaths(rawB, MIN_ROOM_WING, 30);
+  if (area(cleanB) >= 0.96 * area(rawB) && area(cleanB) >= area(cleanA)) return rawB;
+
+  // Also try the opposite end along `dir` and pick whichever clean result preserves the most usable area.
+  const rawC = cutAlong(ps, target, dir, true);
+  const cleanC = openPaths(rawC, MIN_ROOM_WING, 30);
+  const cands = [cleanA, cleanB, cleanC].filter((c) => c.length > 0 && area(c) <= target + 0.5);
+  cands.sort((x, y) => area(y) - area(x));
+  return cands[0] ?? cleanA;
 }
 
 type Plate = { rings: PathsD; z0: number; z1: number; part: Floor['part'] };
