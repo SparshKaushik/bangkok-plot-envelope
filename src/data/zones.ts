@@ -54,17 +54,18 @@ export const SUPPORTED_ZONE = 'ย.7';
 /** Example plots inside ย.7 for the "jump to example" button (from research 01 §6.3). */
 export const EXAMPLE_SITES: { id: string; label: string; short: string; center: LngLat; zoom: number; plot?: LngLat[] }[] = [
   {
-    id: 'pridi',
-    label: 'Pridi Banomyong (Sukhumvit 71), ย.7-17',
-    short: 'Pridi Banomyong · cap binds',
-    center: [100.5963, 13.7252],
+    id: 'chaloem-r9',
+    label: 'Chaloem Phrakiat R.9 Rd (vacant lot), ย.7-29',
+    short: 'Chaloem Phrakiat R.9 · cap binds',
+    center: [100.65276, 13.67704],
     zoom: 17,
-    // ~44 m frontage on Pridi Banomyong (W 29.3 m), ~59 m deep
+    // Fenced vacant land (grass/banana, "no trespassing" sign; Street View Dec 2024), south side of
+    // Chaloem Phrakiat R.9 Rd (BMA W 24 m). 44 m frontage, 58 m deep, ~2,560 m²; ~680 m from MRT Si Udom.
     plot: [
-      [100.596012, 13.725],
-      [100.596562, 13.725],
-      [100.596572, 13.7254],
-      [100.596022, 13.7254],
+      [100.652585, 13.677317],
+      [100.652989, 13.677276],
+      [100.652934, 13.676754],
+      [100.65253, 13.676795],
     ],
   },
   {
@@ -82,17 +83,18 @@ export const EXAMPLE_SITES: { id: string; label: string; short: string; center: 
     ],
   },
   {
-    id: 'ekkamai',
-    label: 'Pridi Banomyong north (Ekkamai side), ย.7-16',
-    short: 'Ekkamai side · small plot',
-    center: [100.5971, 13.7341],
-    zoom: 17.3,
-    // 36 m frontage, 45 m deep, west side of Pridi Banomyong
+    id: 'sam-thahan',
+    label: 'Soi Sam Thahan, On Nut (vacant lot), ย.7-20',
+    short: 'Soi Sam Thahan · small soi plot',
+    center: [100.59646, 13.70258],
+    zoom: 17.5,
+    // Fenced vacant lot (overgrown, banana/papaya; Street View Nov 2025), east side of Soi Sam Thahan
+    // (BMA W 6 m). 32 m frontage, 42 m deep, ~1,350 m²; ~560 m from BTS On Nut.
     plot: [
-      [100.597277, 13.733878],
-      [100.597361, 13.734193],
-      [100.596958, 13.734295],
-      [100.596874, 13.73398],
+      [100.596352, 13.702364],
+      [100.596216, 13.702621],
+      [100.596561, 13.702796],
+      [100.596697, 13.702539],
     ],
   },
 ];
