@@ -132,6 +132,21 @@ export const IconUndo = () => (
     <path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" />
   </Svg>
 );
+/** Sparkles: the AI Custom Building Studio and custom concept designs. */
+export const IconSparkles = ({ size = 16 }: { size?: number }) => (
+  <Svg size={size}>
+    <path d="M10 4.5Q11 11 17.5 12 11 13 10 19.5 9 13 2.5 12 9 11 10 4.5Z" />
+    <path d="M18.5 2.5v4.2M16.4 4.6h4.2" />
+    <path d="M19 16.5v3M17.5 18h3" />
+  </Svg>
+);
+/** Padlock: secrets that stay in memory only. */
+export const IconLock = ({ size = 14 }: { size?: number }) => (
+  <Svg size={size}>
+    <rect x="5" y="10.5" width="14" height="10" rx="2.2" />
+    <path d="M8 10.5V7.8a4 4 0 0 1 8 0v2.7" />
+  </Svg>
+);
 /** Satellite: aerial imagery basemap. */
 export const IconSatellite = () => (
   <Svg>

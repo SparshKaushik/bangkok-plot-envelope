@@ -1,10 +1,10 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { Design } from '../engine/designs';
 import type { BuildingType } from '../engine/types';
 import { EXAMPLE_SITES } from '../data/zones';
 import { designBadge, designKpiLine, builderActionTip } from './DesignsCard';
 import { useDismiss } from './hooks';
-import { IconChevron, IconExternal, IconFit, IconPen, IconPin, IconTrash } from './icons';
+import { IconChevron, IconExternal, IconFit, IconPen, IconPin, IconSparkles, IconTrash } from './icons';
 
 interface Props {
   designs: Design[];
@@ -23,13 +23,44 @@ export interface PlotActions {
   example(id: string): void;
 }
 
-/** Bottom-center dock: the three concept designs at a glance + the breakdown and plot menus. */
+/**
+ * Bottom-center dock: the concept designs at a glance (the standard three, plus the ✨ custom concept last when one is
+ * active) + the breakdown and plot menus. The selected card is scrolled into view when the row overflows.
+ */
 export function DesignDock({ designs, type, selected, onSelect, onBreakdown, onEditRoad, plotActions }: Props) {
   const active = designs[Math.min(selected, designs.length - 1)] ?? null;
   const blocked = active && !active.totals ? active : null;
   const tip = blocked ? builderActionTip(blocked) : null;
+  const hasCustom = designs.some((d) => d.id === 'custom');
+  // When the cards overflow (four on a laptop, any on a phone) the row scrolls sideways: keep the selected card in view
+  // (on select and on resize), fade the clipped edges, and let a mouse wheel scroll it.
+  const cardsRef = useRef<HTMLDivElement>(null);
+  const selRef = useRef(selected);
+  selRef.current = selected;
+  const [fade, setFade] = useState('');
+  useEffect(() => {
+    const row = cardsRef.current;
+    if (!row) return;
+    const onScroll = () => setFade(edgeFade(row));
+    const ro = new ResizeObserver(() => {
+      revealCard(row, selRef.current, false);
+      setFade(edgeFade(row));
+    });
+    ro.observe(row);
+    row.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      ro.disconnect();
+      row.removeEventListener('scroll', onScroll);
+    };
+  }, []);
+  useEffect(() => {
+    const row = cardsRef.current;
+    if (!row) return;
+    revealCard(row, selected, true);
+    setFade(edgeFade(row));
+  }, [selected, designs]);
   return (
-    <div className="dock glass" role="region" aria-label="Concept designs">
+    <div className={`dock glass${hasCustom ? ' with-custom' : ''}`} role="region" aria-label="Concept designs">
       {blocked && (
         <div className="dock-why glass" role="status">
           <div className="dock-why-body">
@@ -43,21 +74,36 @@ export function DesignDock({ designs, type, selected, onSelect, onBreakdown, onE
           )}
         </div>
       )}
-      <div className="dock-cards" role="radiogroup" aria-label="Select a concept design">
+      <div
+        className={`dock-cards${fade}`}
+        role="radiogroup"
+        aria-label="Select a concept design"
+        ref={cardsRef}
+        onWheel={(e) => {
+          const row = e.currentTarget;
+          if (row.scrollWidth > row.clientWidth && Math.abs(e.deltaY) > Math.abs(e.deltaX)) row.scrollLeft += e.deltaY;
+        }}
+      >
         {designs.map((d, i) => {
           const b = designBadge(d);
+          const custom = d.id === 'custom';
           return (
             <button
               key={d.id}
               role="radio"
               aria-checked={i === selected}
-              className={`dcard${i === selected ? ' on' : ''}${!d.totals ? ' blocked' : ''}`}
+              className={`dcard${custom ? ' custom' : ''}${i === selected ? ' on' : ''}${!d.totals ? ' blocked' : ''}`}
               onClick={() => onSelect(i)}
               onDoubleClick={onBreakdown}
-              title={d.totals ? d.tagline : `${d.name} not allowed: ${d.reason ?? ''}`}
+              title={
+                d.totals ? `${custom ? `Your custom design: ${d.name} · ` : ''}${d.tagline}` : `${d.name} not allowed: ${d.reason ?? ''}`
+              }
             >
               <span className="dcard-top">
-                <span className="dcard-name">{d.name}</span>
+                <span className="dcard-name">
+                  {custom && <IconSparkles size={13} />}
+                  <span className="dcard-name-text">{d.name}</span>
+                </span>
                 <span className={`pill-badge ${b.tone}`} title={b.title}>
                   {b.text}
                 </span>
@@ -75,6 +121,25 @@ export function DesignDock({ designs, type, selected, onSelect, onBreakdown, onE
       </div>
     </div>
   );
+}
+
+/** Scroll only the card row so card `i` is fully visible (scrollIntoView would also scroll the overflow-hidden app shell). */
+function revealCard(row: HTMLElement, i: number, smooth: boolean) {
+  const card = row.children[i];
+  if (!card) return;
+  const r = row.getBoundingClientRect();
+  const c = card.getBoundingClientRect();
+  const dx = c.left < r.left ? c.left - r.left - 6 : c.right > r.right ? c.right - r.right + 6 : 0;
+  if (Math.abs(dx) < 1) return;
+  const motion = smooth && !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  row.scrollBy({ left: dx, behavior: motion ? 'smooth' : 'auto' });
+}
+
+/** ` fade-l` / ` fade-r` classes for the edges of the row that hide more cards. */
+function edgeFade(row: HTMLElement): string {
+  const l = row.scrollLeft > 2;
+  const r = row.scrollLeft + row.clientWidth < row.scrollWidth - 2;
+  return `${l ? ' fade-l' : ''}${r ? ' fade-r' : ''}`;
 }
 
 /** `Plot ▾` dropdown: redraw, examples, fit, clear. */

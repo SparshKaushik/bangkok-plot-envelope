@@ -21,14 +21,17 @@ import {
   type WideningFC,
 } from './data/sitedata';
 import { matchEdge } from './engine/roads';
-import { analyseSite } from './engine/analysis';
+import { analyseSite, type SiteAnalysis } from './engine/analysis';
 import { buildEnvelope, type Envelope } from './engine/envelope';
 import { envelopeObject } from './map/envelopeMesh';
 import { EnvelopeCard } from './ui/EnvelopeCard';
 import { DesignBreakdown, checkScore, designBadge } from './ui/DesignsCard';
 import { generateDesigns, type Design } from './engine/designs';
+import { generateCustomDesign } from './engine/customDesign';
+import type { CustomBuildingSpec } from './engine/customSpec';
+import type { AiProviderId, SiteBriefContext } from './ai/client';
 import { designObject } from './map/designMesh';
-import { DEFAULT_TOGGLES, type BuildingType, type EdgeSpec, type Toggles } from './engine/types';
+import { DEFAULT_TOGGLES, type BuildingType, type EdgeSpec, type SiteInput, type Toggles } from './engine/types';
 import { readUrlState, writeUrlState } from './urlState';
 import { useMedia } from './ui/useMedia';
 import { MapLegend } from './ui/MapLegend';
@@ -53,10 +56,28 @@ import {
   type CameraState,
 } from './ui/camera';
 import { fmt, useDismiss } from './ui/hooks';
-import { IconCheck, IconChevron, IconGear, IconMoon, IconPen, IconPin, IconRules, IconSatellite, IconShare, IconSun } from './ui/icons';
+import {
+  IconCheck,
+  IconChevron,
+  IconGear,
+  IconMoon,
+  IconPen,
+  IconPin,
+  IconRules,
+  IconSatellite,
+  IconShare,
+  IconSparkles,
+  IconSun,
+} from './ui/icons';
 
 const INITIAL = readUrlState();
 const GoogleStreetViewAR = lazy(() => import('./map/GoogleStreetViewAR').then((m) => ({ default: m.GoogleStreetViewAR })));
+// The AI Custom Studio (presets, zod schema) loads on first open, or on hover of ✨ Custom; the Vercel AI SDK client loads
+// later still, only when the builder clicks Generate. Neither is in the initial bundle.
+const loadStudio = () => import('./ui/CustomStudioModal');
+const CustomStudioModal = lazy(() => loadStudio().then((m) => ({ default: m.CustomStudioModal })));
+const preloadStudio = () => void loadStudio().catch(() => {});
+const NO_KEYS: Record<AiProviderId, string> = { anthropic: '', openai: '', google: '' };
 
 const TYPES: { id: BuildingType; label: string; short: string; th: string }[] = [
   { id: 'condo', label: 'Condominium', short: 'Condo', th: 'อาคารอยู่อาศัยรวม' },
@@ -76,7 +97,8 @@ const PLOT_OUTLINE = 0x38bdf8;
 const plotReach = (p: PlotGeom) => Math.max(...p.xy.map(([x, y]) => Math.hypot(x, y)));
 
 type Pop = 'site' | 'legend' | null;
-type ModalId = 'rules' | 'assume' | 'breakdown' | null;
+/** `studio` (the AI Custom Studio) is a non-modal side panel: the map stays visible so tweaks show live. */
+type ModalId = 'rules' | 'assume' | 'breakdown' | 'studio' | null;
 /** Basemap theme: dark / light vector maps, or Esri World Imagery with labels (satellite hybrid). */
 export type Theme = 'dark' | 'light' | 'satellite';
 
@@ -98,6 +120,31 @@ function initialTheme(): Theme {
 
 /** Demolition spinner fallback in case the map never reports completion. */
 const DEMOLISH_TIMEOUT_MS = 6000;
+
+/** The inputs the standard designs were last computed from; the custom design reuses them so both share one frame. */
+interface DesignCtx {
+  input: SiteInput;
+  analysis: SiteAnalysis;
+  env: { B: Envelope; C: Envelope };
+}
+
+/** A custom design the engine could not shape on this plot: a blocked card in plain words (the error goes to the console). */
+function blockedCustom(spec: CustomBuildingSpec): Design {
+  return {
+    id: 'custom',
+    name: spec.name,
+    tagline: spec.tagline,
+    regime: 'B',
+    feasible: false,
+    reason: 'This custom design couldn’t be shaped to fit this plot. Try another silhouette, or one of the instant ideas.',
+    floors: [],
+    totals: null,
+    checks: [],
+    notes: [],
+    customSpec: spec,
+    unitLabel: spec.program.unitLabel,
+  };
+}
 const withIds = (s: ReadonlySet<string>, ids: string[]) => new Set([...s, ...ids]);
 const withoutIds = (s: ReadonlySet<string>, ids: string[]) => {
   if (!ids.some((id) => s.has(id))) return s as Set<string>;
@@ -136,6 +183,16 @@ export function App() {
   const [demolishedIds, setDemolishedIds] = useState<Set<string>>(() => new Set());
   const [demolishingIds, setDemolishingIds] = useState<Set<string>>(() => new Set());
   const [hoveredBuildingId, setHoveredBuildingId] = useState<string | null>(null);
+
+  // AI Custom Studio. `customSpec` is the saved custom concept (preset, AI result or live tweak); `customActive` puts it on
+  // the map as an extra concept card, on its own legal basis (`type` follows it). Picking a standard building type turns it
+  // off but keeps it saved, so ✨ Custom can resume it. `customSelected` marks the custom card as the selected design while
+  // `selDesign` keeps the standard pick (and the shareable URL index) underneath.
+  const [customSpec, setCustomSpec] = useState<CustomBuildingSpec | null>(null);
+  const [customActive, setCustomActive] = useState(false);
+  const [customSelected, setCustomSelected] = useState(false);
+  // AI provider keys: React state only. Never written to localStorage, sessionStorage, cookies or the URL; gone on reload.
+  const [apiKeys, setApiKeys] = useState<Record<AiProviderId, string>>(NO_KEYS);
 
   // Theme: <html data-theme> drives the CSS variables (satellite keeps the dark glass HUD, crisp over aerial
   // photos); the `bkk-theme` event carries the full basemap choice so the map restyles itself.
@@ -326,6 +383,7 @@ export function App() {
   const [designs, setDesigns] = useState<Design[]>([]);
   // the plot the designs were computed on: its frame origin moves with every drag, the massing stays put
   const [designsFor, setDesignsFor] = useState<PlotGeom | null>(null);
+  const [designCtx, setDesignCtx] = useState<DesignCtx | null>(null);
   const designsNow = useRef(true); // set by loadPlot: the next computation runs synchronously
   const designMs = useRef(0);
   const prevPlot = useRef<{ plot: PlotGeom | null; edges: number }>({ plot: null, edges: 0 });
@@ -335,12 +393,14 @@ export function App() {
     if (!analysis || !siteInput || !envelopes) {
       setDesigns([]);
       setDesignsFor(null);
+      setDesignCtx(null);
       return;
     }
     const run = () => {
       const t0 = performance.now();
       setDesigns(generateDesigns(siteInput, analysis, envelopes.B, envelopes.C));
       setDesignsFor(plot);
+      setDesignCtx({ input: siteInput, analysis, env: envelopes });
       designMs.current = performance.now() - t0;
       if (import.meta.env.DEV) console.debug(`designs ${designMs.current.toFixed(1)} ms`);
     };
@@ -350,7 +410,26 @@ export function App() {
     const t = setTimeout(run, Math.min(400, Math.max(60, 2 * designMs.current)));
     return () => clearTimeout(t);
   }, [analysis, siteInput, envelopes, plot, edgeCount]);
-  const design = designs[Math.min(selDesign, designs.length - 1)] ?? null;
+
+  // The custom concept, computed on the same inputs (and plot frame) as the standard designs, so live tweaks rebuild only
+  // this one design. Skipped while the context still belongs to the previous building type (a render before the designs
+  // effect catches up with a new legal basis).
+  const customDesign = useMemo(() => {
+    if (!customActive || !customSpec || !designCtx || designCtx.input.type !== customSpec.legalBasis) return null;
+    const t0 = performance.now();
+    try {
+      return generateCustomDesign(designCtx.input, designCtx.analysis, designCtx.env.B, designCtx.env.C, customSpec);
+    } catch (e) {
+      console.error('Custom design failed', e);
+      return blockedCustom(customSpec);
+    } finally {
+      if (import.meta.env.DEV) console.debug(`custom design ${(performance.now() - t0).toFixed(1)} ms`);
+    }
+  }, [customActive, customSpec, designCtx]);
+  const allDesigns = useMemo(() => (customDesign ? [...designs, customDesign] : designs), [designs, customDesign]);
+  const selIndex = customSelected && customDesign ? designs.length : Math.min(selDesign, designs.length - 1);
+  // While the custom card is selected but its design is still being computed, show no massing rather than a standard one.
+  const design = customActive && customSelected && !customDesign ? null : (allDesigns[selIndex] ?? null);
 
   // On a plot switch or a freshly drawn plot, open on the feasible design with the most counted GFA (the
   // previous index may be N/A here, e.g. a tower on a 6 m soi). Stays armed while roads/tiles finish
@@ -365,8 +444,13 @@ export function App() {
       .sort((a, b) => (b.d.totals?.gfa ?? 0) - (a.d.totals?.gfa ?? 0))[0];
     setSelDesign(best ? best.i : 0);
   }, [designs, selDesign]);
+  const allDesignsRef = useRef(allDesigns);
+  allDesignsRef.current = allDesigns;
+  /** Select a card by its index in `allDesigns` (dock, Street View AR, breakdown tabs). */
   const selectDesign = useCallback((i: number) => {
     autoSelectBestRef.current = false;
+    if (allDesignsRef.current[i]?.id === 'custom') return setCustomSelected(true);
+    setCustomSelected(false);
     setSelDesign(i);
   }, []);
 
@@ -500,7 +584,8 @@ export function App() {
     w.__setPlot = (r: LngLat[]) => mapRef.current?.setPlot(r);
     w.__map = () => mapRef.current?.getMap();
   }, []);
-  if (import.meta.env.DEV) (window as unknown as Record<string, unknown>).__debug = { roadLL, auto, analysis, plot, siteInput, designs };
+  if (import.meta.env.DEV)
+    (window as unknown as Record<string, unknown>).__debug = { roadLL, auto, analysis, plot, siteInput, designs, customDesign };
 
   const onPlotChange = useCallback((r: LngLat[] | null) => setRing(r), []);
 
@@ -552,6 +637,30 @@ export function App() {
     setModal(null);
     setSelectedEdge(null);
   };
+
+  // --- AI Custom Studio
+  /** Put a custom concept on the map and select its card; its legal basis becomes the building type (rules, envelopes). */
+  const applyCustom = useCallback((spec: CustomBuildingSpec) => {
+    setCustomSpec(spec);
+    setCustomActive(true);
+    setCustomSelected(true);
+    setType(spec.legalBasis);
+  }, []);
+  /** Back to the standard concepts; the custom one stays saved for ✨ Custom to resume. */
+  const removeCustom = useCallback(() => {
+    setCustomActive(false);
+    setCustomSelected(false);
+  }, []);
+  const pickType = (t: BuildingType) => {
+    setType(t);
+    removeCustom();
+  };
+  const toggleStudio = () => {
+    setPop(null);
+    setSelectedEdge(null);
+    setModal((m) => (m === 'studio' ? null : 'studio'));
+  };
+  const setApiKey = useCallback((p: AiProviderId, key: string) => setApiKeys((k) => ({ ...k, [p]: key })), []);
 
   const jumpTo = (id: string) => {
     const s = EXAMPLE_SITES.find((x) => x.id === id)!;
@@ -706,7 +815,7 @@ export function App() {
   // Camera shortcuts: Q / E turn 30° left / right. Not while typing, in a modal or in Google Street View.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.ctrlKey || e.metaKey || e.altKey || modal || googleSV) return;
+      if (e.ctrlKey || e.metaKey || e.altKey || (modal && modal !== 'studio') || googleSV) return;
       const t = e.target as HTMLElement | null;
       if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
       const key = e.key.toLowerCase();
@@ -741,6 +850,28 @@ export function App() {
 
   const supported = !!zone?.supported;
   const hasResults = !!(analysis && envelopes);
+  // Plain-language site facts sent with an AI prompt, so the model shapes the concept around this plot's real rules.
+  const siteBrief: SiteBriefContext | null = useMemo(() => {
+    if (!plot || !zone?.zone || !analysis || !envelopes) return null;
+    const roads = analysis.roads
+      .map(
+        (r) =>
+          `${r.name || 'Unnamed road'} (${r.isPublic ? 'public' : 'private'}, ${fmt(r.width, 1)} m wide, ${fmt(r.frontage)} m frontage)`,
+      )
+      .join('; ');
+    return {
+      areaM2: Math.round(plot.area),
+      zone: zone.zone,
+      roadsSummary: roads || 'No road frontage detected (access over private land)',
+      stationSummary: station
+        ? `${station.name}, ${fmt(station.distance)} m from the plot (${station.basis})`
+        : 'No rail station within 3 km',
+      farCap: analysis.far,
+      midRiseAvailable: envelopes.B.available,
+      highRiseAvailable: envelopes.C.available,
+      highRiseReason: envelopes.C.available ? undefined : envelopes.C.reason,
+    };
+  }, [plot, zone, analysis, envelopes, station]);
   const score = design ? checkScore(design.checks) : null;
   const assumptionsChanged = (Object.keys(DEFAULT_TOGGLES) as (keyof Toggles)[]).some((k) => toggles[k] !== DEFAULT_TOGGLES[k]);
   const siteWarnings =
@@ -775,7 +906,7 @@ export function App() {
 
   return (
     <div
-      className={`app${phone ? ' phone' : ''}${drawing ? ' is-drawing' : ''}${street ? ' is-street' : ''}${showCollisionCard && !drawing ? ' has-collisions' : ''}`}
+      className={`app${phone ? ' phone' : ''}${drawing ? ' is-drawing' : ''}${street ? ' is-street' : ''}${showCollisionCard && !drawing ? ' has-collisions' : ''}${modal === 'studio' ? ' studio-open' : ''}`}
     >
       <MapView
         ref={mapRef}
@@ -821,20 +952,54 @@ export function App() {
                 {plot && <h1 className="sr-only">Plot Envelope</h1>}
               </div>
               {zonePill}
-              <div className="pill seg-pill type-seg" role="radiogroup" aria-label="Building type">
-                {TYPES.map((t) => (
-                  <button
-                    key={t.id}
-                    role="radio"
-                    aria-checked={type === t.id}
-                    className={type === t.id ? 'on' : ''}
-                    title={`${t.label} · ${t.th}`}
-                    aria-label={t.label}
-                    onClick={() => setType(t.id)}
-                  >
-                    {t.short}
-                  </button>
-                ))}
+              <div className="type-group">
+                <div className={`pill seg-pill type-seg${customActive ? ' basis' : ''}`} role="radiogroup" aria-label="Building type">
+                  {TYPES.map((t) => (
+                    <button
+                      key={t.id}
+                      role="radio"
+                      aria-checked={type === t.id}
+                      className={type === t.id ? 'on' : ''}
+                      title={
+                        customActive && type === t.id
+                          ? `Your custom design follows ${t.label} rules · click for the standard ${t.short} concepts`
+                          : `${t.label} · ${t.th}`
+                      }
+                      aria-label={t.label}
+                      onClick={() => pickType(t.id)}
+                    >
+                      {t.short}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  className={`pill custom-pill${customActive ? ' on' : ''}`}
+                  aria-haspopup="dialog"
+                  aria-expanded={modal === 'studio'}
+                  aria-label={
+                    customActive && customSpec
+                      ? `Custom design studio: ${customSpec.name} is on the map`
+                      : customSpec
+                        ? `Custom design studio: ${customSpec.name} is saved`
+                        : 'Custom design studio'
+                  }
+                  title={
+                    customActive && customSpec
+                      ? `Custom design: ${customSpec.name} · ${TYPES.find((t) => t.id === customSpec.legalBasis)?.label} rules · click to customise`
+                      : customSpec
+                        ? `Resume your custom design: ${customSpec.name}`
+                        : 'Design your own building: 1-click ideas, or describe it to AI'
+                  }
+                  onPointerEnter={preloadStudio}
+                  onFocus={preloadStudio}
+                  onClick={toggleStudio}
+                >
+                  <IconSparkles />
+                  <span>Custom</span>
+                  {/* active: the name on wide screens, a glowing dot elsewhere; saved but off the map: an amber dot */}
+                  {customSpec && <i className={`custom-dot${customActive ? ' on' : ''}`} aria-hidden="true" />}
+                  {customActive && customSpec && <span className="custom-name">{customSpec.name}</span>}
+                </button>
               </div>
             </div>
 
@@ -919,9 +1084,9 @@ export function App() {
                 <i className="dot C" /> High
               </button>
               <button
-                className={`layer${showMassing && designs.length ? ' on' : ''}`}
+                className={`layer${showMassing && allDesigns.length ? ' on' : ''}`}
                 aria-pressed={showMassing}
-                disabled={!designs.length}
+                disabled={!allDesigns.length}
                 title="Show or hide the 3D building model"
                 onClick={() => setShowMassing((v) => !v)}
               >
@@ -1007,7 +1172,7 @@ export function App() {
                   theme={theme}
                   show={show}
                   envelopes={envelopes}
-                  massing={showMassing && designs.length > 0}
+                  massing={showMassing && allDesigns.length > 0}
                   type={type}
                   hasPlot={!!plot}
                 />
@@ -1042,11 +1207,11 @@ export function App() {
           ) : (
             plot &&
             supported &&
-            (designs.length > 0 ? (
+            (allDesigns.length > 0 ? (
               <DesignDock
-                designs={designs}
+                designs={allDesigns}
                 type={type}
-                selected={Math.min(selDesign, designs.length - 1)}
+                selected={selIndex}
                 onSelect={selectDesign}
                 onBreakdown={() => {
                   setPop(null);
@@ -1160,21 +1325,28 @@ export function App() {
           title={design.name}
           subtitle={
             <>
+              {design.id === 'custom' && (
+                <span className="sub-ai">
+                  <IconSparkles size={13} /> Custom design ·{' '}
+                </span>
+              )}
               <span className={`pill-badge ${designBadge(design).tone}`} title={designBadge(design).title}>
                 {designBadge(design).text}
               </span>{' '}
-              {typeInfo.label} · {plot ? `${fmt(plot.area)} m² site` : ''}
+              {typeInfo.label}
+              {design.id === 'custom' ? ' rules' : ''} · {plot ? `${fmt(plot.area)} m² site` : ''}
             </>
           }
           onClose={() => setModal(null)}
           head={
             <Tabs<Design['id']>
               value={design.id}
-              onChange={(id) => selectDesign(designs.findIndex((d) => d.id === id))}
-              items={designs.map((d) => ({
+              onChange={(id) => selectDesign(allDesigns.findIndex((d) => d.id === id))}
+              items={allDesigns.map((d) => ({
                 id: d.id,
                 label: (
                   <>
+                    {d.id === 'custom' && <IconSparkles size={12} />}
                     {d.name} <i className={`tab-dot ${designBadge(d).tone}`} />
                   </>
                 ),
@@ -1186,14 +1358,36 @@ export function App() {
           <DesignBreakdown key={design.id} design={design} type={type} />
         </Modal>
       )}
+      {modal === 'studio' && !drawing && (
+        <Suspense
+          fallback={
+            <div className="studio glass studio-loading" role="status">
+              <span className="spinner" aria-hidden="true" /> Opening the Custom Studio…
+            </div>
+          }
+        >
+          <CustomStudioModal
+            spec={customSpec}
+            active={customActive}
+            design={customDesign}
+            plotStatus={!plot ? 'none' : !supported ? 'unsupported' : 'ready'}
+            site={siteBrief}
+            apiKeys={apiKeys}
+            onApiKeyChange={setApiKey}
+            onApply={applyCustom}
+            onRemove={removeCustom}
+            onClose={() => setModal(null)}
+          />
+        </Suspense>
+      )}
       {googleSV && plot && (
         <Suspense fallback={null}>
           <GoogleStreetViewAR
             plot={plot}
             roadEdgeIndices={roadEdgeIndices}
             roadWidths={roadWidths}
-            designs={designs}
-            selectedDesign={Math.min(selDesign, Math.max(0, designs.length - 1))}
+            designs={allDesigns}
+            selectedDesign={Math.max(0, selIndex)}
             onSelectDesign={selectDesign}
             type={type}
             envelopes={envelopes}
