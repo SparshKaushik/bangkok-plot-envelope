@@ -405,6 +405,34 @@ describe('runBuildingAgent (agentic tool-calling loop)', () => {
     expect(called).toBe(false);
   });
 
+  it('sends generous maxOutputTokens + low thinkingLevel to Gemini 4 and throws instead of saying "Done." on empty MAX_TOKENS', async () => {
+    let seenBody: Record<string, unknown> | null = null;
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      seenBody = JSON.parse(String(init?.body ?? '{}'));
+      return jsonResponse({
+        candidates: [{ content: { role: 'model', parts: [] }, finishReason: 'MAX_TOKENS' }],
+        usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 2048, totalTokenCount: 2148 },
+      });
+    }) as unknown as typeof fetch;
+
+    await expect(
+      runBuildingAgent({
+        modelId: 'gemini-4-neon',
+        apiKey: FAKE_KEYS.google,
+        prompt: 'make a twin tower with a bridge',
+        site: SITE,
+        currentSpec: null,
+        history: [],
+        onSpecUpdate: () => {},
+      }),
+    ).rejects.toMatchObject({ code: 'bad-output' });
+
+    const cfg = (seenBody as unknown as { generationConfig?: { maxOutputTokens?: number; thinkingConfig?: { thinkingLevel?: string } } })
+      ?.generationConfig;
+    expect(cfg?.maxOutputTokens).toBeGreaterThanOrEqual(16384);
+    expect(cfg?.thinkingConfig?.thinkingLevel).toBe('low');
+  });
+
   it('redacts API keys from any error message', () => {
     const raw = `Invalid key ${FAKE_KEYS.anthropic} and ${FAKE_KEYS.google}`;
     const cleaned = redactSecrets(raw, FAKE_KEYS.anthropic);

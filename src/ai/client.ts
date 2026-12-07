@@ -406,9 +406,9 @@ const elementInput = z.object({
   xFrac: z.number().min(-0.9).max(0.9).optional().describe('Offset along the street as a fraction of the anchor’s half-length (−0.9–0.9).'),
   yFrac: z.number().min(-0.9).max(0.9).optional().describe('Offset into the plot as a fraction of the anchor’s half-depth (−0.9 = street side, 0.9 = back).'),
   zOffsetM: z.number().min(-6).max(24).optional().describe('Vertical offset from the anchor level in metres (−6–24).'),
-  widthM: z.number().min(1).max(40).optional().describe('Width in metres (1–40).'),
-  depthM: z.number().min(1).max(40).optional().describe('Depth in metres (1–40).'),
-  heightM: z.number().min(0.3).max(35).optional().describe('Height in metres (0.3–35).'),
+  widthM: z.number().min(0.25).max(40).optional().describe('Width in metres (0.25–40).'),
+  depthM: z.number().min(0.25).max(40).optional().describe('Depth in metres (0.25–40).'),
+  heightM: z.number().min(0.15).max(35).optional().describe('Height in metres (0.15–35).'),
   rotationDeg: z.number().min(-180).max(180).optional().describe('Plan rotation (−180–180°).'),
   colorHex: z.string().optional().describe('Colour #rrggbb.'),
   material: z.enum(ELEMENT_MATERIALS).optional().describe('stone, wood, glass, metal, concrete, emissive, water, foliage.'),
@@ -936,13 +936,37 @@ export async function runBuildingAgent(args: RunBuildingAgentArgs): Promise<RunB
       messages: nextMessages,
       tools,
       stopWhen: stepCountIs(10),
-      maxOutputTokens: 2048,
+      maxOutputTokens: 16384,
       maxRetries: 2,
       abortSignal: args.signal,
       timeout: REQUEST_TIMEOUT_MS,
+      ...(provider === 'google'
+        ? { providerOptions: { google: { thinkingConfig: { thinkingLevel: 'low' } } } }
+        : {}),
     });
 
-    const replyText = result.text.trim() || (workingSpec ? `Updated ${workingSpec.name} on your plot.` : 'Done.');
+    const text = result.text.trim();
+    if (!text && toolEvents.length === 0) {
+      const name = findProvider(provider).label;
+      if (result.finishReason === 'length') {
+        throw new AiClientError(
+          'bad-output',
+          `${name} ran out of response tokens before updating the building. Please try again.`,
+          { provider },
+        );
+      }
+      throw new AiClientError(
+        'bad-output',
+        `${name} finished without editing the building (${result.finishReason || 'empty response'}). Try again or pick another model.`,
+        { provider },
+      );
+    }
+
+    const replyText =
+      text ||
+      (workingSpec
+        ? `Updated ${workingSpec.name}: ${toolEvents.map((t) => t.label).join('; ')}.`
+        : toolEvents.map((t) => t.label).join('; '));
     // Keep compact clean user/assistant history for the next conversational turn (avoid carrying giant tool JSON blobs).
     const updatedHistory: ModelMessage[] = [...nextMessages, { role: 'assistant', content: replyText }];
 
