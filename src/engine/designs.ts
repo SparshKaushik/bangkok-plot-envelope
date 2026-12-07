@@ -1329,6 +1329,19 @@ export function towerDesign(input: SiteInput, a: SiteAnalysis, env: Envelope): D
       base = parcel;
       phase = { parcel: area(parcel) };
     }
+  } else if (2 * fullFootprint > 0.5 * p.cap) {
+    // A capped programme (e.g. condo/office ≤ 10,000 m² on a large plot): a 2-storey podium over the whole
+    // footprint would consume the cap before a tower can rise. Shrink the podium to a compact street-front
+    // parcel (~20% of the cap, ≥ 1,200 m²) so the tower rises cleanly above it and the rest stays open.
+    const target = Math.max(1200, 0.2 * p.cap);
+    if (target < 0.8 * fullFootprint) {
+      const clear = clipAbove(base, planes21, F.ground + 2 * FLOOR.parking + 8 * F.typical + PARAPET);
+      const parcel = compactFootprint(base, target, n, clear, roadFront(input, plane0, n));
+      if (parcel) {
+        base = parcel;
+        phase = { parcel: area(parcel) };
+      }
+    }
   }
   const maxTowers = phase ? MAX_TOWERS_PHASE : MAX_TOWERS;
 
