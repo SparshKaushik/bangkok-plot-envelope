@@ -400,14 +400,31 @@ export function analyseSite(input: SiteInput): SiteAnalysis {
   const planesFor = (g: Governing | null): PlaneLine[] => {
     const out: PlaneLine[] = [];
     if (!g) return out;
-    for (const i of g.edges) {
-      const a = plot[i];
-      const b = plot[(i + 1) % plot.length];
-      const L = Math.hypot(b[0] - a[0], b[1] - a[1]);
-      if (L < 1e-6) continue;
-      const nIn: XY = [-(b[1] - a[1]) / L, (b[0] - a[0]) / L]; // CCW ring: interior on the left
-      const p: XY = [a[0] - nIn[0] * g.effWidth, a[1] - nIn[1] * g.effWidth]; // far boundary
-      out.push({ p, n: nIn, roadKey: g.key });
+    // MR55 ข้อ 44 / ข้อ 46:
+    // - Conservative default: take the lower envelope of 2:1 planes from ALL abutting public roads (each at its own width).
+    // - With cornerRelaxation on (ข้อ 46): any public road meeting a wider public road at a corner (with narrower frontage ≤ 60 m)
+    //   drops its own restrictive plane so the wider corner road's 2:1 plane governs instead.
+    const activeRoads = publicRoads.filter((r) => {
+      if (!toggles.cornerRelaxation) return true;
+      const wider = publicRoads.filter((w) => w.width > r.width && meetAtCorner(r, w, plot.length));
+      return !(wider.length > 0 && r.frontage <= 60);
+    });
+    // Put the primary governing road (or its relaxing wider road) first so tower orientation stays aligned to it.
+    const ordered = [...activeRoads].sort((a, b) => {
+      const aPri = a.key === g.key || (g.relaxedBy != null && a.name === g.relaxedBy) ? 0 : 1;
+      const bPri = b.key === g.key || (g.relaxedBy != null && b.name === g.relaxedBy) ? 0 : 1;
+      return aPri - bPri || b.width - a.width;
+    });
+    for (const r of ordered) {
+      for (const i of r.edges) {
+        const a = plot[i];
+        const b = plot[(i + 1) % plot.length];
+        const L = Math.hypot(b[0] - a[0], b[1] - a[1]);
+        if (L < 1e-6) continue;
+        const nIn: XY = [-(b[1] - a[1]) / L, (b[0] - a[0]) / L]; // CCW ring: interior on the left
+        const p: XY = [a[0] - nIn[0] * r.width, a[1] - nIn[1] * r.width]; // far boundary of this road
+        out.push({ p, n: nIn, roadKey: r.key });
+      }
     }
     return out;
   };
@@ -628,7 +645,7 @@ export function analyseSite(input: SiteInput): SiteAnalysis {
       group: 'flag',
       title: 'EIA threshold',
       value: `≥ ${EIA.units} ${type === 'hotel' || type === 'dorm' ? 'rooms' : 'units'} or ≥ ${fmt(EIA.usableArea)} m² usable${type === 'mixed' ? ' (shops included)' : ''} → EIA (6–12 months)`,
-      clause: 'MNRE notification 2561 items 30–31 (R33)',
+      clause: 'MNRE EIA notification B.E. 2566 (amended No. 2 B.E. 2568)',
       status: 'info',
     });
     if (type === 'mixed')
@@ -638,16 +655,16 @@ export function analyseSite(input: SiteInput): SiteAnalysis {
         title: 'Commercial EIA (2025 notice)',
         value: `Retail buildings ≥ ${fmt(EIA_COMMERCIAL.area)} m² or ≥ ${EIA_COMMERCIAL.height} m need an EIA; designs keep the shops under ${fmt(EIA_COMMERCIAL.area)} m²`,
         detail: 'The notice names retail, department-store and office + retail buildings; a condo over shops is not named, so this is flagged, not failed.',
-        clause: 'MNRE (ฉบับที่ 2) 2568 (R33)',
+        clause: 'MNRE (ฉบับที่ 2) 2568 item 27',
         status: 'info',
       });
   } else {
     rules.push({
       id: 'eia',
       group: 'flag',
-      title: 'EIA (2025 notice)',
-      value: 'Office ≥ 23 m or ≥ 10,000 m² may need an EIA (MNRE No. 2, B.E. 2568; thresholds unverified)',
-      clause: 'MNRE (ฉบับที่ 2) 2568',
+      title: 'Office EIA threshold',
+      value: 'Private office ≥ 23 m tall or ≥ 10,000 m² requires an EIA (Item 27.3)',
+      clause: 'MNRE EIA notification B.E. 2566 (amended No. 2 B.E. 2568) item 27.3',
       status: 'warn',
     });
   }

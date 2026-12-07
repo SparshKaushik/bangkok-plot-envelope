@@ -141,6 +141,20 @@ export const useCustomAiStore = create<CustomAiState>()(
                   (e.role === 'user' || e.role === 'assistant' || e.role === 'error') &&
                   typeof e.text === 'string',
               )
+              .map((e) => ({
+                ...e,
+                tools: Array.isArray(e.tools)
+                  ? e.tools.filter(
+                      (t) =>
+                        !!t &&
+                        typeof t === 'object' &&
+                        typeof t.id === 'string' &&
+                        typeof t.tool === 'string' &&
+                        typeof t.label === 'string' &&
+                        (t.status === 'running' || t.status === 'done'),
+                    )
+                  : undefined,
+              }))
               .slice(-MAX_ENTRIES)
           : [];
         const history = Array.isArray(p.history)

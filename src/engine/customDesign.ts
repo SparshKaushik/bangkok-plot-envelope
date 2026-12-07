@@ -1584,11 +1584,19 @@ function fitElements(d: Design, input: SiteInput, env: Envelope, spec: CustomBui
   const frames = axes ? anchorFrames(d, axes.X, axes.Y) : null;
   if (!axes || !frames) return { spec, notes: [] };
   const plot: PathsD = ringsToPaths([input.plot]);
+  const footprint = ringsToPaths(env.footprint);
   const ground = ringsToPaths(d.floors.filter((f) => f.level === 1).flatMap((f) => f.rings));
-  const raised = intersectD(ground, ringsToPaths(env.footprint), FillRule.NonZero, PREC);
+  const raised = intersectD(ground, footprint, FillRule.NonZero, PREC);
+  const fireRoad = d.site?.fireRoadRings ? ringsToPaths(d.site.fireRoadRings) : [];
+  // Ground-level landscape features (pools, tree groves) sit in the open yard clear of the paved fire road;
+  // ground-level architectural structures must obey the regime's legal setback footprint AND stay clear of the fire road.
+  const groundYard = fireRoad.length ? differenceD(plot, fireRoad, FillRule.NonZero, PREC) : plot;
+  const groundStructure = fireRoad.length ? differenceD(footprint, fireRoad, FillRule.NonZero, PREC) : footprint;
   const roofSlab = ringsToPaths(d.floors[d.floors.length - 1].rings);
   const podiumFloors = d.floors.filter((f) => f.part === 'podium');
   const podiumSlab = podiumFloors.length ? ringsToPaths(podiumFloors[podiumFloors.length - 1].rings) : raised;
+  const midFloor = d.floors[Math.floor(d.floors.length / 2)];
+  const midSlab = midFloor ? ringsToPaths(midFloor.rings) : raised;
   const planes = env.planes.filter((pl) => pl.kind === 'plane');
   const cap = d.regime === 'B' ? DECK_MAX : Infinity;
   const kept: CustomElement[] = [];
@@ -1596,7 +1604,8 @@ function fitElements(d: Design, input: SiteInput, env: Envelope, spec: CustomBui
   const dropped: string[] = [];
   const floating: string[] = [];
   for (const e of els) {
-    const region = e.anchor === 'ground' ? plot : raised;
+    const isLandscapeGround = e.anchor === 'ground' && (e.kind === 'water-pool' || e.kind === 'tree-grove');
+    const region = e.anchor === 'ground' ? (isLandscapeGround ? groundYard : groundStructure) : raised;
     let fit: { e: CustomElement; inst: ElementInstance[] } | null = null;
     search: for (const pull of [1, 0.7, 0.4, 0]) {
       for (const k of [1, 0.85, 0.7, 0.55, 0.4, 0.25]) {
@@ -1624,11 +1633,12 @@ function fitElements(d: Design, input: SiteInput, env: Envelope, spec: CustomBui
       dropped.push(e.id);
       continue;
     }
-    // under the 2 : 1 plane at every corner of every copy, and below 23 m in regime B
+    // under the 2 : 1 plane at every corner of every copy, and below 23 m in regime B (ground water pools capped at landscape scale)
     let ceil = cap;
     for (const q of fit.inst) for (const p of elementCorners(q)) ceil = Math.min(ceil, planes.length ? heightAt(planes, p) : Infinity);
     const z0 = fit.inst[0].z0;
-    const h = Math.min(fit.e.heightM, ceil - z0 - 0.05);
+    const maxElemH = e.anchor === 'ground' && e.kind === 'water-pool' ? 2.5 : fit.e.heightM;
+    const h = Math.min(maxElemH, ceil - z0 - 0.05);
     if (!(h >= 0.3)) {
       dropped.push(e.id);
       continue;
@@ -1638,10 +1648,10 @@ function fitElements(d: Design, input: SiteInput, env: Envelope, spec: CustomBui
       heightM: h,
       zOffsetM: e.anchor === 'ground' ? z0 : Math.max(-6, z0 - (frames[e.anchor]?.z ?? 0)),
     };
-    // Detect anything floating in mid-air off the roof / podium slab or lifted above it (so the AI model gets a direct warning).
+    // Detect anything floating in mid-air off the roof / podium / mid slab or lifted above it (so the AI model gets a direct warning).
     const intentionalSpan = out.kind === 'sky-bridge' || out.kind === 'cantilever-deck';
-    if (!intentionalSpan && (out.anchor === 'roof' || out.anchor === 'podium')) {
-      const support = out.anchor === 'roof' ? roofSlab : podiumSlab;
+    if (!intentionalSpan && (out.anchor === 'roof' || out.anchor === 'podium' || out.anchor === 'mid')) {
+      const support = out.anchor === 'roof' ? roofSlab : out.anchor === 'podium' ? podiumSlab : midSlab;
       const offSlab =
         support.length > 0 &&
         fit.inst.some((q) => {
@@ -1652,7 +1662,7 @@ function fitElements(d: Design, input: SiteInput, env: Envelope, spec: CustomBui
       const lifted = out.zOffsetM > 0.25;
       if (offSlab || lifted) {
         floating.push(
-          `'${out.id}' (${offSlab && lifted ? 'overhangs off the roof edge and is lifted above the slab' : offSlab ? 'extends off the supporting roof slab into open air' : `floats ${out.zOffsetM.toFixed(1)} m above the ${out.anchor} deck`})`,
+          `'${out.id}' (${offSlab && lifted ? `overhangs off the ${out.anchor} edge and is lifted above the slab` : offSlab ? `extends off the supporting ${out.anchor} slab into open air` : `floats ${out.zOffsetM.toFixed(1)} m above the ${out.anchor} deck`})`,
         );
       }
     }

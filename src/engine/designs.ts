@@ -1956,7 +1956,7 @@ export function finish(d: Design, input: SiteInput, a: SiteAnalysis, env: Envelo
       label: eia ? 'EIA required' : near ? 'Close to the EIA threshold' : 'No EIA needed',
       value: `${t.units} ${input.type === 'hotel' || input.type === 'dorm' ? 'rooms' : 'units'} · ${fmt(t.usable)} m² usable${shops ? ' (shops included)' : ''}`,
       limit: `EIA if ≥ ${EIA.units} or ≥ ${fmt(EIA.usableArea)} m²`,
-      clause: 'MNRE 2561 items 30–31 (R33)',
+      clause: 'MNRE EIA notification B.E. 2566 (amended No. 2 B.E. 2568)',
       status: eia ? 'warn' : near ? 'warn' : 'info',
     });
     if (shops) {
@@ -1968,17 +1968,17 @@ export function finish(d: Design, input: SiteInput, a: SiteAnalysis, env: Envelo
         label: nearRetail ? 'Shops close to the commercial EIA size' : 'Commercial EIA (2025 notice)',
         value: `${fmt(t.retailGross)} m² of shops`,
         limit: `retail buildings ≥ ${fmt(EIA_COMMERCIAL.area)} m² or ≥ ${EIA_COMMERCIAL.height} m (condo over shops not named)`,
-        clause: 'MNRE (ฉบับที่ 2) 2568 (R33)',
+        clause: 'MNRE (ฉบับที่ 2) 2568 item 27',
         status: nearRetail ? 'warn' : 'info',
       });
     }
   } else if (t.deck >= HIGH_RISE_H || t.grossAll >= EXTRA_LARGE_GFA) {
     checks.push({
       id: 'eia',
-      label: 'EIA (2025 notice)',
-      value: 'high-rise or ≥ 10,000 m² office',
-      limit: 'thresholds unverified',
-      clause: 'MNRE (ฉบับที่ 2) 2568',
+      label: 'EIA required',
+      value: `${fmt(t.grossAll)} m² · ${fmt(t.deck, 1)} m height`,
+      limit: 'private office ≥ 23 m or ≥ 10,000 m²',
+      clause: 'MNRE EIA notification B.E. 2566 (amended No. 2 B.E. 2568) item 27.3',
       status: 'warn',
     });
   }

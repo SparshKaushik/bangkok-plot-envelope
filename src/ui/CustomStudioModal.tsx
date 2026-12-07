@@ -1,8 +1,8 @@
 // Compact, agentic Custom Building popover.
 // The user describes what they want; the model uses live tool calls to create or incrementally refine the 3D building,
 // showing each step as it happens and ending with a short summary. ArchitectBot is the assistant's face; a Thinking Orb
-// ("shaping") marks the live step. Conversation history stays in module memory across popover open/close (never keys,
-// never persisted to disk).
+// ("shaping") marks the live step. Chats, draft, model choice and custom spec persist locally in localStorage via Zustand
+// (`bkk-custom-ai-v1`), while API keys stay strictly in React memory (never persisted).
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { ThinkingOrb } from 'thinking-orbs';
 import { ArrowUpIcon, CheckIcon, ChevronDownIcon, KeyRoundIcon, MessageSquarePlusIcon, SquareIcon, Trash2Icon, XIcon } from 'lucide-react';
@@ -338,9 +338,11 @@ export function CustomStudioModal(props: CustomStudioProps) {
         appendEntry({ role: 'error', text: msg });
       }
     } finally {
-      setRunning(false);
-      setLiveTools([]);
-      requestAnimationFrame(() => inputRef.current?.focus());
+      if (abortRef.current === ctrl || abortRef.current === null) {
+        setRunning(false);
+        setLiveTools([]);
+        requestAnimationFrame(() => inputRef.current?.focus());
+      }
     }
   };
 

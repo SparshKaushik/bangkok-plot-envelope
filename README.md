@@ -41,11 +41,13 @@ src/
     customSpec.ts  Zod schema & sanitiser for custom building concepts (test fixtures in customSpec.fixtures.ts)
     customDesign.ts deterministic ย.7 custom concept generator (reconciled areas + compliance)
     roads.ts       matching plot edges to road centrelines
-  ai/          lazy-loaded browser-only Vercel AI SDK client (Claude, OpenAI/Codex, Gemini; memory-only BYOK)
+  ai/          lazy-loaded browser-only agentic Vercel AI SDK client (Claude 5.5 & Gemini 4; memory-only BYOK)
+  store/       Zustand localStorage store for Custom AI chats, active spec & model choice (never stores keys)
+  components/ui/ shadcn/ui primitives (Radix Dialog, Popover, Tabs, Button, Input, Badge, Separator)
   geo/         local metric frame (equirectangular at the plot centroid), plot edges
   data/        loaders for the baked data, zone lookup, example sites
-  map/         MapLibre map, Overture buildings, three.js custom layer, terra-draw plot editing
-  ui/          React panels & lazy-loaded AI Custom Building Studio
+  map/         MapLibre map, Overture buildings, three.js custom layer, terra-draw plot editing, Street View AR
+  ui/          React HUD, ArchitectBot, prompt-bar Custom AI popover & AI Keys dialog
 scripts/       build-time data bakes (BMA zoning, BMA road register, OSM stations)
 public/data/   baked data, served as static files
 ```
@@ -54,7 +56,7 @@ public/data/   baked data, served as static files
 - **Live updates.** The envelope recomputes on every drag frame (typically < 5 ms). Designs are debounced (90 ms) and take 15–50 ms on typical plots.
 - **Roads.** Each plot edge is matched to the BMA road register (right-of-way widths) and to OSM roads read from the basemap tiles already on screen. Widths are labelled by source: *BMA register*, *class default · estimate*, or *your input*. Every edge can be corrected by hand.
 - **Unclear law → conservative default + a visible toggle.** See the *Assumptions* tab: FAR bonus, parking excluded from GFA, corner-plot relaxation, station proximity, road continuity.
-- **AI Custom Building Studio (`✨ Custom`).** Describe or refine a custom building in plain English in a compact popover (ArchitectBot avatar, live Thinking Orb + tool-call pills, prompt-bar composer) using your own Claude (Opus 5.5 / Sonnet 5.5) or Gemini 4 (Neon / Carbon / Hydrogen) API key via the Vercel AI SDK; the agent edits the 3D model live through tool calls (keys stay strictly in React memory — never stored in `localStorage`, `sessionStorage`, cookies, or URLs). AI outputs a Zod-validated `CustomBuildingSpec` (form, floor mix, facade cladding, green walls, sky-gardens, twin-tower sky-bridge, crowns, rooftop and open-area amenities) while the deterministic ย.7 engine still enforces every setback, 2:1 plane, FAR, OSR, and parking rule.
+- **AI Custom Building Studio (`Custom`).** Describe or refine a custom building in plain English in a compact shadcn/ui prompt-bar popover (`ArchitectBot` avatar, live `thinking-orbs` shaping orb, live tool-call pills, popover model selector, dedicated AI Keys dialog) using your own **Claude** (`Opus 5.5` / `Sonnet 5.5`) or **Gemini 4** (`Neon` / `Carbon` / `Hydrogen`) API key via the Vercel AI SDK. The agent edits the 3D model live through tool calls (sculpting twist/taper/chamfer/tiers, boutique twin towers + sky-bridge, 8 facade patterns, custom materials, and 14 freeform 3D elements) while the deterministic ย.7 engine still enforces every setback, 2:1 plane, FAR, OSR, and parking rule. Chats, selected model, and custom building state persist locally in `localStorage` (`bkk-custom-ai-v1`) via Zustand; **API keys stay strictly in React memory and are never stored in `localStorage`, `sessionStorage`, cookies, or URLs**.
 
 The reasoning behind each technical decision is in [`docs/build-log.md`](docs/build-log.md). The legal research and the build spec are in [`docs/research/`](docs/research/).
 

@@ -682,12 +682,14 @@ describe('custom design: freeform elements', () => {
       const { input, env } = envFor(site, spec, d.regime);
       const planes = env.planes.filter((pl) => pl.kind === 'plane');
       const plot = ringsToPaths([input.plot]);
-      const ground = intersectD(ringsToPaths(d.floors[0].rings), ringsToPaths(env.footprint), FillRule.NonZero, 3);
+      const footprint = ringsToPaths(env.footprint);
+      const ground = intersectD(ringsToPaths(d.floors[0].rings), footprint, FillRule.NonZero, 3);
       const inst = customElementInstances(d);
       expect(inst.length).toBe(kept.reduce((s, e) => s + e.repeatCount, 0));
       for (const e of inst) {
         const ring = elementCorners(e);
-        const region = e.anchor === 'ground' ? plot : ground;
+        const isLandscapeGround = e.anchor === 'ground' && (e.kind === 'water-pool' || e.kind === 'tree-grove');
+        const region = e.anchor === 'ground' ? (isLandscapeGround ? plot : footprint) : ground;
         expect(pathsArea(differenceD(ringsToPaths([ring]), region, FillRule.NonZero, 3)), e.id).toBeLessThan(0.02);
         for (const p of ring) expect(e.z0 + e.h, e.id).toBeLessThanOrEqual(heightAt(planes, p) + 1e-6);
         if (d.regime === 'B') expect(e.z0 + e.h).toBeLessThan(DECK_MAX + 1e-6);

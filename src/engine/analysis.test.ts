@@ -285,6 +285,21 @@ describe('governing road per regime and corner relaxation', () => {
     expect(a.governing.B?.key).toBe('front');
     expect(a.governing.B?.effWidth).toBe(10);
   });
+  it('corner plot 2:1 plane takes lower envelope of all public roads by default, and wider road under MR55 ข้อ 46 relaxation', () => {
+    const plot = box(55, 55);
+    // South edge (y=0): 30 m road; West edge (x=0): 10 m road. Point (50, 6) is 6 m behind wide road and 50 m from narrow road.
+    const edges = [road(30, 'wide'), priv, priv, road(10, 'narrow')];
+    const evalH = (planes: { p: XY; n: XY }[], x: number, y: number) =>
+      Math.min(...planes.map((pl) => 2 * ((x - pl.p[0]) * pl.n[0] + (y - pl.p[1]) * pl.n[1])));
+    const off = run(plot, edges, false);
+    const on = run(plot, edges, true);
+    // Both unrelaxed and MR55 ข้อ 46 relaxed must cap (50, 6) at 2 * (30 + 6) = 72 m (never 120 m or 160 m!).
+    expect(evalH(off.a.planes.C, 50, 6)).toBeCloseTo(72, 1);
+    expect(evalH(on.a.planes.C, 50, 6)).toBeCloseTo(72, 1);
+    // Point (6, 50) near narrow road is 2 * (10 + 6) = 32 m without relaxation, relaxed to 2 * (30 + 50) = 160 m with ข้อ 46.
+    expect(evalH(off.a.planes.C, 6, 50)).toBeCloseTo(32, 1);
+    expect(evalH(on.a.planes.C, 6, 50)).toBeCloseTo(160, 1);
+  });
 });
 
 describe('condo over shops and dormitory', () => {
@@ -363,7 +378,7 @@ describe('condo over shops and dormitory', () => {
     const m = analyseSite(site({ type: 'mixed' }));
     expect(m.rules.find((r) => r.id === 'eia')!.value).toMatch(/^≥ 80 units or ≥ 4,000 m² usable \(shops included\)/);
     const c = m.rules.find((r) => r.id === 'eia-retail')!;
-    expect(c.clause).toBe('MNRE (ฉบับที่ 2) 2568 (R33)');
+    expect(c.clause).toBe('MNRE (ฉบับที่ 2) 2568 item 27');
     expect(c.status).toBe('info');
     expect(analyseSite(site({ type: 'condo' })).rules.find((r) => r.id === 'eia-retail')).toBeUndefined();
   });

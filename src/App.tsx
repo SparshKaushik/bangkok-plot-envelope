@@ -438,8 +438,18 @@ export function App() {
   }, [customActive, customSpec, designCtx]);
   const allDesigns = useMemo(() => (customDesign ? [...designs, customDesign] : designs), [designs, customDesign]);
   const selIndex = customSelected && customDesign ? designs.length : Math.min(selDesign, designs.length - 1);
-  // While the custom card is selected but its design is still being computed, show no massing rather than a standard one.
-  const design = customActive && customSelected && !customDesign ? null : (allDesigns[selIndex] ?? null);
+  // While the custom card is selected (on a matching legal basis) but its design is still computing, hold massing briefly;
+  // if a shared URL or type switch changed `type` away from `customSpec.legalBasis`, show the standard design instead of null.
+  const customMatchesType = !!customSpec && type === customSpec.legalBasis;
+  const design = customActive && customSelected && customMatchesType && !customDesign ? null : (allDesigns[selIndex] ?? null);
+
+  // If a shared URL loaded with explicit plot/type (`#s=`) whose type differs from persisted custom state, deactivate custom so the shared scene shows cleanly.
+  useEffect(() => {
+    if ((INITIAL.p || INITIAL.t) && customActive && customSpec && INITIAL.t && INITIAL.t !== customSpec.legalBasis) {
+      deactivateCustomStore();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // On a plot switch or a freshly drawn plot, open on the feasible design with the most counted GFA (the
   // previous index may be N/A here, e.g. a tower on a 6 m soi). Stays armed while roads/tiles finish
@@ -1216,7 +1226,11 @@ export function App() {
               {assumptionsChanged && <i className="warn-dot" />}
             </button>
 
-            <button className={`pill tool${copied ? ' ok' : ''}`} onClick={copyLink} title="Copy a link to this exact scene">
+            <button
+              className={`pill tool${copied ? ' ok' : ''}`}
+              onClick={copyLink}
+              title="Copy a link to this plot, roads and settings (standard designs)"
+            >
               {copied ? <IconCheck /> : <IconShare />}
               <span className="tool-label">{copied ? 'Copied' : 'Share'}</span>
             </button>

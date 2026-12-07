@@ -721,10 +721,12 @@ export async function runBuildingAgent(args: RunBuildingAgentArgs): Promise<RunB
     const ev: AgentToolEvent = { id: `t-${++seq}`, tool: toolName, label: summarizeLabel(toolName, input), status: 'running' };
     toolEvents.push(ev);
     args.onToolEvent?.({ ...ev });
-    const out = fn();
-    ev.status = 'done';
-    args.onToolEvent?.({ ...ev });
-    return out;
+    try {
+      return fn();
+    } finally {
+      ev.status = 'done';
+      args.onToolEvent?.({ ...ev });
+    }
   };
 
   try {
@@ -949,7 +951,7 @@ export async function runBuildingAgent(args: RunBuildingAgentArgs): Promise<RunB
       maxOutputTokens: 16384,
       maxRetries: 2,
       abortSignal: args.signal,
-      timeout: REQUEST_TIMEOUT_MS,
+      timeout: { totalMs: 240_000, stepMs: REQUEST_TIMEOUT_MS },
       ...(provider === 'google'
         ? { providerOptions: { google: { thinkingConfig: { thinkingLevel: 'low' } } } }
         : {}),

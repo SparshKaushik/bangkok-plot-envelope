@@ -246,8 +246,8 @@ function ownMaterial<M extends THREE.Material | THREE.Material[]>(mat: M): M {
 
 /** Design massing whose opacity can be faded cleanly: a depth-only pre-pass keeps only the
  *  nearest surface visible, so a see-through tower doesn't show its own back walls. */
-function ghostableDesign(d: Design, type: BuildingType): THREE.Group {
-  const g = designObject(d, type);
+function ghostableDesign(d: Design, type: BuildingType, plotXY?: XY[]): THREE.Group {
+  const g = designObject(d, type, plotXY);
   const meshes: THREE.Mesh[] = [];
   g.traverse((c) => {
     if ((c as THREE.Mesh).isMesh) meshes.push(c as THREE.Mesh);
@@ -525,7 +525,7 @@ export function GoogleStreetViewAR(props: GoogleStreetViewARProps) {
     const t = three.current;
     if (!t) return;
     const group = new THREE.Group();
-    if (design?.floors.length) group.add(ghostableDesign(design, type));
+    if (design?.floors.length) group.add(ghostableDesign(design, type, plot.xy));
     if (envelopes) {
       for (const k of ['B', 'C'] as const) {
         const env = envelopes[k];
