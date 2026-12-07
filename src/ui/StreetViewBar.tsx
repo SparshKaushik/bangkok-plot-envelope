@@ -3,6 +3,9 @@ import type { EdgeRow } from './EdgePopover';
 import { googleStreetViewUrl, streetShot } from './camera';
 import { IconClose, IconExternal, IconStreet } from './icons';
 import { fmt } from './hooks';
+import { Button } from '@/components/ui/button';
+
+const barBtn = 'max-[720px]:flex-1';
 
 /** Minimal HUD while in street view: pick the road edge to look from, open Google Street View, exit. */
 export function StreetViewBar(props: {
@@ -40,22 +43,18 @@ export function StreetViewBar(props: {
         ))}
       </div>
       {props.onGoogleAR && (
-        <button className="btn" onClick={props.onGoogleAR} title="Open Google Street View with 3D AR overlay">
+        <Button className={barBtn} onClick={props.onGoogleAR} title="Open Google Street View with 3D AR overlay">
           Google AR
-        </button>
+        </Button>
       )}
-      <a
-        className="btn"
-        href={googleStreetViewUrl(shot.eye, shot.heading)}
-        target="_blank"
-        rel="noopener noreferrer"
-        title="Open in Google Maps"
-      >
-        Maps <IconExternal />
-      </a>
-      <button className="btn primary" onClick={props.onExit} title="Exit street view (Esc)">
+      <Button asChild className={barBtn}>
+        <a href={googleStreetViewUrl(shot.eye, shot.heading)} target="_blank" rel="noopener noreferrer" title="Open in Google Maps">
+          Maps <IconExternal />
+        </a>
+      </Button>
+      <Button variant="default" className={barBtn} onClick={props.onExit} title="Exit street view (Esc)">
         <IconClose size={14} /> Exit
-      </button>
+      </Button>
     </div>
   );
 }

@@ -6,13 +6,18 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import type { ModelMessage } from 'ai';
 import { ThinkingOrb } from 'thinking-orbs';
+import { ArrowUpIcon, CheckIcon, ChevronDownIcon, KeyRoundIcon, MessageSquarePlusIcon, SquareIcon, Trash2Icon, XIcon } from 'lucide-react';
 import type { AgentToolEvent, DesignFeedback, SiteBriefContext } from '../ai/client';
-import { findModel, findProvider, type AiProviderId } from '../ai/models';
+import { AI_MODELS, AI_PROVIDERS, findModel, findProvider, type AiProviderId } from '../ai/models';
 import type { CustomBuildingSpec } from '../engine/customSpec';
 import type { Design } from '../engine/designs';
 import { ArchitectBot } from './ArchitectBot';
 import { designBadge, designKpiLine } from './DesignsCard';
-import { IconArrowUp, IconCheck, IconChevron, IconClose, IconKey, IconNewChat, IconStop, IconTrash } from './icons';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { Separator } from '@/components/ui/separator';
+import { cn } from '@/lib/utils';
 
 export interface CustomStudioProps {
   spec: CustomBuildingSpec | null;
@@ -22,6 +27,7 @@ export interface CustomStudioProps {
   site: SiteBriefContext | null;
   modelId: string;
   apiKeys: Record<AiProviderId, string>;
+  onModelChange(modelId: string): void;
   onOpenKeys(): void;
   onApply(spec: CustomBuildingSpec): void;
   evaluateSpec(spec: CustomBuildingSpec): DesignFeedback | null;
@@ -46,6 +52,153 @@ const chatStore: { entries: ChatEntry[]; history: ModelMessage[]; draft: string;
 
 const MAX_INPUT_PX = 132;
 
+const headIcon = 'relative size-[30px] [&_svg:not([class*=size-])]:size-[15px]';
+const sendBtn = cn(
+  'ml-0.5 size-[30px] border-0 shadow-[0_1px_2px_rgba(0,0,0,.3)] hover:not-disabled:opacity-86 active:not-disabled:translate-y-0 active:not-disabled:scale-[.93] max-[720px]:ml-auto',
+  'disabled:border-0 disabled:bg-surface-3 disabled:text-faint disabled:opacity-100 disabled:shadow-none',
+);
+
+/**
+ * The prompt bar's model pill (`● Sonnet 5.5 ▾`) and its popover: the five models grouped by provider, a check on the
+ * selected one, an emerald dot where that provider's key is already in memory, and an `API keys…` footer item that opens
+ * the keys dialog. Picking a model switches immediately and closes the popover. Arrow keys move through the items.
+ */
+function ModelSelect({
+  modelId,
+  apiKeys,
+  onModelChange,
+  onOpenKeys,
+}: {
+  modelId: string;
+  apiKeys: Record<AiProviderId, string>;
+  onModelChange(modelId: string): void;
+  onOpenKeys(): void;
+}) {
+  const [open, setOpen] = useState(false);
+  const listRef = useRef<HTMLDivElement>(null);
+  /** Set when the footer item hands off to the keys dialog, so closing doesn't pull focus back to the pill. */
+  const toKeys = useRef(false);
+  const model = findModel(modelId);
+  const hasKey = apiKeys[model.provider].trim().length > 0;
+  const keyCount = AI_PROVIDERS.filter((p) => apiKeys[p.id].trim().length > 0).length;
+
+  const items = () => Array.from(listRef.current?.querySelectorAll<HTMLElement>('[role^="menuitem"]') ?? []);
+  const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    const all = items();
+    const i = all.indexOf(document.activeElement as HTMLElement);
+    const go = (n: number) => (e.preventDefault(), all[(n + all.length) % all.length]?.focus());
+    if (e.key === 'ArrowDown') go(i + 1);
+    else if (e.key === 'ArrowUp') go(i - 1);
+    else if (e.key === 'Home') go(0);
+    else if (e.key === 'End') go(all.length - 1);
+  };
+  const item =
+    'h-8 w-full justify-start gap-2 rounded-lg border-0 px-2 text-[13px] font-medium text-ink-2 hover:not-disabled:bg-secondary hover:not-disabled:text-foreground focus-visible:bg-secondary focus-visible:text-foreground focus-visible:outline-none active:not-disabled:translate-y-0';
+
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <Button
+          variant="outline"
+          size="sm"
+          className="h-7 gap-1.5 border-border pr-2 pl-2.5 font-medium text-muted-foreground hover:not-disabled:text-foreground data-[state=open]:border-line-2 data-[state=open]:bg-secondary data-[state=open]:text-foreground [&_svg]:opacity-70"
+          title="Choose the AI model"
+          aria-label={`Model: ${model.label}${hasKey ? '' : ' (no key yet)'}. Choose model`}
+        >
+          <i
+            aria-hidden="true"
+            className={cn('size-1.5 shrink-0 rounded-full', hasKey ? 'bg-emerald shadow-[0_0_6px_var(--emerald)]' : 'bg-faint')}
+          />
+          <span>{model.shortLabel}</span>
+          <ChevronDownIcon className={cn('size-3 transition-transform duration-150', open && 'rotate-180')} />
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent
+        side="top"
+        align="start"
+        sideOffset={8}
+        className="w-[248px] p-1"
+        onOpenAutoFocus={(e) => {
+          e.preventDefault();
+          listRef.current?.querySelector<HTMLElement>('[aria-checked="true"]')?.focus();
+        }}
+        onCloseAutoFocus={(e) => {
+          if (toKeys.current) e.preventDefault();
+          toKeys.current = false;
+        }}
+      >
+        <div ref={listRef} role="menu" aria-label="AI model" onKeyDown={onKeyDown}>
+          {AI_PROVIDERS.map((p, gi) => {
+            const ready = apiKeys[p.id].trim().length > 0;
+            return (
+              <div key={p.id} role="group" aria-labelledby={`ms-${p.id}`}>
+                {gi > 0 && <Separator className="my-1" />}
+                <div className="flex items-center justify-between px-2 pt-1.5 pb-1">
+                  <span id={`ms-${p.id}`} className="text-[10.5px] font-semibold tracking-[.09em] text-muted-foreground uppercase">
+                    {p.label}
+                  </span>
+                  <span className={cn('inline-flex items-center gap-1 text-[10.5px] font-medium', ready ? 'text-ok' : 'text-faint')}>
+                    <i
+                      aria-hidden="true"
+                      className={cn(
+                        'size-1.5 rounded-full',
+                        ready ? 'bg-emerald shadow-[0_0_5px_var(--emerald)]' : 'border border-solid border-line-3',
+                      )}
+                    />
+                    {ready ? 'Key set' : 'No key'}
+                  </span>
+                </div>
+                {AI_MODELS.filter((m) => m.provider === p.id).map((m) => {
+                  const on = m.id === model.id;
+                  return (
+                    <Button
+                      key={m.id}
+                      variant="ghost"
+                      role="menuitemradio"
+                      aria-checked={on}
+                      tabIndex={on ? 0 : -1}
+                      className={cn(item, on && 'text-foreground')}
+                      onClick={() => {
+                        onModelChange(m.id);
+                        setOpen(false);
+                      }}
+                    >
+                      <i
+                        aria-hidden="true"
+                        className={cn('size-1.5 shrink-0 rounded-full', ready ? 'bg-emerald' : 'border border-solid border-line-3')}
+                      />
+                      <span className="flex-1 text-left">{m.shortLabel}</span>
+                      {on && <CheckIcon className="size-3.5 text-foreground" />}
+                    </Button>
+                  );
+                })}
+              </div>
+            );
+          })}
+          <Separator className="my-1" />
+          <Button
+            variant="ghost"
+            role="menuitem"
+            tabIndex={-1}
+            className={item}
+            onClick={() => {
+              toKeys.current = true;
+              setOpen(false);
+              onOpenKeys();
+            }}
+          >
+            <KeyRoundIcon className="size-3.5 text-ai" />
+            <span className="flex-1 text-left">API keys…</span>
+            <Badge variant={keyCount ? 'success' : 'outline'} className="px-1.5 text-[10px]">
+              {keyCount}/{AI_PROVIDERS.length} set
+            </Badge>
+          </Button>
+        </div>
+      </PopoverContent>
+    </Popover>
+  );
+}
+
 /** The page theme for the orb's ink: satellite keeps the dark HUD, so it resolves to dark too. */
 function useDocTheme(): 'dark' | 'light' {
   const read = () => (document.documentElement.dataset.theme === 'light' ? 'light' : 'dark');
@@ -59,7 +212,8 @@ function useDocTheme(): 'dark' | 'light' {
 }
 
 export function CustomStudioModal(props: CustomStudioProps) {
-  const { spec, active, design, plotStatus, site, modelId, apiKeys, onOpenKeys, onApply, evaluateSpec, onRemove, onClose } = props;
+  const { spec, active, design, plotStatus, site, modelId, apiKeys, onModelChange, onOpenKeys, onApply, evaluateSpec, onRemove, onClose } =
+    props;
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const feedRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -249,25 +403,50 @@ export function CustomStudioModal(props: CustomStudioProps) {
           <small>{running ? 'Shaping your building…' : 'Massing agent · Bangkok ย.7'}</small>
         </span>
         <div className="cp-head-acts">
+          <Button
+            variant="ghost"
+            size="icon"
+            className={headIcon}
+            title={`API keys · ${hasKey ? `${provider.label} key set` : `add your ${provider.keyLabel}`}`}
+            aria-label={`API keys${hasKey ? '' : ` (no ${provider.label} key yet)`}`}
+            onClick={onOpenKeys}
+          >
+            <KeyRoundIcon />
+            <i
+              aria-hidden="true"
+              className={cn(
+                'absolute top-[7px] right-[6px] size-[5px] rounded-full',
+                hasKey ? 'bg-emerald shadow-[0_0_5px_var(--emerald)]' : 'bg-ai shadow-[0_0_5px_var(--ai-glow)]',
+              )}
+            />
+          </Button>
           {entries.length > 0 && (
-            <button type="button" className="icon-btn cp-icon" title="New conversation" aria-label="New conversation" onClick={resetChat}>
-              <IconNewChat />
-            </button>
+            <Button
+              variant="ghost"
+              size="icon"
+              className={headIcon}
+              title="New conversation"
+              aria-label="New conversation"
+              onClick={resetChat}
+            >
+              <MessageSquarePlusIcon />
+            </Button>
           )}
           {active && spec && (
-            <button
-              type="button"
-              className="icon-btn cp-icon"
+            <Button
+              variant="ghost"
+              size="icon"
+              className={headIcon}
               title="Remove custom building from map"
               aria-label="Remove custom building"
               onClick={onRemove}
             >
-              <IconTrash />
-            </button>
+              <Trash2Icon />
+            </Button>
           )}
-          <button type="button" className="icon-btn cp-icon" title="Close (Esc)" aria-label="Close" onClick={onClose}>
-            <IconClose size={14} />
-          </button>
+          <Button variant="ghost" size="icon" className={headIcon} title="Close (Esc)" aria-label="Close" onClick={onClose}>
+            <XIcon />
+          </Button>
         </div>
       </header>
 
@@ -309,7 +488,7 @@ export function CustomStudioModal(props: CustomStudioProps) {
                     <div className="cp-tools">
                       {m.tools.map((t) => (
                         <span key={t.id} className="cp-tool done">
-                          <IconCheck /> {t.label}
+                          <CheckIcon /> {t.label}
                         </span>
                       ))}
                     </div>
@@ -331,7 +510,7 @@ export function CustomStudioModal(props: CustomStudioProps) {
                     <div className="cp-tools">
                       {liveTools.map((t) => (
                         <span key={t.id} className={`cp-tool ${t.status}`}>
-                          {t.status === 'running' ? <i className="cp-tool-pulse" aria-hidden="true" /> : <IconCheck />} {t.label}
+                          {t.status === 'running' ? <i className="cp-tool-pulse" aria-hidden="true" /> : <CheckIcon />} {t.label}
                         </span>
                       ))}
                     </div>
@@ -345,13 +524,17 @@ export function CustomStudioModal(props: CustomStudioProps) {
 
       <form className="pb-wrap" onSubmit={onSubmit} autoComplete="off">
         {!hasKey && (
-          <button type="button" className="pb-notice" onClick={onOpenKeys}>
-            <IconKey size={12} />
-            <span>
+          <Button
+            variant="ai"
+            className="h-auto w-full justify-start gap-[7px] rounded-xl border-dashed px-2.5 py-[7px] text-left text-[11.5px] leading-[1.35] font-normal text-ink-2 hover:not-disabled:border-solid hover:not-disabled:bg-ai-soft hover:not-disabled:text-foreground"
+            onClick={onOpenKeys}
+          >
+            <KeyRoundIcon className="size-3" />
+            <span className="min-w-0 flex-1 whitespace-normal">
               Add your {provider.keyLabel} to chat with {model.shortLabel}
             </span>
-            <em>Set key</em>
-          </button>
+            <em className="font-semibold whitespace-nowrap text-ai-ink not-italic">Set key →</em>
+          </Button>
         )}
         <div className={`pb${running ? ' busy' : ''}`}>
           <label className="sr-only" htmlFor="cp-prompt">
@@ -368,35 +551,27 @@ export function CustomStudioModal(props: CustomStudioProps) {
             onKeyDown={onKeyDown}
           />
           <div className="pb-bar">
-            <button
-              type="button"
-              className={`pb-chip${hasKey ? ' ready' : ''}`}
-              title="Change model or API keys"
-              aria-label={`Model: ${model.label}${hasKey ? '' : ' (no key yet)'}. Change model or API keys`}
-              onClick={onOpenKeys}
-            >
-              <i className={`pb-dot${hasKey ? ' on' : ''}`} aria-hidden="true" />
-              <span>{model.shortLabel}</span>
-              <IconChevron />
-            </button>
+            <ModelSelect modelId={model.id} apiKeys={apiKeys} onModelChange={onModelChange} onOpenKeys={onOpenKeys} />
             <span className="pb-hint" aria-hidden="true">
               <kbd>↵</kbd> send · <kbd>⇧</kbd>
               <kbd>↵</kbd> new line
             </span>
             {running ? (
-              <button type="button" className="pb-send stop" onClick={stop} aria-label="Stop" title="Stop">
-                <IconStop />
-              </button>
+              <Button variant="default" size="icon" className={sendBtn} onClick={stop} aria-label="Stop" title="Stop">
+                <SquareIcon className="size-3 fill-current" />
+              </Button>
             ) : (
-              <button
+              <Button
                 type="submit"
-                className={`pb-send${canSend ? ' ready' : ''}`}
+                variant="default"
+                size="icon"
+                className={sendBtn}
                 disabled={!canSend}
                 aria-label="Send"
-                title={hasKey ? 'Send (Enter)' : 'Add an API key first'}
+                title={hasKey ? 'Send (Enter)' : `Send · you'll be asked for your ${provider.keyLabel}`}
               >
-                <IconArrowUp />
-              </button>
+                <ArrowUpIcon />
+              </Button>
             )}
           </div>
         </div>

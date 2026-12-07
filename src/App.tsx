@@ -42,7 +42,8 @@ import { EdgePopover, type EdgeRow } from './ui/EdgePopover';
 import { SitePopover, LARGE_PLOT } from './ui/SitePopover';
 import { ZoneNotice, exampleChip } from './ui/ZoneCard';
 import { DesignDock, PlotMenu, type PlotActions } from './ui/DesignDock';
-import { Modal, Tabs, DISCLAIMER } from './ui/Modal';
+import { Modal, DISCLAIMER } from './ui/Modal';
+import { Button } from '@/components/ui/button';
 import { StreetViewBar } from './ui/StreetViewBar';
 import { StreetMenu } from './ui/StreetMenu';
 import { CollisionBanner } from './ui/CollisionBanner';
@@ -831,9 +832,11 @@ export function App() {
   };
 
   // Esc closes the top-most layer: modal → popover → edge editor → street view. (Drawing and Google Street View AR handle their own Esc.)
+  // Radix layers (shadcn Dialogs, the model / Street / Plot popovers) dismiss themselves on a capture-phase listener and
+  // mark the event handled, so one Esc closes only the innermost layer: model popover → AI keys dialog → Custom AI.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || drawing || googleSV) return;
+      if (e.key !== 'Escape' || e.defaultPrevented || drawing || googleSV) return;
       if (modal) setModal(null);
       else if (pop) setPop(null);
       else if (selectedEdge != null) setSelectedEdge(null);
@@ -963,9 +966,9 @@ export function App() {
             <b>Click corners to draw your plot</b>
             <span className="db-sub"> · Click first point to close · Esc to cancel</span>
           </span>
-          <button className="btn sm" onClick={() => mapRef.current?.cancelDrawing()}>
+          <Button size="sm" onClick={() => mapRef.current?.cancelDrawing()}>
             Cancel
-          </button>
+          </Button>
         </div>
       ) : (
         <>
@@ -1072,6 +1075,7 @@ export function App() {
                   site={siteBrief}
                   modelId={aiModelId}
                   apiKeys={apiKeys}
+                  onModelChange={setAiModelId}
                   onOpenKeys={() => setModal('ai-keys')}
                   onApply={applyCustom}
                   evaluateSpec={evaluateCustomSpec}
@@ -1095,9 +1099,9 @@ export function App() {
                 </ol>
                 {zonesError && <p className="error">Could not load zoning data ({zonesError}).</p>}
                 <div className="welcome-actions">
-                  <button className="btn primary" disabled={!ready} onClick={startDrawing}>
+                  <Button variant="default" disabled={!ready} onClick={startDrawing}>
                     <IconPen /> Draw your land
-                  </button>
+                  </Button>
                 </div>
                 <div className="chip-row">
                   <span className="muted small">Try a site</span>
@@ -1289,7 +1293,7 @@ export function App() {
           )}
           {plot && zone && !supported && !street && (
             <div className="dock-mini">
-              <PlotMenu actions={plotActions} up />
+              <PlotMenu actions={plotActions} up className="bg-card glass-blur elev-glass-sm" />
             </div>
           )}
 
@@ -1332,55 +1336,54 @@ export function App() {
         </>
       )}
 
-      {modal === 'rules' && analysis && envelopes && (
-        <Modal
-          title="Rules & envelopes"
-          subtitle={
-            <>
-              Zone <span lang="th">{zone?.zone}</span> · {typeInfo.label} <span lang="th">({typeInfo.th})</span>
-            </>
-          }
-          onClose={() => setModal(null)}
-          head={
-            <Tabs<'rules' | 'env'>
-              value={rulesTab}
-              onChange={setRulesTab}
-              items={[
-                { id: 'rules', label: 'Rules that apply' },
-                { id: 'env', label: 'Envelopes B vs C' },
-              ]}
-            />
-          }
-          footer={<p className="fine">{DISCLAIMER}</p>}
-        >
-          {rulesTab === 'rules' ? (
+      <Modal<'rules' | 'env'>
+        open={modal === 'rules' && !!analysis && !!envelopes}
+        title="Rules & envelopes"
+        subtitle={
+          <>
+            Zone <span lang="th">{zone?.zone}</span> · {typeInfo.label} <span lang="th">({typeInfo.th})</span>
+          </>
+        }
+        onClose={() => setModal(null)}
+        tabs={{
+          value: rulesTab,
+          onChange: setRulesTab,
+          items: [
+            { id: 'rules', label: 'Rules that apply' },
+            { id: 'env', label: 'Envelopes B vs C' },
+          ],
+        }}
+        footer={<p className="fine">{DISCLAIMER}</p>}
+      >
+        {analysis &&
+          envelopes &&
+          (rulesTab === 'rules' ? (
             <RulesCard rules={analysis.rules} />
           ) : (
             <EnvelopeCard envelopes={envelopes} analysis={analysis} show={show} onShow={setShow} />
-          )}
-        </Modal>
-      )}
+          ))}
+      </Modal>
 
-      {modal === 'assume' && (
-        <Modal
-          title="Assumptions"
-          subtitle="Conservative by default · each toggle names the clause it relaxes"
-          onClose={() => setModal(null)}
-          footer={
-            <>
-              <p className="fine">{DISCLAIMER}</p>
-              <button className="btn sm" disabled={!assumptionsChanged} onClick={() => setToggles({ ...DEFAULT_TOGGLES })}>
-                Reset to defaults
-              </button>
-            </>
-          }
-        >
-          <AssumptionsCard t={toggles} onChange={(p) => setToggles((t) => ({ ...t, ...p }))} stationText={stationText} type={type} />
-        </Modal>
-      )}
+      <Modal
+        open={modal === 'assume'}
+        title="Assumptions"
+        subtitle="Conservative by default · each toggle names the clause it relaxes"
+        onClose={() => setModal(null)}
+        footer={
+          <>
+            <p className="fine">{DISCLAIMER}</p>
+            <Button size="sm" disabled={!assumptionsChanged} onClick={() => setToggles({ ...DEFAULT_TOGGLES })}>
+              Reset to defaults
+            </Button>
+          </>
+        }
+      >
+        <AssumptionsCard t={toggles} onChange={(p) => setToggles((t) => ({ ...t, ...p }))} stationText={stationText} type={type} />
+      </Modal>
 
-      {modal === 'breakdown' && design && (
-        <Modal
+      {design && (
+        <Modal<Design['id']>
+          open={modal === 'breakdown'}
           wide
           title={design.name}
           subtitle={
@@ -1398,35 +1401,32 @@ export function App() {
             </>
           }
           onClose={() => setModal(null)}
-          head={
-            <Tabs<Design['id']>
-              value={design.id}
-              onChange={(id) => selectDesign(allDesigns.findIndex((d) => d.id === id))}
-              items={allDesigns.map((d) => ({
-                id: d.id,
-                label: (
-                  <>
-                    {d.id === 'custom' && <IconSparkles size={12} />}
-                    {d.name} <i className={`tab-dot ${designBadge(d).tone}`} />
-                  </>
-                ),
-              }))}
-            />
-          }
+          tabs={{
+            value: design.id,
+            onChange: (id) => selectDesign(allDesigns.findIndex((d) => d.id === id)),
+            className: '[&_svg]:text-ai',
+            items: allDesigns.map((d) => ({
+              id: d.id,
+              label: (
+                <>
+                  {d.id === 'custom' && <IconSparkles size={12} />}
+                  {d.name} <i className={`tab-dot ${designBadge(d).tone}`} />
+                </>
+              ),
+            })),
+          }}
           footer={<p className="fine">{DISCLAIMER}</p>}
         >
           <DesignBreakdown key={design.id} design={design} type={type} />
         </Modal>
       )}
-      {modal === 'ai-keys' && (
-        <AiKeysDialog
-          modelId={aiModelId}
-          apiKeys={apiKeys}
-          onModelChange={setAiModelId}
-          onApiKeyChange={setApiKey}
-          onClose={() => setModal(null)}
-        />
-      )}
+      <AiKeysDialog
+        open={modal === 'ai-keys'}
+        modelId={aiModelId}
+        apiKeys={apiKeys}
+        onApiKeyChange={setApiKey}
+        onClose={() => setModal(null)}
+      />
       {googleSV && plot && (
         <Suspense fallback={null}>
           <GoogleStreetViewAR
