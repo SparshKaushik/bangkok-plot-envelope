@@ -4,13 +4,13 @@
 // ("shaping") marks the live step. Conversation history stays in module memory across popover open/close (never keys,
 // never persisted to disk).
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
-import type { ModelMessage } from 'ai';
 import { ThinkingOrb } from 'thinking-orbs';
 import { ArrowUpIcon, CheckIcon, ChevronDownIcon, KeyRoundIcon, MessageSquarePlusIcon, SquareIcon, Trash2Icon, XIcon } from 'lucide-react';
 import type { AgentToolEvent, DesignFeedback, SiteBriefContext } from '../ai/client';
 import { AI_MODELS, AI_PROVIDERS, findModel, findProvider, type AiProviderId } from '../ai/models';
 import type { CustomBuildingSpec } from '../engine/customSpec';
 import type { Design } from '../engine/designs';
+import { useCustomAiStore } from '../store/customAiStore';
 import { ArchitectBot } from './ArchitectBot';
 import { designBadge, designKpiLine } from './DesignsCard';
 import { Badge } from '@/components/ui/badge';
@@ -34,21 +34,6 @@ export interface CustomStudioProps {
   onRemove(): void;
   onClose(): void;
 }
-
-interface ChatEntry {
-  id: string;
-  role: 'user' | 'assistant' | 'error';
-  text: string;
-  tools?: AgentToolEvent[];
-}
-
-/** Module-level conversation memory (survives closing/reopening the popover; cleared on reload or New chat). */
-const chatStore: { entries: ChatEntry[]; history: ModelMessage[]; draft: string; seq: number } = {
-  entries: [],
-  history: [],
-  draft: '',
-  seq: 0,
-};
 
 const MAX_INPUT_PX = 132;
 
@@ -221,8 +206,12 @@ export function CustomStudioModal(props: CustomStudioProps) {
   specRef.current = spec;
   const theme = useDocTheme();
 
-  const [entries, setEntries] = useState<ChatEntry[]>(() => chatStore.entries);
-  const [prompt, setPrompt] = useState(() => chatStore.draft);
+  const entries = useCustomAiStore((s) => s.entries);
+  const prompt = useCustomAiStore((s) => s.draft);
+  const setPrompt = useCustomAiStore((s) => s.setDraft);
+  const appendEntry = useCustomAiStore((s) => s.appendEntry);
+  const setHistory = useCustomAiStore((s) => s.setHistory);
+  const resetChatStore = useCustomAiStore((s) => s.resetChat);
   const [running, setRunning] = useState(false);
   const [liveTools, setLiveTools] = useState<AgentToolEvent[]>([]);
 
@@ -231,10 +220,6 @@ export function CustomStudioModal(props: CustomStudioProps) {
   const apiKey = apiKeys[model.provider] ?? '';
   const hasKey = apiKey.trim().length > 0;
   const canSend = prompt.trim().length > 0 && !running;
-
-  useEffect(() => {
-    chatStore.draft = prompt;
-  }, [prompt]);
 
   // prompt-bar ergonomics: the textarea grows with its content up to a cap, then scrolls
   useLayoutEffect(() => {
@@ -256,11 +241,6 @@ export function CustomStudioModal(props: CustomStudioProps) {
     if (el) el.scrollTop = el.scrollHeight;
   }, [entries, liveTools, running]);
 
-  const commitEntries = (next: ChatEntry[]) => {
-    chatStore.entries = next;
-    setEntries(next);
-  };
-
   const stop = () => {
     abortRef.current?.abort();
     abortRef.current = null;
@@ -270,9 +250,7 @@ export function CustomStudioModal(props: CustomStudioProps) {
 
   const resetChat = () => {
     stop();
-    chatStore.entries = [];
-    chatStore.history = [];
-    setEntries([]);
+    resetChatStore();
     inputRef.current?.focus();
   };
 
@@ -282,17 +260,13 @@ export function CustomStudioModal(props: CustomStudioProps) {
     if (!text) return;
 
     if (!site) {
-      commitEntries([
-        ...chatStore.entries,
-        {
-          id: `m-${++chatStore.seq}`,
-          role: 'error',
-          text:
-            plotStatus === 'ready'
-              ? 'Still reading this plot’s roads and rules — try again in a second.'
-              : 'Pick a sample site or draw a plot in zone ย.7 first.',
-        },
-      ]);
+      appendEntry({
+        role: 'error',
+        text:
+          plotStatus === 'ready'
+            ? 'Still reading this plot’s roads and rules — try again in a second.'
+            : 'Pick a sample site or draw a plot in zone ย.7 first.',
+      });
       return;
     }
 
@@ -301,8 +275,7 @@ export function CustomStudioModal(props: CustomStudioProps) {
       return;
     }
 
-    const userEntry: ChatEntry = { id: `m-${++chatStore.seq}`, role: 'user', text };
-    commitEntries([...chatStore.entries, userEntry]);
+    appendEntry({ role: 'user', text });
     setPrompt('');
     setRunning(true);
     setLiveTools([]);
@@ -319,7 +292,7 @@ export function CustomStudioModal(props: CustomStudioProps) {
         prompt: text,
         site,
         currentSpec: active ? specRef.current : null,
-        history: chatStore.history,
+        history: useCustomAiStore.getState().history,
         onSpecUpdate: (nextSpec) => {
           if (ctrl.signal.aborted) return;
           specRef.current = nextSpec;
@@ -338,25 +311,22 @@ export function CustomStudioModal(props: CustomStudioProps) {
 
       if (abortRef.current !== ctrl) return;
       abortRef.current = null;
-      chatStore.history = res.messages;
-      commitEntries([
-        ...chatStore.entries,
-        {
-          id: `m-${++chatStore.seq}`,
-          role: 'assistant',
-          text: res.reply,
-          tools: res.toolEvents.length ? res.toolEvents : undefined,
-        },
-      ]);
+      setHistory(res.messages);
+      appendEntry({
+        role: 'assistant',
+        text: res.reply,
+        tools: res.toolEvents.length ? res.toolEvents : undefined,
+      });
     } catch (e) {
       if (abortRef.current !== ctrl) return;
       abortRef.current = null;
       const err = e as { name?: string; message?: string };
       if (err?.name === 'AbortError') {
-        commitEntries([
-          ...chatStore.entries,
-          { id: `m-${++chatStore.seq}`, role: 'assistant', text: 'Stopped.', tools: stepTools.length ? [...stepTools] : undefined },
-        ]);
+        appendEntry({
+          role: 'assistant',
+          text: 'Stopped.',
+          tools: stepTools.length ? [...stepTools] : undefined,
+        });
       } else {
         let msg = err?.message || `Couldn't reach ${provider.label}.`;
         try {
@@ -365,7 +335,7 @@ export function CustomStudioModal(props: CustomStudioProps) {
         } catch {
           /* keep fallback */
         }
-        commitEntries([...chatStore.entries, { id: `m-${++chatStore.seq}`, role: 'error', text: msg }]);
+        appendEntry({ role: 'error', text: msg });
       }
     } finally {
       setRunning(false);

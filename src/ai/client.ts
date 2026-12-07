@@ -450,11 +450,13 @@ const createBuildingInput = z.object({
   crownGlowHex: z.string().optional().describe('Evening crown glow #rrggbb hex color.'),
   roofAmenity: z.enum(ROOF_AMENITIES).optional().describe('Rooftop amenity.'),
   roofPavilion: z.boolean().optional().describe('Shaded pergola / bar pavilion on roof deck.'),
+  roofGreenery: z.boolean().optional().describe('Include plants/shrubs/trees on roofs and upper terraces (set false for clean treeless roofs).'),
   waterFeature: z.enum(WATER_FEATURES).optional().describe('Ground/podium water feature.'),
   sportsFeature: z.enum(SPORTS_FEATURES).optional().describe('Ground/podium sports or social feature.'),
   landscape: z.enum(LANDSCAPE_THEMES).optional().describe('Landscaping palette.'),
   pavilions: z.boolean().optional().describe('Shaded garden sala / cabanas.'),
   pathLighting: z.boolean().optional().describe('Warm glowing garden path bollards.'),
+  deckTrees: z.boolean().optional().describe('Include potted trees & shrubs on podium roof decks and elevated terraces (set false to remove trees from podium/deck roofs).'),
   ...sculptFields,
   ...facadeExtraFields,
   customElements: z.array(elementInput).max(24).optional().describe('Freeform 3D elements (max 24).'),
@@ -497,11 +499,13 @@ const updateFacadeInput = z.object({
 const updateRoofGroundsInput = z.object({
   roofAmenity: z.enum(ROOF_AMENITIES).optional().describe('Rooftop amenity: infinity-pool, rooftop-bar, sky-forest, solar-chillers, jogging-loop, pickleball-court, minimal.'),
   roofPavilion: z.boolean().optional().describe('Shaded pergola / bar pavilion on roof deck.'),
+  roofGreenery: z.boolean().optional().describe('Toggle roof greenery/trees/planters on all roofs & upper terraces (false removes all trees/shrubs from roofs).'),
   waterFeature: z.enum(WATER_FEATURES).optional().describe('Water feature: resort-pool, lap-pool, koi-pond, fountain-plaza, none.'),
   sportsFeature: z.enum(SPORTS_FEATURES).optional().describe('Sports/social feature: pickleball-court, half-basketball, jogging-loop, amphitheatre-lawn, cafe-terrace, none.'),
   landscape: z.enum(LANDSCAPE_THEMES).optional().describe('Landscape theme: tropical-palms, zen-courtyard, mediterranean, urban-plaza.'),
   pavilions: z.boolean().optional().describe('Toggle shaded garden pavilions/cabanas.'),
   pathLighting: z.boolean().optional().describe('Toggle warm glowing path bollards.'),
+  deckTrees: z.boolean().optional().describe('Toggle potted trees/shrubs on podium roof decks & sky terraces (false removes them).'),
   customElements: z.array(elementInput).max(24).optional().describe('Optional: add or update (by id) site / roof elements such as pools, groves, pergolas or helipads.'),
 });
 
@@ -792,6 +796,7 @@ export async function runBuildingAgent(args: RunBuildingAgentArgs): Promise<RunB
               roof: {
                 amenity: input.roofAmenity ?? base.roof.amenity,
                 pavilion: input.roofPavilion ?? true,
+                greenery: input.roofGreenery ?? true,
               },
               openArea: {
                 landscape: input.landscape ?? base.openArea.landscape,
@@ -799,6 +804,7 @@ export async function runBuildingAgent(args: RunBuildingAgentArgs): Promise<RunB
                 sportsFeature: input.sportsFeature ?? base.openArea.sportsFeature,
                 pavilions: input.pavilions ?? true,
                 pathLighting: input.pathLighting ?? true,
+                deckTrees: input.deckTrees ?? true,
               },
               customElements: upsertElements([], input.customElements ?? []),
             };
@@ -891,6 +897,7 @@ export async function runBuildingAgent(args: RunBuildingAgentArgs): Promise<RunB
                 ...cur.roof,
                 amenity: input.roofAmenity ?? cur.roof.amenity,
                 pavilion: input.roofPavilion ?? cur.roof.pavilion,
+                greenery: input.roofGreenery ?? cur.roof.greenery,
               },
               openArea: {
                 ...cur.openArea,
@@ -899,6 +906,7 @@ export async function runBuildingAgent(args: RunBuildingAgentArgs): Promise<RunB
                 sportsFeature: input.sportsFeature ?? cur.openArea.sportsFeature,
                 pavilions: input.pavilions ?? cur.openArea.pavilions,
                 pathLighting: input.pathLighting ?? cur.openArea.pathLighting,
+                deckTrees: input.deckTrees ?? cur.openArea.deckTrees,
               },
               customElements: input.customElements ? upsertElements(elementsOf(cur), input.customElements) : cur.customElements,
             };

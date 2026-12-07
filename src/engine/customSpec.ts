@@ -252,6 +252,8 @@ export const CustomBuildingSpecSchema = z.object({
     amenity: z.enum(ROOF_AMENITIES).default('infinity-pool'),
     /** Include a shaded pergola / bar pavilion on the roof deck. */
     pavilion: z.boolean().default(true),
+    /** Include planted beds, shrubs or trees on roof decks & upper terraces (false = clean treeless roof). */
+    greenery: z.boolean().optional(),
   }),
 
   openArea: z.object({
@@ -262,6 +264,8 @@ export const CustomBuildingSpecSchema = z.object({
     pavilions: z.boolean().default(true),
     /** Warm evening bollard / pathway accent glow nodes in the open area. */
     pathLighting: z.boolean().default(true),
+    /** Scatter potted trees & shrubs on podium roofs and elevated decks (false = clear treeless podium/decks). */
+    deckTrees: z.boolean().optional(),
   }),
 
   /** Freeform architectural elements (max 24), each with a stable id. */

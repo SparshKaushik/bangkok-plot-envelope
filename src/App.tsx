@@ -30,7 +30,8 @@ import { generateDesigns, type Design } from './engine/designs';
 import { generateCustomDesign } from './engine/customDesign';
 import type { CustomBuildingSpec } from './engine/customSpec';
 import type { DesignFeedback, SiteBriefContext } from './ai/client';
-import { DEFAULT_MODEL_ID, type AiProviderId } from './ai/models';
+import type { AiProviderId } from './ai/models';
+import { useCustomAiStore } from './store/customAiStore';
 import { AiKeysDialog } from './ui/AiKeysDialog';
 import { ArchitectBot } from './ui/ArchitectBot';
 import { designObject } from './map/designMesh';
@@ -163,7 +164,11 @@ export function App() {
   const [ring, setRing] = useState<LngLat[] | null>(null);
   const [zones, setZones] = useState<Awaited<ReturnType<typeof loadZones>> | null>(null);
   const [zonesError, setZonesError] = useState<string | null>(null);
-  const [type, setType] = useState<BuildingType>(INITIAL.t ?? 'condo');
+  const [type, setType] = useState<BuildingType>(() => {
+    if (INITIAL.t) return INITIAL.t;
+    const st = useCustomAiStore.getState();
+    return st.customActive && st.customSpec ? st.customSpec.legalBasis : 'condo';
+  });
   const [toggles, setToggles] = useState<Toggles>({ ...DEFAULT_TOGGLES, ...(INITIAL.g ?? {}) });
   const [overrides, setOverrides] = useState<Record<number, Partial<EdgeSpec>>>(INITIAL.o ?? {});
   const pendingOverrides = useRef<Record<number, Partial<EdgeSpec>> | null>(INITIAL.o ?? null);
@@ -187,16 +192,17 @@ export function App() {
   const [demolishingIds, setDemolishingIds] = useState<Set<string>>(() => new Set());
   const [hoveredBuildingId, setHoveredBuildingId] = useState<string | null>(null);
 
-  // AI Custom Studio. `customSpec` is the saved custom concept (AI result or live tweak); `customActive` puts it on
-  // the map as an extra concept card, on its own legal basis (`type` follows it). Picking a standard building type turns it
-  // off but keeps it saved, so ✨ Custom can resume it. `customSelected` marks the custom card as the selected design while
-  // `selDesign` keeps the standard pick (and the shareable URL index) underneath.
-  const [customSpec, setCustomSpec] = useState<CustomBuildingSpec | null>(null);
-  const [customActive, setCustomActive] = useState(false);
-  const [customSelected, setCustomSelected] = useState(false);
-  // AI provider keys & active model: React state only. Never written to localStorage, sessionStorage, cookies or the URL.
+  // Custom AI state (chats, custom building spec, model choice) is persisted locally via Zustand (`bkk-custom-ai-v1`).
+  // API keys stay strictly in React memory below — never persisted to localStorage, sessionStorage, cookies or the URL.
+  const customSpec = useCustomAiStore((s) => s.customSpec);
+  const customActive = useCustomAiStore((s) => s.customActive);
+  const customSelected = useCustomAiStore((s) => s.customSelected);
+  const aiModelId = useCustomAiStore((s) => s.modelId);
+  const applyCustomStore = useCustomAiStore((s) => s.applyCustomSpec);
+  const deactivateCustomStore = useCustomAiStore((s) => s.deactivateCustom);
+  const setCustomSelected = useCustomAiStore((s) => s.setCustomSelected);
+  const setAiModelId = useCustomAiStore((s) => s.setModelId);
   const [apiKeys, setApiKeys] = useState<Record<AiProviderId, string>>(NO_KEYS);
-  const [aiModelId, setAiModelId] = useState<string>(DEFAULT_MODEL_ID);
 
   // Theme: <html data-theme> drives the CSS variables (satellite keeps the dark glass HUD, crisp over aerial
   // photos); the `bkk-theme` event carries the full basemap choice so the map restyles itself.
@@ -644,17 +650,17 @@ export function App() {
 
   // --- AI Custom Studio
   /** Put a custom concept on the map and select its card; its legal basis becomes the building type (rules, envelopes). */
-  const applyCustom = useCallback((spec: CustomBuildingSpec) => {
-    setCustomSpec(spec);
-    setCustomActive(true);
-    setCustomSelected(true);
-    setType(spec.legalBasis);
-  }, []);
+  const applyCustom = useCallback(
+    (spec: CustomBuildingSpec) => {
+      applyCustomStore(spec);
+      setType(spec.legalBasis);
+    },
+    [applyCustomStore],
+  );
   /** Back to the standard concepts; the custom one stays saved for ✨ Custom to resume. */
   const removeCustom = useCallback(() => {
-    setCustomActive(false);
-    setCustomSelected(false);
-  }, []);
+    deactivateCustomStore();
+  }, [deactivateCustomStore]);
   const pickType = (t: BuildingType) => {
     setType(t);
     removeCustom();

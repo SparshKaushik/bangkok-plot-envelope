@@ -3071,10 +3071,11 @@ function customRoof(c: RoofPlan, mine: PathsD, floorPs: PathsD, z: number, crown
     shadeFrame(kit.buf(MAT.timber()), fr, pg, s.L, s.W, z);
     take(pg.ring, 0.5);
   };
+  const roofGreen = spec.roof.greenery !== false;
   if (!allowed.length) {
     // nothing more fits
   } else if (!amenity) {
-    roofGarden(kit, allowed, fr, z, false, c.salt);
+    if (roofGreen && spec.roof.amenity !== 'minimal') roofGarden(kit, allowed, fr, z, false, c.salt);
   } else if (amenity === 'infinity-pool') {
     const pool = fitShrinking(allowed, fr, 16, 4.2, 6, 2.8, (x, y) => -Math.abs(y) * 2 + Math.abs(x) * 0.3);
     if (pool) {
@@ -3150,8 +3151,12 @@ function customRoof(c: RoofPlan, mine: PathsD, floorPs: PathsD, z: number, crown
     // jogging loop or minimal: a shaded deck in the middle
     shadedDeck(6, 3, 3, 2);
   }
-  // what the pool, bar, court or track leave free: planted beds between paved walks
-  if (allowed.length && (amenity === 'infinity-pool' || amenity === 'rooftop-bar' || amenity === 'jogging-loop' || amenity === 'pickleball-court'))
+  // what the pool, bar, court or track leave free: planted beds between paved walks (unless greenery disabled)
+  if (
+    roofGreen &&
+    allowed.length &&
+    (amenity === 'infinity-pool' || amenity === 'rooftop-bar' || amenity === 'jogging-loop' || amenity === 'pickleball-court')
+  )
     roofGarden(kit, allowed, fr, z, spec.facade.cladding === 'terracotta-breeze', c.salt);
   caps(kit.buf(MAT.roof()), claims.length ? minus(mine, claims) : mine, z);
 }
@@ -3793,11 +3798,11 @@ function customDesignObject(d: Design, spec: Spec, plot?: XY[]): THREE.Group {
           if (ar) areas.push(ar);
           continue;
         }
-        // terraces (crown steps, sculpted steps, ziggurat tiers): planted at the balustrade
-        const planted = spec.massing.style === 'terraced-ziggurat';
+        // terraces (crown steps, sculpted steps, ziggurat tiers): planted at the balustrade unless roof greenery is off
+        const planted = spec.massing.style === 'terraced-ziggurat' && spec.roof.greenery !== false;
         caps(kit.buf(planted ? MAT.green() : MAT.terrace()), ps, f.z1);
         parapets(kit.buf(look.rail), p.outer, floorPs, f.z1, 1.05, 0.04);
-        terraceEdge(kit, p.outer, floorPs, f.z1, salt, planted ? 80 : 30);
+        if (spec.roof.greenery !== false) terraceEdge(kit, p.outer, floorPs, f.z1, salt, planted ? 80 : 30);
         if (planted) themedTrees(kit, inset(ps, 1.1), f.z1, 5, 30, `${salt}:tier`, { palms: 0.2, sMin: 0.35, sMax: 0.45, hMin: 0.85, hMax: 1.0, ceil: ceilOver(ps, fi) });
       }
     });
@@ -3886,12 +3891,15 @@ function customDesignObject(d: Design, spec: Spec, plot?: XY[]): THREE.Group {
     }
     // decks: a paved promenade along the parapets and tower walls, the theme's surface inside it
     const inner = inset(a.region, 2);
-    const themed = O.landscape === 'zen-courtyard' ? LAND.gravel() : O.landscape === 'mediterranean' ? LAND.sandstone() : O.landscape === 'urban-plaza' ? LAND.slate() : null;
+    const showDeckTrees = O.deckTrees !== false && spec.roof.greenery !== false;
+    const themed = O.landscape === 'zen-courtyard' ? LAND.gravel() : O.landscape === 'mediterranean' ? LAND.sandstone() : O.landscape === 'urban-plaza' ? LAND.slate() : showDeckTrees ? null : MAT.terrace();
     caps(kit.buf(MAT.paving()), minus(minus(a.region, inner), claims), a.z, 8);
-    caps(kit.buf(themed ?? MAT.green()), minus(inner, claims), a.z, themed ? LAND_UV : 1);
-    // trees in raised planters, canopies (≤ 1.9 m) clear of parapets and tower walls
-    themedTrees(kit, minus(inset(a.region, 3), busy), a.z, 6.5, 160, a.salt, { ...th.tree, planter: true, sMin: Math.min(th.tree.sMin, 0.7), sMax: Math.min(th.tree.sMax, 0.9), ceil: a.ceil });
-    themedShrubs(kit, minus(minus(inset(a.region, 2.05), inset(a.region, 2.55)), busy), a.z, 2.4, 300, `${a.salt}:edge`, th.flowering, th.shrubColors, true);
+    caps(kit.buf(themed ?? MAT.green()), minus(inner, claims), a.z, themed && themed !== MAT.terrace() ? LAND_UV : 1);
+    // trees in raised planters, canopies (≤ 1.9 m) clear of parapets and tower walls (omitted when deckTrees/roof greenery is off)
+    if (showDeckTrees) {
+      themedTrees(kit, minus(inset(a.region, 3), busy), a.z, 6.5, 160, a.salt, { ...th.tree, planter: true, sMin: Math.min(th.tree.sMin, 0.7), sMax: Math.min(th.tree.sMax, 0.9), ceil: a.ceil });
+      themedShrubs(kit, minus(minus(inset(a.region, 2.05), inset(a.region, 2.55)), busy), a.z, 2.4, 300, `${a.salt}:edge`, th.flowering, th.shrubColors, true);
+    }
     if (O.pathLighting) bollards(kit, look, inset(a.region, 1.6), a.z, 6, 60, busy);
   }
   kit.flush(group);
