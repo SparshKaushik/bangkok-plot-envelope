@@ -3,8 +3,12 @@ import type { Design } from '../engine/designs';
 import type { BuildingType } from '../engine/types';
 import { EXAMPLE_SITES } from '../data/zones';
 import { designBadge, designKpiLine, builderActionTip } from './DesignsCard';
-import { useDismiss } from './hooks';
+import { Button } from '@/components/ui/button';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { Separator } from '@/components/ui/separator';
+import { cn } from '@/lib/utils';
 import { IconChevron, IconExternal, IconFit, IconPen, IconPin, IconSparkles, IconTrash } from './icons';
+import { menuItem } from './StreetMenu';
 
 interface Props {
   designs: Design[];
@@ -68,9 +72,9 @@ export function DesignDock({ designs, type, selected, onSelect, onBreakdown, onE
             {tip && <span className="dock-why-tip"> {tip.text}</span>}
           </div>
           {tip?.roadFix && onEditRoad && (
-            <button className="btn sm" onClick={onEditRoad}>
+            <Button size="sm" className="flex-none" onClick={onEditRoad}>
               Check road width
-            </button>
+            </Button>
           )}
         </div>
       )}
@@ -114,10 +118,10 @@ export function DesignDock({ designs, type, selected, onSelect, onBreakdown, onE
         })}
       </div>
       <div className="dock-actions">
-        <button className="btn primary" onClick={onBreakdown} title="Full floor-by-floor areas, parking and legal checklist">
+        <Button variant="default" className="w-full" onClick={onBreakdown} title="Full floor-by-floor areas, parking and legal checklist">
           Breakdown <IconExternal />
-        </button>
-        <PlotMenu actions={plotActions} up />
+        </Button>
+        <PlotMenu actions={plotActions} up className="w-full" />
       </div>
     </div>
   );
@@ -142,57 +146,55 @@ function edgeFade(row: HTMLElement): string {
   return `${l ? ' fade-l' : ''}${r ? ' fade-r' : ''}`;
 }
 
-/** `Plot ▾` dropdown: redraw, examples, fit, clear. */
-export function PlotMenu({ actions, up }: { actions: PlotActions; up?: boolean }) {
+/** `Plot ▾` popover menu: redraw, examples, fit, clear. */
+export function PlotMenu({ actions, up, className }: { actions: PlotActions; up?: boolean; className?: string }) {
   const [open, setOpen] = useState(false);
   const [ex, setEx] = useState(false);
-  const wrap = useRef<HTMLDivElement>(null);
-  const close = () => {
-    setOpen(false);
-    setEx(false);
+  const onOpenChange = (o: boolean) => {
+    setOpen(o);
+    if (!o) setEx(false);
   };
-  useDismiss(open, close, [wrap]);
   const run = (f: () => void) => () => {
-    close();
+    onOpenChange(false);
     f();
   };
   return (
-    <div className="menu-wrap" ref={wrap} onKeyDown={(e) => e.key === 'Escape' && open && (e.stopPropagation(), close())}>
-      <button className="btn" aria-haspopup="menu" aria-expanded={open} onClick={() => (open ? close() : setOpen(true))}>
-        Plot <IconChevron dir={up ? 'up' : 'down'} />
-      </button>
-      {open && (
-        <div className={`menu glass${up ? ' up' : ''}`} role="menu">
-          {!ex ? (
-            <>
-              <button role="menuitem" onClick={run(actions.redraw)}>
-                <IconPen /> Redraw plot
-              </button>
-              <button role="menuitem" onClick={() => setEx(true)}>
-                <IconPin /> Examples <span className="menu-more">›</span>
-              </button>
-              <button role="menuitem" onClick={run(actions.fit)}>
-                <IconFit /> Fit view
-              </button>
-              <hr />
-              <button role="menuitem" className="danger" onClick={run(actions.clear)}>
-                <IconTrash /> Clear plot
-              </button>
-            </>
-          ) : (
-            <>
-              <button role="menuitem" className="menu-back" onClick={() => setEx(false)}>
-                ‹ Examples
-              </button>
-              {EXAMPLE_SITES.map((s) => (
-                <button key={s.id} role="menuitem" onClick={run(() => actions.example(s.id))} title={s.label}>
-                  {s.short}
-                </button>
-              ))}
-            </>
-          )}
-        </div>
-      )}
-    </div>
+    <Popover open={open} onOpenChange={onOpenChange}>
+      <PopoverTrigger asChild>
+        <Button className={className}>
+          Plot <IconChevron dir={up ? 'up' : 'down'} />
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent side={up ? 'top' : 'bottom'} align="end" sideOffset={8} className="flex w-[210px] flex-col p-[5px]" aria-label="Plot">
+        {!ex ? (
+          <>
+            <Button variant="ghost" className={menuItem} onClick={run(actions.redraw)}>
+              <IconPen /> Redraw plot
+            </Button>
+            <Button variant="ghost" className={menuItem} onClick={() => setEx(true)}>
+              <IconPin /> Examples <span className="ml-auto text-faint">›</span>
+            </Button>
+            <Button variant="ghost" className={menuItem} onClick={run(actions.fit)}>
+              <IconFit /> Fit view
+            </Button>
+            <Separator className="mx-0.5 my-1 data-[orientation=horizontal]:w-auto" />
+            <Button variant="ghost" className={cn(menuItem, 'text-destructive [&_svg]:text-destructive')} onClick={run(actions.clear)}>
+              <IconTrash /> Clear plot
+            </Button>
+          </>
+        ) : (
+          <>
+            <Button variant="ghost" className={cn(menuItem, 'font-semibold text-muted-foreground')} onClick={() => setEx(false)}>
+              ‹ Examples
+            </Button>
+            {EXAMPLE_SITES.map((s) => (
+              <Button key={s.id} variant="ghost" className={menuItem} onClick={run(() => actions.example(s.id))} title={s.label}>
+                {s.short}
+              </Button>
+            ))}
+          </>
+        )}
+      </PopoverContent>
+    </Popover>
   );
 }

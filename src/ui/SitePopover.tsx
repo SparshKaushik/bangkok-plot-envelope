@@ -6,6 +6,7 @@ import { edgeSummary, type EdgeRow } from './EdgePopover';
 import { StraddleWarning, ZoneHead } from './ZoneCard';
 import { fmt } from './hooks';
 import { IconChevron, IconFit, IconPen, IconTrash } from './icons';
+import { Button } from '@/components/ui/button';
 
 /** Plots above this (m²) get a "very large plot" note. */
 export const LARGE_PLOT = 50_000;
@@ -111,15 +112,15 @@ export const SitePopover = forwardRef<HTMLDivElement, Props>(function SitePopove
       )}
 
       <div className="action-row">
-        <button className="btn sm" onClick={p.onRedraw}>
+        <Button size="sm" onClick={p.onRedraw}>
           <IconPen /> Redraw
-        </button>
-        <button className="btn sm" onClick={p.onFit}>
+        </Button>
+        <Button size="sm" onClick={p.onFit}>
           <IconFit /> Fit view
-        </button>
-        <button className="btn sm danger" onClick={p.onClear}>
+        </Button>
+        <Button variant="destructive" size="sm" onClick={p.onClear}>
           <IconTrash /> Clear
-        </button>
+        </Button>
       </div>
       <p className="muted small">Drag corners to edit · drag a midpoint to add a corner · right-click a corner to delete it.</p>
     </section>

@@ -140,13 +140,6 @@ export const IconSparkles = ({ size = 16 }: { size?: number }) => (
     <path d="M19 16.5v3M17.5 18h3" />
   </Svg>
 );
-/** Padlock: secrets that stay in memory only. */
-export const IconLock = ({ size = 14 }: { size?: number }) => (
-  <Svg size={size}>
-    <rect x="5" y="10.5" width="14" height="10" rx="2.2" />
-    <path d="M8 10.5V7.8a4 4 0 0 1 8 0v2.7" />
-  </Svg>
-);
 /** Satellite: aerial imagery basemap. */
 export const IconSatellite = () => (
   <Svg>
@@ -155,32 +148,5 @@ export const IconSatellite = () => (
     <path d="m8 12 4 4 6-6-4-4z" />
     <path d="m16 8 3-3" />
     <path d="M9 21a6 6 0 0 0-6-6" />
-  </Svg>
-);
-/** Key: API keys & model settings dialog. */
-export const IconKey = ({ size = 14 }: { size?: number }) => (
-  <Svg size={size}>
-    <circle cx="8" cy="15" r="4" />
-    <path d="m11 12 9-9M16 7l2.5 2.5M18.5 4.5 21 7" />
-  </Svg>
-);
-/** Arrow up: prompt-bar send. */
-export const IconArrowUp = ({ size = 16 }: { size?: number }) => (
-  <Svg size={size}>
-    <path d="M12 19V5" />
-    <path d="m5.5 11.5 6.5-6.5 6.5 6.5" />
-  </Svg>
-);
-/** Rounded square: stop a running agent. */
-export const IconStop = ({ size = 12 }: { size?: number }) => (
-  <svg width={size} height={size} viewBox="0 0 12 12" aria-hidden="true" focusable="false">
-    <rect x="1.5" y="1.5" width="9" height="9" rx="2.2" fill="currentColor" />
-  </svg>
-);
-/** Plus in a speech bubble: start a new conversation. */
-export const IconNewChat = ({ size = 15 }: { size?: number }) => (
-  <Svg size={size}>
-    <path d="M20 12.5a7.5 7.5 0 0 1-11.1 6.6L4 20l.9-4.4A7.5 7.5 0 1 1 20 12.5Z" />
-    <path d="M12.5 9.5v6M9.5 12.5h6" />
   </Svg>
 );

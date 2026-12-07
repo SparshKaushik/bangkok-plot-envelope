@@ -3,6 +3,7 @@ import type { Map as MLMap } from 'maplibre-gl';
 import { NumberField } from './NumberField';
 import { fmt, useDismiss } from './hooks';
 import { IconChevron, IconClose } from './icons';
+import { Button } from '@/components/ui/button';
 import type { EdgeKind, EdgeSpec } from '../engine/types';
 import type { PlotEdge } from '../geo/plot';
 import type { LngLat } from '../geo/local';
@@ -115,19 +116,19 @@ export function EdgePopover(props: Props) {
           <span>{fmt(edge.length, 1)} m long</span>
         </div>
         <div className="ep-nav">
-          <button className="icon-btn sm" aria-label="Previous edge" onClick={() => props.onNavigate((index - 1 + count) % count)}>
+          <Button variant="ghost" size="icon-sm" aria-label="Previous edge" onClick={() => props.onNavigate((index - 1 + count) % count)}>
             <IconChevron dir="left" />
-          </button>
+          </Button>
           <span className="ep-count">
             {index + 1} / {count}
           </span>
-          <button className="icon-btn sm" aria-label="Next edge" onClick={() => props.onNavigate((index + 1) % count)}>
+          <Button variant="ghost" size="icon-sm" aria-label="Next edge" onClick={() => props.onNavigate((index + 1) % count)}>
             <IconChevron dir="right" />
-          </button>
+          </Button>
         </div>
-        <button className="icon-btn sm" aria-label="Close edge editor" onClick={props.onClose}>
+        <Button variant="ghost" size="icon-sm" aria-label="Close edge editor" onClick={props.onClose}>
           <IconClose size={14} />
-        </button>
+        </Button>
       </header>
 
       <div className="seg" role="radiogroup" aria-label="Edge type">
@@ -186,9 +187,9 @@ export function EdgePopover(props: Props) {
       <footer className="ep-foot">
         <span className="muted small">{row.auto ? 'Auto-detected' : 'Edited by you'}</span>
         {!row.auto && (
-          <button className="btn ghost sm" onClick={props.onReset}>
+          <Button variant="ghost" size="sm" onClick={props.onReset}>
             Reset to detected
-          </button>
+          </Button>
         )}
       </footer>
     </div>
