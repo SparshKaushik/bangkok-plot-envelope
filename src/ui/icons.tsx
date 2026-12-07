@@ -157,3 +157,17 @@ export const IconSatellite = () => (
     <path d="M9 21a6 6 0 0 0-6-6" />
   </Svg>
 );
+/** Key: API keys & model settings dialog. */
+export const IconKey = ({ size = 14 }: { size?: number }) => (
+  <Svg size={size}>
+    <circle cx="8" cy="15" r="4" />
+    <path d="m11 12 9-9M16 7l2.5 2.5M18.5 4.5 21 7" />
+  </Svg>
+);
+/** Send arrow: submit chat prompt. */
+export const IconSend = ({ size = 15 }: { size?: number }) => (
+  <Svg size={size}>
+    <path d="M22 2 11 13" />
+    <path d="M22 2 15 22l-4-9-9-4z" />
+  </Svg>
+);

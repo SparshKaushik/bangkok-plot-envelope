@@ -29,7 +29,9 @@ import { DesignBreakdown, checkScore, designBadge } from './ui/DesignsCard';
 import { generateDesigns, type Design } from './engine/designs';
 import { generateCustomDesign } from './engine/customDesign';
 import type { CustomBuildingSpec } from './engine/customSpec';
-import type { AiProviderId, SiteBriefContext } from './ai/client';
+import type { DesignFeedback, SiteBriefContext } from './ai/client';
+import { DEFAULT_MODEL_ID, type AiProviderId } from './ai/models';
+import { AiKeysDialog } from './ui/AiKeysDialog';
 import { designObject } from './map/designMesh';
 import { DEFAULT_TOGGLES, type BuildingType, type EdgeSpec, type SiteInput, type Toggles } from './engine/types';
 import { readUrlState, writeUrlState } from './urlState';
@@ -77,7 +79,7 @@ const GoogleStreetViewAR = lazy(() => import('./map/GoogleStreetViewAR').then((m
 const loadStudio = () => import('./ui/CustomStudioModal');
 const CustomStudioModal = lazy(() => loadStudio().then((m) => ({ default: m.CustomStudioModal })));
 const preloadStudio = () => void loadStudio().catch(() => {});
-const NO_KEYS: Record<AiProviderId, string> = { anthropic: '', openai: '', google: '' };
+const NO_KEYS: Record<AiProviderId, string> = { anthropic: '', google: '' };
 
 const TYPES: { id: BuildingType; label: string; short: string; th: string }[] = [
   { id: 'condo', label: 'Condominium', short: 'Condo', th: 'อาคารอยู่อาศัยรวม' },
@@ -96,9 +98,8 @@ const PLOT_OUTLINE = 0x38bdf8;
 /** Farthest plot vertex from the local origin (m), to widen road searches for big plots. */
 const plotReach = (p: PlotGeom) => Math.max(...p.xy.map(([x, y]) => Math.hypot(x, y)));
 
-type Pop = 'site' | 'legend' | null;
-/** `studio` (the AI Custom Studio) is a non-modal side panel: the map stays visible so tweaks show live. */
-type ModalId = 'rules' | 'assume' | 'breakdown' | 'studio' | null;
+type Pop = 'site' | 'legend' | 'custom' | null;
+type ModalId = 'rules' | 'assume' | 'breakdown' | 'ai-keys' | null;
 /** Basemap theme: dark / light vector maps, or Esri World Imagery with labels (satellite hybrid). */
 export type Theme = 'dark' | 'light' | 'satellite';
 
@@ -191,8 +192,9 @@ export function App() {
   const [customSpec, setCustomSpec] = useState<CustomBuildingSpec | null>(null);
   const [customActive, setCustomActive] = useState(false);
   const [customSelected, setCustomSelected] = useState(false);
-  // AI provider keys: React state only. Never written to localStorage, sessionStorage, cookies or the URL; gone on reload.
+  // AI provider keys & active model: React state only. Never written to localStorage, sessionStorage, cookies or the URL.
   const [apiKeys, setApiKeys] = useState<Record<AiProviderId, string>>(NO_KEYS);
+  const [aiModelId, setAiModelId] = useState<string>(DEFAULT_MODEL_ID);
 
   // Theme: <html data-theme> drives the CSS variables (satellite keeps the dark glass HUD, crisp over aerial
   // photos); the `bkk-theme` event carries the full basemap choice so the map restyles itself.
@@ -656,11 +658,41 @@ export function App() {
     removeCustom();
   };
   const toggleStudio = () => {
-    setPop(null);
     setSelectedEdge(null);
-    setModal((m) => (m === 'studio' ? null : 'studio'));
+    setPop((p) => (p === 'custom' ? null : 'custom'));
   };
   const setApiKey = useCallback((p: AiProviderId, key: string) => setApiKeys((k) => ({ ...k, [p]: key })), []);
+  const evaluateCustomSpec = useCallback(
+    (spec: CustomBuildingSpec): DesignFeedback | null => {
+      if (!plot || !zone?.zone || !zone.supported) return null;
+      const input: SiteInput = {
+        plot: plot.xy,
+        edges: rows.map((r) => r.spec),
+        zone: zone.zone,
+        stationDistance: station?.distance ?? null,
+        type: spec.legalBasis,
+        toggles,
+      };
+      const an = analyseSite(input);
+      const envB = buildEnvelope(input, an, 'B');
+      const envC = buildEnvelope(input, an, 'C');
+      const d = generateCustomDesign(input, an, envB, envC, spec);
+      return {
+        feasible: d.feasible,
+        regime: d.regime,
+        reason: d.reason,
+        floors: d.floors.length,
+        gfaM2: Math.round(d.totals?.gfa ?? 0),
+        heightM: Math.round((d.totals?.highest ?? 0) * 10) / 10,
+        units: d.totals?.units ?? 0,
+        unitLabel: d.unitLabel ?? spec.program.unitLabel,
+        farUsed: Math.round((d.totals?.far ?? 0) * 100) / 100,
+        osrPct: d.totals && plot.area > 0 ? Math.round((d.totals.openSpace / plot.area) * 1000) / 10 : 0,
+        failedChecks: d.checks.filter((c) => c.status === 'fail').map((c) => `${c.label}: ${c.value} (limit ${c.limit})`),
+      };
+    },
+    [plot, zone, rows, station, toggles],
+  );
 
   const jumpTo = (id: string) => {
     const s = EXAMPLE_SITES.find((x) => x.id === id)!;
@@ -815,7 +847,7 @@ export function App() {
   // Camera shortcuts: Q / E turn 30° left / right. Not while typing, in a modal or in Google Street View.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.ctrlKey || e.metaKey || e.altKey || (modal && modal !== 'studio') || googleSV) return;
+      if (e.ctrlKey || e.metaKey || e.altKey || modal || googleSV) return;
       const t = e.target as HTMLElement | null;
       if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
       const key = e.key.toLowerCase();
@@ -906,7 +938,7 @@ export function App() {
 
   return (
     <div
-      className={`app${phone ? ' phone' : ''}${drawing ? ' is-drawing' : ''}${street ? ' is-street' : ''}${showCollisionCard && !drawing ? ' has-collisions' : ''}${modal === 'studio' ? ' studio-open' : ''}`}
+      className={`app${phone ? ' phone' : ''}${drawing ? ' is-drawing' : ''}${street ? ' is-street' : ''}${showCollisionCard && !drawing ? ' has-collisions' : ''}`}
     >
       <MapView
         ref={mapRef}
@@ -973,22 +1005,20 @@ export function App() {
                   ))}
                 </div>
                 <button
-                  className={`pill custom-pill${customActive ? ' on' : ''}`}
+                  className={`pill custom-pill${customActive || pop === 'custom' ? ' on' : ''}`}
                   aria-haspopup="dialog"
-                  aria-expanded={modal === 'studio'}
+                  aria-expanded={pop === 'custom'}
                   aria-label={
                     customActive && customSpec
-                      ? `Custom design studio: ${customSpec.name} is on the map`
+                      ? `Custom AI assistant: ${customSpec.name} is on the map`
                       : customSpec
-                        ? `Custom design studio: ${customSpec.name} is saved`
-                        : 'Custom design studio'
+                        ? `Custom AI assistant: ${customSpec.name} is saved`
+                        : 'Custom AI assistant'
                   }
                   title={
                     customActive && customSpec
-                      ? `Custom design: ${customSpec.name} · ${TYPES.find((t) => t.id === customSpec.legalBasis)?.label} rules · click to customise`
-                      : customSpec
-                        ? `Resume your custom design: ${customSpec.name}`
-                        : 'Design your own building: 1-click ideas, or describe it to AI'
+                      ? `Custom design: ${customSpec.name} · click to refine with AI`
+                      : 'Describe a custom building or refine live with AI'
                   }
                   onPointerEnter={preloadStudio}
                   onFocus={preloadStudio}
@@ -1025,7 +1055,32 @@ export function App() {
               />
             )}
 
-            {!plot && !street && (
+            {pop === 'custom' && !drawing && (
+              <Suspense
+                fallback={
+                  <div className="float-card glass custom-pop cp-loading" role="status">
+                    <span className="spinner sm" aria-hidden="true" /> Opening Custom AI…
+                  </div>
+                }
+              >
+                <CustomStudioModal
+                  spec={customSpec}
+                  active={customActive}
+                  design={customDesign}
+                  plotStatus={!plot ? 'none' : !supported ? 'unsupported' : 'ready'}
+                  site={siteBrief}
+                  modelId={aiModelId}
+                  apiKeys={apiKeys}
+                  onOpenKeys={() => setModal('ai-keys')}
+                  onApply={applyCustom}
+                  evaluateSpec={evaluateCustomSpec}
+                  onRemove={removeCustom}
+                  onClose={() => setPop(null)}
+                />
+              </Suspense>
+            )}
+
+            {!plot && !street && pop !== 'custom' && (
               <section className="float-card glass welcome">
                 <h2>Check what you can build in Bangkok</h2>
                 <p className="muted">
@@ -1358,27 +1413,14 @@ export function App() {
           <DesignBreakdown key={design.id} design={design} type={type} />
         </Modal>
       )}
-      {modal === 'studio' && !drawing && (
-        <Suspense
-          fallback={
-            <div className="studio glass studio-loading" role="status">
-              <span className="spinner" aria-hidden="true" /> Opening the Custom Studio…
-            </div>
-          }
-        >
-          <CustomStudioModal
-            spec={customSpec}
-            active={customActive}
-            design={customDesign}
-            plotStatus={!plot ? 'none' : !supported ? 'unsupported' : 'ready'}
-            site={siteBrief}
-            apiKeys={apiKeys}
-            onApiKeyChange={setApiKey}
-            onApply={applyCustom}
-            onRemove={removeCustom}
-            onClose={() => setModal(null)}
-          />
-        </Suspense>
+      {modal === 'ai-keys' && (
+        <AiKeysDialog
+          modelId={aiModelId}
+          apiKeys={apiKeys}
+          onModelChange={setAiModelId}
+          onApiKeyChange={setApiKey}
+          onClose={() => setModal(null)}
+        />
       )}
       {googleSV && plot && (
         <Suspense fallback={null}>
