@@ -17,6 +17,7 @@
         "react-dom": "19.3.1",
         "terra-draw": "1.40.0",
         "terra-draw-maplibre-gl-adapter": "1.5.0",
+        "thinking-orbs": "^0.3.2",
         "three": "0.187.0",
         "zod": "^4.6.7",
       },
@@ -234,6 +235,8 @@
     "terra-draw": ["terra-draw@1.40.0", "", {}, "sha512-HMq/Eo0pU5nAm+KqKYYCoTChenh5PWXOFguIwIM1+w6jy7+smBElC3a7NRRqLGBb9oq/zOVZYypFUMui+JeqIA=="],
 
     "terra-draw-maplibre-gl-adapter": ["terra-draw-maplibre-gl-adapter@1.5.0", "", { "peerDependencies": { "maplibre-gl": ">=4", "terra-draw": "^1.0.0" } }, "sha512-wUv7WDIKln+cWkJOJZ68cOLwFhcBXlSN3GF56Dx8GLnmTTnQEZbIyzWRHjsxhn+TOXvxBOlCDl5JmCghIW3L4g=="],
+
+    "thinking-orbs": ["thinking-orbs@0.3.2", "", { "peerDependencies": { "react": ">=18.0.0" } }, "sha512-QZFeBaPEzqhjiZoXy961EvDgaXk2WgXacF3Rbz+Sj5IfzDzBvTC86vdREUHniBffYibJFKSwbfllxLUdI/Xv6g=="],
 
     "three": ["three@0.187.0", "", {}, "sha512-Qiu7R+Cmh8CstZsY1uJOSWnVlfo7ZtNLV7mF8Jltk3LB3AtDu9cRZlcnRKkAk8Y4z6KKw35z7Y7Urd7jWY8etA=="],
 

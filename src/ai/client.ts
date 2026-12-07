@@ -9,7 +9,6 @@ import {
   BALCONY_STYLES,
   CLADDING_STYLES,
   CROWN_STYLES,
-  CUSTOM_PRESETS,
   CustomBuildingSpecSchema,
   FIN_FINISHES,
   GLOW_PALETTES,
@@ -273,9 +272,26 @@ const strOr = (v: string | undefined, fallback: string, max: number) => {
   return t ? clipText(t, max) : fallback;
 };
 
+/**
+ * Neutral built-in starting point, used only when the model asks for an incremental tweak (or fills gaps in
+ * `create_building`) before any custom building exists. Every field not listed takes its schema default.
+ */
+const FALLBACK_BASE_SPEC: CustomBuildingSpec = sanitizeCustomSpec({
+  name: 'Custom Concept',
+  tagline: 'A tailored massing for this Bangkok ย.7 plot',
+  legalBasis: 'condo',
+  rationale: 'Checked deterministically against Bangkok 2013 ย.7 rules.',
+  program: {},
+  massing: {},
+  facade: {},
+  crown: {},
+  roof: {},
+  openArea: {},
+});
+
 /** Default starting spec when the user asks for an incremental change before any custom building exists. */
 function defaultBaseSpec(site: SiteBriefContext): CustomBuildingSpec {
-  const base = CUSTOM_PRESETS[0].spec;
+  const base = FALLBACK_BASE_SPEC;
   return sanitizeCustomSpec({
     ...base,
     massing: {
@@ -313,7 +329,7 @@ export function buildAgentSystemPrompt(site: SiteBriefContext, currentSpec: Cust
     '',
     'HOW TO WORK:',
     '- Always use your tools to make changes directly on the 3D building. Every tool call updates the 3D model LIVE while you work and returns the exact reconciled Bangkok ย.7 floor count, GFA, units, and compliance checks.',
-    '- When there is no custom building yet (or the user asks for a completely new building), call `create_building` (or `apply_preset` followed by tweaks).',
+    '- When there is no custom building yet (or the user asks for a completely new building), call `create_building` with a full, specific concept.',
     '- When the user asks for a refinement or small tweak to the current building, ONLY call the small surgical update tool(s) needed (`update_massing_and_floors`, `update_facade_and_crown`, `update_roof_and_grounds`) — do not reset unrelated features.',
     '- Keep your final message SHORT (1–2 crisp, plain-English sentences) summarizing what changed on the 3D model and mentioning any Bangkok ย.7 legal limit that adjusted it (e.g. 23 m mid-rise cap). No bullet lists or markdown walls.',
   ].join('\n');
@@ -324,7 +340,6 @@ export function buildAgentSystemPrompt(site: SiteBriefContext, currentSpec: Cust
 
 const LEGAL_BASIS = ['condo', 'mixed', 'dorm', 'hotel', 'office'] as const;
 const REGIME_PREF = ['auto', 'B', 'C'] as const;
-const PRESET_IDS = ['tropical-resort', 'biophilic-bridge', 'coliving-lofts', 'signature-hq'] as const;
 
 const createBuildingInput = z.object({
   name: z.string().describe('Short catchy building name (e.g. "Siam Teak Retreat").'),
@@ -406,18 +421,10 @@ const updateRoofGroundsInput = z.object({
   pathLighting: z.boolean().optional().describe('Toggle warm glowing path bollards.'),
 });
 
-const applyPresetInput = z.object({
-  presetId: z.enum(PRESET_IDS).describe('Built-in preset id: tropical-resort, biophilic-bridge, coliving-lofts, or signature-hq.'),
-});
-
 function summarizeLabel(toolName: string, input: Record<string, unknown>): string {
   switch (toolName) {
     case 'get_current_design':
       return 'Checked plot & rules';
-    case 'apply_preset': {
-      const p = CUSTOM_PRESETS.find((x) => x.id === input.presetId);
-      return p ? `Loaded ${p.spec.name}` : 'Loaded preset';
-    }
     case 'create_building':
       return `Created ${strOr(input.name as string | undefined, 'custom building', 40)}`;
     case 'update_massing_and_floors': {
@@ -517,16 +524,6 @@ export async function runBuildingAgent(args: RunBuildingAgentArgs): Promise<RunB
             currentSpec: workingSpec,
             bangkokY7Result: workingSpec ? (args.evaluateSpec?.(workingSpec) ?? null) : null,
           })),
-      }),
-
-      apply_preset: tool({
-        description: 'Load one of the 4 curated Bangkok architectural presets onto the 3D map immediately.',
-        inputSchema: applyPresetInput,
-        execute: async (input) =>
-          trackTool('apply_preset', input, () => {
-            const preset = CUSTOM_PRESETS.find((p) => p.id === input.presetId) ?? CUSTOM_PRESETS[0];
-            return commitSpec(preset.spec);
-          }),
       }),
 
       create_building: tool({

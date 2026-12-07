@@ -12,7 +12,8 @@ import {
   type AgentToolEvent,
   type SiteBriefContext,
 } from './client';
-import { CUSTOM_PRESETS, type CustomBuildingSpec } from '../engine/customSpec';
+import type { CustomBuildingSpec } from '../engine/customSpec';
+import { CUSTOM_PRESETS } from '../engine/customSpec.fixtures';
 
 const SITE: SiteBriefContext = {
   areaM2: 3521,
@@ -225,6 +226,11 @@ describe('runBuildingAgent (agentic tool-calling loop)', () => {
     });
 
     expect(call).toBe(2);
+    // The agent works only through create/update tools: no preset loader is exposed to the model.
+    const toolNames = ((seenBodies[0] as { tools?: { name: string }[] }).tools ?? []).map((t) => t.name);
+    expect(toolNames).toContain('create_building');
+    expect(toolNames).toContain('update_facade_and_crown');
+    expect(toolNames.some((n) => n.includes('preset'))).toBe(false);
     expect(liveSpecs.length).toBe(2);
     expect(liveSpecs[0].facade.cladding).toBe('terracotta-breeze');
     expect(liveSpecs[0].facade.greenWallEvery).toBe(3);
@@ -303,6 +309,45 @@ describe('runBuildingAgent (agentic tool-calling loop)', () => {
     expect(liveSpecs[0].massing.midTowerSkyGarden).toBe(true);
     expect(res.messages).toHaveLength(4);
     expect(res.reply).toContain('12 floors');
+  });
+
+  it('starts an incremental tweak from the neutral built-in spec when no custom building exists yet', async () => {
+    let call = 0;
+    globalThis.fetch = (async (_url: RequestInfo | URL, _init?: RequestInit) => {
+      call++;
+      if (call === 1)
+        return jsonResponse({
+          id: 'msg_a',
+          type: 'message',
+          role: 'assistant',
+          model: 'claude-sonnet-5-5',
+          content: [{ type: 'tool_use', id: 'toolu_a', name: 'update_roof_and_grounds', input: { roofAmenity: 'sky-forest' } }],
+          stop_reason: 'tool_use',
+          usage: { input_tokens: 10, output_tokens: 10 },
+        });
+      return jsonResponse({
+        id: 'msg_b',
+        type: 'message',
+        role: 'assistant',
+        model: 'claude-sonnet-5-5',
+        content: [{ type: 'text', text: 'Added a rooftop sky forest.' }],
+        stop_reason: 'end_turn',
+        usage: { input_tokens: 10, output_tokens: 10 },
+      });
+    }) as typeof fetch;
+
+    const res = await runBuildingAgent({
+      modelId: 'claude-sonnet-5-5',
+      apiKey: FAKE_KEYS.anthropic,
+      prompt: 'Add a rooftop forest',
+      site: SITE,
+      currentSpec: null,
+      history: [],
+      onSpecUpdate: () => {},
+    });
+    expect(res.spec?.name).toBe('Custom Concept');
+    expect(res.spec?.roof.amenity).toBe('sky-forest');
+    expect(res.spec?.massing.style).toBe(SITE.highRiseAvailable ? 'tower-podium' : 'courtyard-u');
   });
 
   it('rejects missing key, wrong-provider key, and blank prompt before any network call', async () => {

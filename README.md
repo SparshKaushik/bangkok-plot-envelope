@@ -38,7 +38,7 @@ src/
     analysis.ts    site analysis: FAR, use gating, setbacks, regime B/C, governing road, rule lines
     envelope.ts    the geometry kernel: setback footprint, 2:1 planes, plate(z), exact volume
     designs.ts     concept designs: floor stacks, parking fixed point, area accounting, checklists
-    customSpec.ts  Zod schema, sanitiser & 4 zero-key presets for custom building concepts
+    customSpec.ts  Zod schema & sanitiser for custom building concepts (test fixtures in customSpec.fixtures.ts)
     customDesign.ts deterministic ย.7 custom concept generator (reconciled areas + compliance)
     roads.ts       matching plot edges to road centrelines
   ai/          lazy-loaded browser-only Vercel AI SDK client (Claude, OpenAI/Codex, Gemini; memory-only BYOK)
@@ -54,7 +54,7 @@ public/data/   baked data, served as static files
 - **Live updates.** The envelope recomputes on every drag frame (typically < 5 ms). Designs are debounced (90 ms) and take 15–50 ms on typical plots.
 - **Roads.** Each plot edge is matched to the BMA road register (right-of-way widths) and to OSM roads read from the basemap tiles already on screen. Widths are labelled by source: *BMA register*, *class default · estimate*, or *your input*. Every edge can be corrected by hand.
 - **Unclear law → conservative default + a visible toggle.** See the *Assumptions* tab: FAR bonus, parking excluded from GFA, corner-plot relaxation, station proximity, road continuity.
-- **AI Custom Building Studio (`✨ Custom`).** Start from 4 zero-key custom presets or describe/refine a custom building in plain English using your own Claude, OpenAI / Codex, or Gemini API key via the Vercel AI SDK (keys stay strictly in React memory — never stored in `localStorage`, `sessionStorage`, cookies, or URLs). AI outputs a Zod-validated `CustomBuildingSpec` (form, floor mix, facade cladding, green walls, sky-gardens, twin-tower sky-bridge, crowns, rooftop and open-area amenities) while the deterministic ย.7 engine still enforces every setback, 2:1 plane, FAR, OSR, and parking rule.
+- **AI Custom Building Studio (`✨ Custom`).** Describe or refine a custom building in plain English in a compact popover (ArchitectBot avatar, live Thinking Orb + tool-call pills, prompt-bar composer) using your own Claude (Opus 5.5 / Sonnet 5.5) or Gemini 4 (Neon / Carbon / Hydrogen) API key via the Vercel AI SDK; the agent edits the 3D model live through tool calls (keys stay strictly in React memory — never stored in `localStorage`, `sessionStorage`, cookies, or URLs). AI outputs a Zod-validated `CustomBuildingSpec` (form, floor mix, facade cladding, green walls, sky-gardens, twin-tower sky-bridge, crowns, rooftop and open-area amenities) while the deterministic ย.7 engine still enforces every setback, 2:1 plane, FAR, OSR, and parking rule.
 
 The reasoning behind each technical decision is in [`docs/build-log.md`](docs/build-log.md). The legal research and the build spec are in [`docs/research/`](docs/research/).
 

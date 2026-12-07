@@ -32,6 +32,7 @@ import type { CustomBuildingSpec } from './engine/customSpec';
 import type { DesignFeedback, SiteBriefContext } from './ai/client';
 import { DEFAULT_MODEL_ID, type AiProviderId } from './ai/models';
 import { AiKeysDialog } from './ui/AiKeysDialog';
+import { ArchitectBot } from './ui/ArchitectBot';
 import { designObject } from './map/designMesh';
 import { DEFAULT_TOGGLES, type BuildingType, type EdgeSpec, type SiteInput, type Toggles } from './engine/types';
 import { readUrlState, writeUrlState } from './urlState';
@@ -74,7 +75,7 @@ import {
 
 const INITIAL = readUrlState();
 const GoogleStreetViewAR = lazy(() => import('./map/GoogleStreetViewAR').then((m) => ({ default: m.GoogleStreetViewAR })));
-// The AI Custom Studio (presets, zod schema) loads on first open, or on hover of ✨ Custom; the Vercel AI SDK client loads
+// The AI Custom Studio (popover, zod schema, thinking orb) loads on first open, or on hover of ✨ Custom; the Vercel AI SDK client loads
 // later still, only when the builder clicks Generate. Neither is in the initial bundle.
 const loadStudio = () => import('./ui/CustomStudioModal');
 const CustomStudioModal = lazy(() => loadStudio().then((m) => ({ default: m.CustomStudioModal })));
@@ -185,7 +186,7 @@ export function App() {
   const [demolishingIds, setDemolishingIds] = useState<Set<string>>(() => new Set());
   const [hoveredBuildingId, setHoveredBuildingId] = useState<string | null>(null);
 
-  // AI Custom Studio. `customSpec` is the saved custom concept (preset, AI result or live tweak); `customActive` puts it on
+  // AI Custom Studio. `customSpec` is the saved custom concept (AI result or live tweak); `customActive` puts it on
   // the map as an extra concept card, on its own legal basis (`type` follows it). Picking a standard building type turns it
   // off but keeps it saved, so ✨ Custom can resume it. `customSelected` marks the custom card as the selected design while
   // `selDesign` keeps the standard pick (and the shareable URL index) underneath.
@@ -1024,7 +1025,7 @@ export function App() {
                   onFocus={preloadStudio}
                   onClick={toggleStudio}
                 >
-                  <IconSparkles />
+                  <ArchitectBot size={22} />
                   <span>Custom</span>
                   {/* active: the name on wide screens, a glowing dot elsewhere; saved but off the map: an amber dot */}
                   {customSpec && <i className={`custom-dot${customActive ? ' on' : ''}`} aria-hidden="true" />}
@@ -1059,7 +1060,7 @@ export function App() {
               <Suspense
                 fallback={
                   <div className="float-card glass custom-pop cp-loading" role="status">
-                    <span className="spinner sm" aria-hidden="true" /> Opening Custom AI…
+                    <ArchitectBot size={26} track={false} /> Opening Custom AI…
                   </div>
                 }
               >
@@ -1172,6 +1173,7 @@ export function App() {
               <button
                 className={`pill tool rules-btn${score ? ` ${score.tone}` : ''}`}
                 title="Rules that apply & envelopes"
+                aria-label={score ? `Rules: ${score.pass} of ${score.total} checks pass` : 'Rules that apply & envelopes'}
                 onClick={() => {
                   setPop(null);
                   setModal('rules');
@@ -1181,7 +1183,10 @@ export function App() {
                 <span className="tool-label">Rules</span>
                 {score && (
                   <span className={`score ${score.tone}`}>
-                    {score.pass}/{score.total} {score.tone === 'ok' ? '✓' : '!'}
+                    <span className="score-frac">
+                      {score.pass}/{score.total}{' '}
+                    </span>
+                    {score.tone === 'ok' ? '✓' : '!'}
                   </span>
                 )}
               </button>

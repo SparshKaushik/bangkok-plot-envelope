@@ -164,10 +164,23 @@ export const IconKey = ({ size = 14 }: { size?: number }) => (
     <path d="m11 12 9-9M16 7l2.5 2.5M18.5 4.5 21 7" />
   </Svg>
 );
-/** Send arrow: submit chat prompt. */
-export const IconSend = ({ size = 15 }: { size?: number }) => (
+/** Arrow up: prompt-bar send. */
+export const IconArrowUp = ({ size = 16 }: { size?: number }) => (
   <Svg size={size}>
-    <path d="M22 2 11 13" />
-    <path d="M22 2 15 22l-4-9-9-4z" />
+    <path d="M12 19V5" />
+    <path d="m5.5 11.5 6.5-6.5 6.5 6.5" />
+  </Svg>
+);
+/** Rounded square: stop a running agent. */
+export const IconStop = ({ size = 12 }: { size?: number }) => (
+  <svg width={size} height={size} viewBox="0 0 12 12" aria-hidden="true" focusable="false">
+    <rect x="1.5" y="1.5" width="9" height="9" rx="2.2" fill="currentColor" />
+  </svg>
+);
+/** Plus in a speech bubble: start a new conversation. */
+export const IconNewChat = ({ size = 15 }: { size?: number }) => (
+  <Svg size={size}>
+    <path d="M20 12.5a7.5 7.5 0 0 1-11.1 6.6L4 20l.9-4.4A7.5 7.5 0 1 1 20 12.5Z" />
+    <path d="M12.5 9.5v6M9.5 12.5h6" />
   </Svg>
 );
