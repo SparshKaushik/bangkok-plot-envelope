@@ -577,6 +577,90 @@ function towerStack(input: SiteInput, a: SiteAnalysis, env: Envelope, p: CP): St
   const mLim = mainLimitC(p);
   const wantTowers = sculptOf(spec).towerCount;
 
+  /**
+   * Boutique multi-tower slotter for explicit `towerCount >= 2` or `skyBridge: true` briefs on medium/large plots
+   * where the standard 30 m × 16 m mega-plot cluster spacing won't fit (or would burn a 10,000 m² GFA cap in 4 fat floors).
+   * Produces `want` distinct slender towers (≥ 11.5 m wide/deep so the 10 × 10 m roof pad passes) separated by an
+   * 8–18 m daylight canyon, sized to let the towers reach the requested height inside the legal GFA cap.
+   */
+  const boutiqueSlots = (P: PathsD, want: number, capRemaining: number, desiredFloors: number): Slot[] => {
+    if (!P.length || want < 2) return [];
+    const b = uvBounds(P, n);
+    const spanU = b.uMax - b.uMin;
+    const spanV = b.vMax - b.vMin;
+    const minSide = 11.5;
+    const minArea = 135;
+    const validSlots = (rects: { uA: number; uB: number; v0: number; v1: number; row: number }[]): Slot[] => {
+      const built = rects.map((r) => ({ ...r, rect: rectUV(n, r.uA, r.uB, r.v0, r.v1) }));
+      if (
+        built.every((sl) => {
+          const clipped = intersectD(P, [sl.rect], FillRule.NonZero, PREC);
+          const sh = plateShape(clipped, n);
+          return sh.area >= minArea && Math.min(sh.du, sh.dv) >= 10.6;
+        })
+      ) {
+        return built;
+      }
+      return [];
+    };
+
+    // 1. Side by side along the street (classic twin / triple tower composition at the tall rear of the 2:1 plane).
+    const baseGap = clamp(spanV * 0.16, 8, 16, 10);
+    const maxLenV = (spanV - (want - 1) * baseGap) / want;
+    if (maxLenV >= minSide && spanU >= minSide) {
+      let d = Math.min(depth, spanU, 20);
+      let lenV = Math.min(maxLenV, 28);
+      if (Number.isFinite(capRemaining) && capRemaining > 0) {
+        const targetPerTower = Math.max(150, capRemaining / (want * Math.max(desiredFloors, 11)));
+        if (d * lenV > targetPerTower * 1.15) {
+          const scale = Math.sqrt(targetPerTower / (d * lenV));
+          d = Math.max(minSide, Math.min(d, d * scale));
+          lenV = Math.max(minSide, Math.min(lenV, targetPerTower / d));
+        }
+      }
+      const gap = want > 1 ? clamp((spanV - want * lenV) / (want - 1), 8, 18, baseGap) : 0;
+      const totalV = want * lenV + (want - 1) * gap;
+      const vStart = (b.vMin + b.vMax - totalV) / 2;
+      const uB = b.uMax;
+      const uA = uB - d;
+      const side = validSlots(
+        Array.from({ length: want }, (_, i) => ({
+          uA,
+          uB,
+          v0: vStart + i * (lenV + gap),
+          v1: vStart + i * (lenV + gap) + lenV,
+          row: 0,
+        })),
+      );
+      if (side.length === want) return side;
+    }
+
+    // 2. Fallback for deep narrow lots: 2 towers front-and-back along u.
+    if (want === 2 && spanV >= minSide) {
+      const gapU = clamp(spanU * 0.16, 8, 14, 10);
+      const maxD = (spanU - gapU) / 2;
+      if (maxD >= minSide) {
+        let d = Math.min(maxD, depth, 20);
+        let lenV = Math.min(spanV, 26);
+        if (Number.isFinite(capRemaining) && capRemaining > 0) {
+          const targetPerTower = Math.max(150, capRemaining / (2 * Math.max(desiredFloors, 11)));
+          if (d * lenV > targetPerTower * 1.15) {
+            const scale = Math.sqrt(targetPerTower / (d * lenV));
+            d = Math.max(minSide, Math.min(d, d * scale));
+            lenV = Math.max(minSide, Math.min(lenV, targetPerTower / d));
+          }
+        }
+        const vc = (b.vMin + b.vMax) / 2;
+        const tandem = validSlots([
+          { uA: b.uMax - d, uB: b.uMax, v0: vc - lenV / 2, v1: vc + lenV / 2, row: 0 },
+          { uA: b.uMax - 2 * d - gapU, uB: b.uMax - d - gapU, v0: vc - lenV / 2, v1: vc + lenV / 2, row: 1 },
+        ]);
+        if (tandem.length === 2) return tandem;
+      }
+    }
+    return [];
+  };
+
   const towerPlate = (podium: PathsD, zTop: number): PathsD => {
     const P = clipAbove(podium, planes21, zTop + PARAPET);
     if (!P.length) return [];
@@ -608,14 +692,30 @@ function towerStack(input: SiteInput, a: SiteAnalysis, env: Envelope, p: CP): St
     }
     return best;
   };
-  const cluster = (fp: PathsD, slots: Slot[], deck: (k: number) => number, podiumArea: number, kMax: number) => {
+  const cluster = (
+    fp: PathsD,
+    slots: Slot[],
+    deck: (k: number) => number,
+    podiumArea: number,
+    kMax: number,
+    explicit: boolean,
+  ) => {
     const Qs = slots.map((sl) => intersectD(fp, [sl.rect], FillRule.NonZero, PREC));
-    const off = STAGGER[slots.length];
+    const off =
+      explicit && spec.massing.skyBridge
+        ? slots.map((_, i) => (i < 2 ? 0 : 2))
+        : STAGGER[slots.length] ?? slots.map((_, i) => (i === 0 ? 0 : 2));
+    const minFloors = explicit ? 4 : CLUSTER_MIN_FLOORS;
+    const plateOk = (pl: PathsD) => {
+      if (!explicit) return healthyPlate(pl, n);
+      const sh = plateShape(pl, n);
+      return sh.area >= 130 && Math.max(sh.du, sh.dv) <= 4.5 * Math.max(Math.min(sh.du, sh.dv), 1e-6);
+    };
     let best: { K: number; ks: number[]; plates: PathsD[]; gfa: number } | null = null;
     for (let K = 1; K <= kMax; K++) {
       const ks = off.map((o) => Math.max(0, K - o));
       const plates = Qs.map((Q, i) => (ks[i] ? clipAbove(Q, planes21, deck(ks[i]) + PARAPET) : []));
-      if (plates.some((pl, i) => ks[i] > 0 && !healthyPlate(pl, n))) break;
+      if (plates.some((pl, i) => ks[i] > 0 && !plateOk(pl))) break;
       const g = podiumArea + plates.reduce((s, pl, i) => s + ks[i] * area(pl), 0);
       if (!best || g > best.gfa) best = { K, ks, plates, gfa: g };
       if (g >= p.cap) break;
@@ -625,13 +725,13 @@ function towerStack(input: SiteInput, a: SiteAnalysis, env: Envelope, p: CP): St
     for (let changed = true; changed && best.gfa - A[0] >= p.cap; ) {
       changed = false;
       for (let i = best.ks.length - 1; i > 0; i--)
-        if (best.ks[i] > CLUSTER_MIN_FLOORS && best.gfa - A[i] >= p.cap) {
+        if (best.ks[i] > minFloors && best.gfa - A[i] >= p.cap) {
           best.ks[i]--;
           best.gfa -= A[i];
           changed = true;
         }
     }
-    return Math.min(...best.ks) >= CLUSTER_MIN_FLOORS ? best : null;
+    return Math.min(...best.ks) >= minFloors ? best : null;
   };
   const scheme = (fp: PathsD, z: number, podiumArea: number, kMax: number): TowerScheme => {
     const deck = (k: number) => z + k * prof.typical;
@@ -659,13 +759,48 @@ function towerStack(input: SiteInput, a: SiteAnalysis, env: Envelope, p: CP): St
     // the brief may name the tower count: one monolith, or a cluster of 2–4 whenever that cluster fits
     if (!one.k || wantTowers === 1) return solo;
     if (wantTowers == null && ((one.gfa >= p.cap - 1 && one.k <= TOWER_COMFORT_FLOORS) || Number.isFinite(mLim))) return solo;
+
+    if (wantTowers != null && wantTowers >= 2) {
+      const N = Math.min(wantTowers, maxTowers);
+      const desiredK = Math.min(kMax, Number.isFinite(storeyCap) ? Math.max(8, storeyCap - 2) : 14);
+      const refHeights = [...new Set([desiredK, Math.min(12, kMax), Math.min(8, kMax), Math.min(5, kMax)])].filter((k) => k >= 4);
+      const capRem = Math.max(1000, p.cap - podiumArea);
+      let picked: { sch: TowerScheme; score: number } | null = null;
+      for (const refK of refHeights) {
+        const P = clipAbove(fp, planes21, deck(refK) + PARAPET);
+        if (!P.length) continue;
+        const candSlotLists: Slot[][] = [];
+        const std = towerSlotter(P, n, depth)(N);
+        if (std.length === N) candSlotLists.push(std);
+        const btq = boutiqueSlots(P, N, capRem, desiredK);
+        if (btq.length === N) candSlotLists.push(btq);
+        for (const slots of candSlotLists) {
+          const c = cluster(fp, slots, deck, podiumArea, kMax, true);
+          if (!c) continue;
+          const sch: TowerScheme = {
+            regions: slots.map((sl) => [sl.rect]),
+            levels: Array.from({ length: c.K }, (_, j) => c.plates.flatMap((pl, i) => (c.ks[i] > j ? pl : []))),
+            plates: c.plates,
+            ks: c.ks,
+          };
+          // Prefer schemes that achieve strong GFA utilisation AND reach closer to desired tower height.
+          const gfaRatio = Math.min(c.gfa, p.cap) / Math.max(1, p.cap);
+          const heightRatio = Math.min(c.K, desiredK) / Math.max(1, desiredK);
+          const score = gfaRatio * 0.65 + heightRatio * 0.35;
+          if (!picked || score > picked.score) picked = { sch, score };
+        }
+        if (picked) return picked.sch;
+      }
+      return solo;
+    }
+
     const slotsFor = towerSlotter(clipAbove(fp, planes21, deck(Math.min(TOWER_COMFORT_FLOORS, kMax)) + PARAPET), n, depth);
     let best = solo;
     let bestGfa = one.gfa;
-    for (let N = 2; N <= (wantTowers != null ? Math.min(wantTowers, maxTowers) : maxTowers); N++) {
+    for (let N = 2; N <= maxTowers; N++) {
       const slots = slotsFor(N);
       if (slots.length < N) break;
-      const c = cluster(fp, slots, deck, podiumArea, kMax);
+      const c = cluster(fp, slots, deck, podiumArea, kMax, false);
       if (!c) continue;
       const sch: TowerScheme = {
         regions: slots.map((sl) => [sl.rect]),
@@ -673,8 +808,7 @@ function towerStack(input: SiteInput, a: SiteAnalysis, env: Envelope, p: CP): St
         plates: c.plates,
         ks: c.ks,
       };
-      if (wantTowers === N) return sch;
-      if (wantTowers == null && c.gfa >= p.cap - 1 && c.K <= TOWER_COMFORT_FLOORS) return sch;
+      if (c.gfa >= p.cap - 1 && c.K <= TOWER_COMFORT_FLOORS) return sch;
       if (c.gfa > bestGfa * 1.02) {
         best = sch;
         bestGfa = c.gfa;
@@ -779,8 +913,7 @@ function towerStack(input: SiteInput, a: SiteAnalysis, env: Envelope, p: CP): St
  */
 function skyBridgeFor(sch: TowerScheme, podium: PathsD, z: number, h: number, planes: Plane[], n: XY, crownCount: number): Bridge | null {
   if (sch.plates.length < 2) return null;
-  const W = SKY_BRIDGE.width;
-  let best: { i: number; j: number; gap: number; strip: PathsD; lo: number; hi: number } | null = null;
+  let best: { i: number; j: number; gap: number; strip: PathsD; width: number; lo: number; hi: number } | null = null;
   for (let i = 0; i < sch.plates.length; i++)
     for (let j = i + 1; j < sch.plates.length; j++) {
       if (!sch.ks[i] || !sch.ks[j] || !sch.plates[i].length || !sch.plates[j].length) continue;
@@ -790,27 +923,31 @@ function skyBridgeFor(sch: TowerScheme, podium: PathsD, z: number, h: number, pl
       const uHi = Math.min(A.uMax, B.uMax);
       const vLo = Math.max(A.vMin, B.vMin);
       const vHi = Math.min(A.vMax, B.vMax);
-      let cand: { gap: number; strip: PathsD; lo: number; hi: number } | null = null;
-      if (uHi - uLo >= W + 4 && (A.vMax <= B.vMin || B.vMax <= A.vMin)) {
+      let cand: { gap: number; strip: PathsD; width: number; lo: number; hi: number } | null = null;
+      const uOverlap = uHi - uLo;
+      const vOverlap = vHi - vLo;
+      if (uOverlap >= 6.5 && (A.vMax <= B.vMin || B.vMax <= A.vMin)) {
         // side by side along the street: the bridge runs along it, centred on the faces' overlap
+        const W = Math.min(SKY_BRIDGE.width, Math.max(4.5, uOverlap - 2.5));
         const [lo, hi] = A.vMax <= B.vMin ? [A.vMax, B.vMin] : [B.vMax, A.vMin];
         const uc = (uLo + uHi) / 2;
-        cand = { gap: hi - lo, strip: [rectUV(n, uc - W / 2, uc + W / 2, lo - 1, hi + 1)], lo, hi };
-      } else if (vHi - vLo >= W + 4 && (A.uMax <= B.uMin || B.uMax <= A.uMin)) {
+        cand = { gap: hi - lo, width: W, strip: [rectUV(n, uc - W / 2, uc + W / 2, lo - 1, hi + 1)], lo, hi };
+      } else if (vOverlap >= 6.5 && (A.uMax <= B.uMin || B.uMax <= A.uMin)) {
         // one behind the other: the bridge runs from the street-side tower back to the rear one
+        const W = Math.min(SKY_BRIDGE.width, Math.max(4.5, vOverlap - 2.5));
         const [lo, hi] = A.uMax <= B.uMin ? [A.uMax, B.uMin] : [B.uMax, A.uMin];
         const vc = (vLo + vHi) / 2;
-        cand = { gap: hi - lo, strip: [rectUV(n, lo - 1, hi + 1, vc - W / 2, vc + W / 2)], lo, hi };
+        cand = { gap: hi - lo, width: W, strip: [rectUV(n, lo - 1, hi + 1, vc - W / 2, vc + W / 2)], lo, hi };
       }
       if (!cand || cand.gap < SKY_BRIDGE.minGap || cand.gap > SKY_BRIDGE.maxGap) continue;
       if (!best || cand.gap < best.gap) best = { i, j, ...cand };
     }
   if (!best) return null;
   const kShort = Math.min(sch.ks[best.i], sch.ks[best.j]);
-  const l0 = Math.min(Math.round(0.68 * kShort) - 1, kShort - Math.max(1, crownCount) - 3);
-  if (l0 < 3) return null;
+  const l0 = Math.min(Math.round(0.62 * kShort) - 1, kShort - Math.max(1, crownCount) - 2);
+  if (l0 < 2) return null;
   const towers = unionD([...sch.plates[best.i], ...sch.plates[best.j]], FillRule.NonZero, PREC);
-  const want = W * best.gap;
+  const want = best.width * best.gap;
   const pieces = differenceD(best.strip, towers, FillRule.NonZero, PREC).filter((q) => {
     const A = Math.abs(areaD(q));
     return A > 0.6 * want && A < 1.4 * want;
