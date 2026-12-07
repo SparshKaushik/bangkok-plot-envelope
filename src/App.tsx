@@ -697,6 +697,7 @@ export function App() {
         farUsed: Math.round((d.totals?.far ?? 0) * 100) / 100,
         osrPct: d.totals && plot.area > 0 ? Math.round((d.totals.openSpace / plot.area) * 1000) / 10 : 0,
         failedChecks: d.checks.filter((c) => c.status === 'fail').map((c) => `${c.label}: ${c.value} (limit ${c.limit})`),
+        warnings: d.notes.filter((n) => n.startsWith('WARNING') || n.includes('dropped') || n.includes('trimmed')),
       };
     },
     [plot, zone, rows, station, toggles],

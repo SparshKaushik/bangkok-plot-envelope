@@ -1586,11 +1586,15 @@ function fitElements(d: Design, input: SiteInput, env: Envelope, spec: CustomBui
   const plot: PathsD = ringsToPaths([input.plot]);
   const ground = ringsToPaths(d.floors.filter((f) => f.level === 1).flatMap((f) => f.rings));
   const raised = intersectD(ground, ringsToPaths(env.footprint), FillRule.NonZero, PREC);
+  const roofSlab = ringsToPaths(d.floors[d.floors.length - 1].rings);
+  const podiumFloors = d.floors.filter((f) => f.part === 'podium');
+  const podiumSlab = podiumFloors.length ? ringsToPaths(podiumFloors[podiumFloors.length - 1].rings) : raised;
   const planes = env.planes.filter((pl) => pl.kind === 'plane');
   const cap = d.regime === 'B' ? DECK_MAX : Infinity;
   const kept: CustomElement[] = [];
   const trimmed: string[] = [];
   const dropped: string[] = [];
+  const floating: string[] = [];
   for (const e of els) {
     const region = e.anchor === 'ground' ? plot : raised;
     let fit: { e: CustomElement; inst: ElementInstance[] } | null = null;
@@ -1634,6 +1638,24 @@ function fitElements(d: Design, input: SiteInput, env: Envelope, spec: CustomBui
       heightM: h,
       zOffsetM: e.anchor === 'ground' ? z0 : Math.max(-6, z0 - (frames[e.anchor]?.z ?? 0)),
     };
+    // Detect anything floating in mid-air off the roof / podium slab or lifted above it (so the AI model gets a direct warning).
+    const intentionalSpan = out.kind === 'sky-bridge' || out.kind === 'cantilever-deck';
+    if (!intentionalSpan && (out.anchor === 'roof' || out.anchor === 'podium')) {
+      const support = out.anchor === 'roof' ? roofSlab : podiumSlab;
+      const offSlab =
+        support.length > 0 &&
+        fit.inst.some((q) => {
+          const poly = [elementCorners(q).map(([x, y]) => ({ x, y }))];
+          const a = area(poly);
+          return a > 0 && area(differenceD(poly, support, FillRule.NonZero, PREC)) > Math.max(0.5, 0.12 * a);
+        });
+      const lifted = out.zOffsetM > 0.25;
+      if (offSlab || lifted) {
+        floating.push(
+          `'${out.id}' (${offSlab && lifted ? 'overhangs off the roof edge and is lifted above the slab' : offSlab ? 'extends off the supporting roof slab into open air' : `floats ${out.zOffsetM.toFixed(1)} m above the ${out.anchor} deck`})`,
+        );
+      }
+    }
     if (
       out.widthM < e.widthM - 1e-6 ||
       out.depthM < e.depthM - 1e-6 ||
@@ -1649,6 +1671,11 @@ function fitElements(d: Design, input: SiteInput, env: Envelope, spec: CustomBui
   notes.push(
     `Custom elements: ${kept.length} of ${els.length} placed${trimmed.length ? `; ${list(trimmed)} trimmed to stay on the plot, inside the ground floor's footprint and under the ${d.regime === 'B' ? '23 m cap and the ' : ''}2 : 1 plane` : ''}${dropped.length ? `; ${list(dropped)} dropped (no legal room for ${dropped.length === 1 ? 'it' : 'them'})` : ''}. They are architectural features with no floor area of their own.`,
   );
+  if (floating.length) {
+    notes.push(
+      `WARNING (floating in air): ${floating.join('; ')}. Keep rooftop/podium elements seated directly on the actual roof slab (zOffsetM: 0, xFrac/yFrac inside the roof outline, not over a gap or off the edge) or remove them.`,
+    );
+  }
   return { spec: { ...spec, customElements: kept }, notes };
 }
 

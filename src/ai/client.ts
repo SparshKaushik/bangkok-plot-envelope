@@ -58,6 +58,7 @@ export interface DesignFeedback {
   farUsed: number;
   osrPct: number;
   failedChecks: string[];
+  warnings?: string[];
 }
 
 export interface AgentToolEvent {
@@ -359,6 +360,7 @@ export function buildAgentSystemPrompt(site: SiteBriefContext, currentSpec: Cust
     '- Add bespoke elements: domes, arches, spires, fin arrays, cantilevered decks, sky-bridges, pergolas, glass atriums, pools, tree groves, helipads and sculptures, anchored to the ground, podium, mid-tower or roof, in stone, teak, glass, metal, concrete, glowing, water or foliage, repeated along x / y or in a radial ring (colonnades, lantern rows, palm rings).',
     '- Think inventive contemporary Bangkok: twisting towers, Jenga sky-boxes, diagrid exoskeletons, arched stone colonnades, rooftop glass domes, bamboo / teak pavilions, floating sky decks, bespoke palettes and site features.',
     '- Be daring: the deterministic engine clips every sculpted floor to the setbacks and the 2:1 road-width plane at its own height, keeps FAR, open space and parking legal (backing the sculpt off if a check would fail), and fits every element on the plot and under the height limits. Read the returned figures and notes, and adapt.',
+    '- Keep rooftop & podium elements grounded: NEVER float items in mid-air off a roof edge or over the open gap between twin towers (use zOffsetM: 0 and keep xFrac/yFrac over an actual roof slab). Always inspect `bangkokY7Result.warnings` after tool calls — if any element is flagged as floating in air, immediately reposition, shrink, or remove it before replying.',
     '- Keep your final message SHORT (1–2 crisp, plain-English sentences) summarizing what changed on the 3D model and mentioning any Bangkok ย.7 legal limit that adjusted it (e.g. 23 m mid-rise cap). No bullet lists or markdown walls.',
   ].join('\n');
 }

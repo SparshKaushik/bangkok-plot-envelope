@@ -374,6 +374,8 @@ function shortName(d: Design): string {
   return d.name;
 }
 
+const DEFAULT_DEPTH_NUDGE = 5; // push building 5 m behind the street-side footpath/curb by default
+
 export function GoogleStreetViewAR(props: GoogleStreetViewARProps) {
   const { plot, roadEdgeIndices, designs, selectedDesign, onSelectDesign, type, envelopes, onFallbackTo3D, onClose } = props;
 
@@ -390,15 +392,13 @@ export function GoogleStreetViewAR(props: GoogleStreetViewARProps) {
   const [attempt, setAttempt] = useState(0);
   const [pano, setPano] = useState<PanoInfo | null>(null);
   const [opacity, setOpacity] = useState(0.85);
-  const [envShow, setEnvShow] = useState(props.showEnvelopes);
+  // Keep Mid (B) and High (C) envelope bounding boxes off by default in Street View AR (user can still toggle them on).
+  const [envShow, setEnvShow] = useState<{ B: boolean; C: boolean }>({ B: false, C: false });
   const [tuneOpen, setTuneOpen] = useState(false);
   const [headingNudge, setHeadingNudge] = useState(0);
   const [groundNudge, setGroundNudge] = useState(0);
   const [lateralNudge, setLateralNudge] = useState(0);
-  const [depthNudge, setDepthNudge] = useState(0);
-
-  const { B: showB, C: showC } = props.showEnvelopes;
-  useEffect(() => setEnvShow({ B: showB, C: showC }), [showB, showC]);
+  const [depthNudge, setDepthNudge] = useState(DEFAULT_DEPTH_NUDGE);
 
   // Keyed by value so a parent passing a fresh array each render doesn't re-query the panorama.
   const roadKey = roadEdgeIndices.join(',');
@@ -883,12 +883,12 @@ export function GoogleStreetViewAR(props: GoogleStreetViewARProps) {
     }
     return { frontage, face };
   }, [pano, plot, start.edgeIndex, design, lateralNudge, depthNudge]);
-  const nudged = headingNudge !== 0 || groundNudge !== 0 || lateralNudge !== 0 || depthNudge !== 0;
+  const nudged = headingNudge !== 0 || groundNudge !== 0 || lateralNudge !== 0 || depthNudge !== DEFAULT_DEPTH_NUDGE;
   const resetNudges = () => {
     setHeadingNudge(0);
     setGroundNudge(0);
     setLateralNudge(0);
-    setDepthNudge(0);
+    setDepthNudge(DEFAULT_DEPTH_NUDGE);
   };
   const signed = (v: number, d = 1) => `${v > 0 ? '+' : ''}${v.toFixed(d)}`;
 
@@ -1096,7 +1096,7 @@ export function GoogleStreetViewAR(props: GoogleStreetViewARProps) {
                     ' m',
                     'Slide the model sideways across the view (+ = right)',
                   ],
-                  ['Near / Far', depthNudge, setDepthNudge, -15, 15, 0.5, ' m', 'Slide the model along the line of sight (+ = farther)'],
+                  ['Near / Far', depthNudge, setDepthNudge, -15, 25, 0.5, ' m', 'Slide the model along the line of sight (+ = farther behind footpath)'],
                 ] as const
               ).map(([label, value, set, min, max, step, unit, title]) => (
                 <label key={label} className="sv-label" title={title}>
