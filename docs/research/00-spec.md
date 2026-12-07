@@ -187,3 +187,36 @@ Each is a parametric massing placed inside one envelope, then checked:
 | 5 (+28 → +36 h) | Polish: client-ready UI, legend, explanations, shareable URL state, performance | Runs at 60 fps on a laptop; the hand-off looks finished |
 | 6 (+36 → +44 h) | Try to break it (odd plots, slivers, corner lots, no road), fix; deploy; the user writes the doc | Live link and public repo work |
 | Buffer | 3 h | Submit before 2026-12-07 08:00 UTC |
+
+## 11. Decisions made during the build (2026-12-05 → 07)
+
+From `docs/build-log.md`, the engine code and the commit history. These change or extend sections 3–7.
+
+**Changed from the spec**
+
+| # | Was | Now | Why |
+|---|---|---|---|
+| B1 | D6: 2:1 plane from the public road nearest the building | **Lower envelope of 2:1 planes from all abutting public roads**, each at its own width. The corner relaxation (MR55 ข้อ46) still lifts it at a plot corner if the narrower road's frontage is ≤ 60 m. | Fix after an independent Claude Fable 5.2 review. This is the stricter option the Gemini second opinion also offered. |
+| B2 | §3.6: office EIA is only a warning | **Hard rule:** a private office ≥ 23 m or ≥ 10,000 m² needs an EIA (MNRE B.E. 2566, amended No. 2 B.E. 2568, item 27.3). | Thresholds verified during the Fable review. |
+| B3 | S3: condo, hotel and office only | **Condo over shops** and **Serviced apartment / dormitory** added | The deferred types, added in the build session. Condo over shops: 4.5 m retail ground floor, retail parking 1/60 m², commercial and residential gating. Dormitory: 22 m² rooms, 2.85 m floors, 80-room EIA trigger. |
+| B4 | D11: one building per design | Large high-rise programmes split into **2–4 towers** at least **14 m** apart, towers capped at **45 floors** | A single 90-floor tower on a huge plot looked unrealistic. The 14 m is wider than both the 12 m conservative figure and MR55 ข้อ48. |
+| B5 | §4: drop register rows where right-of-way ≤ carriageway | Drop only rows with right-of-way **<** carriageway, < 3 m or > 80 m | "≤" would drop most sois, because 7 m / 7 m is normal for a soi with no footpath. |
+
+**New calls the spec didn't cover**
+
+- **Sukhumvit Road isn't in the BMA register** (it's a national highway, DOH). It's taken from OSM and treated as public.
+- **Public vs private road:** a road is public if it's in the BMA register or is an OSM primary/secondary/tertiary/trunk road. Unmatched minor and service roads default to private, with one checkbox to flip it.
+- **Private soi edges** get max(road setback for the soi's width, 3 m), because a private soi is someone else's land.
+- **Road continuity (ข้อ ๓๖)** can't be checked from data. It's an assumption toggle, **on by default** and flagged "assumed: verify". This is the only default that isn't the strictest reading: turning it off would fail obvious cases like Sukhumvit.
+- **Tie-break for the governing road:** the narrower road, chosen per regime, because in regime C every setback is 6 m.
+- **Stations:** 191 operational (BTS, MRT Blue/Purple/Pink/Yellow, ARL, SRT Red, Gold). Under-construction stations and 28 SRT intercity stations are excluded.
+- **Two floor-area caps:** with "exclude parking from GFA" on, the plan's FAR uses counted GFA, but the 10,000 m² building-control threshold still counts parking. Designs are trimmed to both.
+- **Planted half of the OSR:** in high-rise the 6 m fire road must be paved, so planted area = open space outside the 6 m ring. New toggle "grass-block fire road counts as planted", **default off** (the law is silent).
+- **R14 front band** for plots with no public frontage: 12 m by default (6 m only applies at ≤ 3 storeys).
+- **R4 corner splay** is proven never to bind on a building (the R3 setback always cuts deeper). It's kept for the fence line.
+- **Roof pad:** tested as the top plate's inradius ≥ 5 m. That's necessary but not sufficient for a 10 × 10 m square, so it's labelled "≈".
+- **Context heights:** Bangkok-tuned defaults (apartments 26 m, commercial 20 m, shophouse 13 m, house 7 m, unknown 8 m). The Arnis neighbour-raising idea was dropped because it can't be done in a map style expression.
+- **Example plots** were replaced with lots inside ย.7 confirmed vacant on satellite and Street View: Chaloem Phrakiat R.9 (2,561 m², 24 m road), Soi Sam Thahan (1,351 m², 6 m soi), plus BTS Bearing.
+- **Hosting:** Cloudflare Pages; public repo `SparshKaushik/bangkok-plot-envelope`, MIT. The Overture buildings for the ย.7 area are self-hosted as static z14 tiles, because Pages ignores Range requests and the Overture release expires around 2027-01-18.
+
+**Features beyond the brief (product calls, not legal ones):** Google Street View AR overlay, satellite basemap, collision and demolition view of existing buildings, and a bring-your-own-key AI studio for custom designs. It's checked against the same ย.7 engine, and keys are held in memory only.
