@@ -10,11 +10,33 @@
 // (terraces, crowns, the sky garden, sculpted steps) is cut from the allocated floors afterwards: cuts only ever
 // remove area, and every requirement they touch (FAR, open space, parking demand, room caps) falls with area, so
 // a stack that passed before a cut still passes after it. The roof pad is re-checked after each cut.
-import { areaD, differenceD, FillRule, intersectD, unionD, type PathsD } from 'clipper2-ts';
+import { areaD, differenceD, EndType, FillRule, inflatePathsD, intersectD, JoinType, unionD, type PathD, type PathsD } from 'clipper2-ts';
 import type { XY } from '../geo/local';
 import { analyseSite, openSpaceRequired, requiredParking, type SiteAnalysis } from './analysis';
-import { CAR_AREA, COMMERCE_Y7, DESIGN, EXTRA_LARGE_GFA, FLOOR, HIGH_RISE_H, MIN_STOREY, PARAPET, PARKING_RATE, ROOM_MIN } from './constants';
-import type { CustomBuildingSpec } from './customSpec';
+import {
+  CAR_AREA,
+  COMMERCE_Y7,
+  DESIGN,
+  EXTRA_LARGE_GFA,
+  FLOOR,
+  HIGH_RISE_H,
+  MIN_STOREY,
+  PARAPET,
+  PARKING_RATE,
+  ROOM_MIN,
+} from './constants';
+import {
+  elementsOf,
+  isSculpted,
+  sculptOf,
+  type CustomBuildingSpec,
+  type CustomElement,
+  type ElementAnchor,
+  type ElementKind,
+  type ElementMaterial,
+  type Sculpt,
+  type SculptTier,
+} from './customSpec';
 import {
   CLUSTER_MIN_FLOORS,
   compactFootprint,
@@ -22,6 +44,7 @@ import {
   coverageLimited,
   cutToArea,
   DECK_MAX,
+  insetPaths,
   finish,
   FLAT_PLATE,
   floorsPerTower,
@@ -60,7 +83,7 @@ import {
   type Slot,
   type Totals,
 } from './designs';
-import { clipAbove, pathsArea, pathsToRings, ringsToPaths, type Envelope, type Plane } from './envelope';
+import { clipAbove, heightAt, pathsArea, pathsToRings, ringsToPaths, type Envelope, type Plane } from './envelope';
 import { isResidential, type BuildingType, type Regime, type SiteInput } from './types';
 
 const PREC = 3;
@@ -355,7 +378,14 @@ interface Bridge {
  * stays below 23 m. A ground floor, then `pk` parking floors (3.0 m), then typical floors at the builder's height,
  * up to the storey cap. With a court, floors above the parking wrap a U-shaped daylight court open to the street.
  */
-function blockStack(input: SiteInput, a: SiteAnalysis, env: Envelope, p: CP, regime: Regime, court: 'never' | 'prefer' | 'auto'): Stack | null {
+function blockStack(
+  input: SiteInput,
+  a: SiteAnalysis,
+  env: Envelope,
+  p: CP,
+  regime: Regime,
+  court: 'never' | 'prefer' | 'auto',
+): Stack | null {
   const { prof, spec } = p;
   const planes = regime === 'B' ? env.planes.filter((pl) => pl.kind === 'plane') : env.planes;
   const deckMax = regime === 'B' ? DECK_MAX : Infinity;
@@ -545,6 +575,7 @@ function towerStack(input: SiteInput, a: SiteAnalysis, env: Envelope, p: CP): St
   const storeyCap = spec.massing.maxStoreys ?? Infinity;
   const crownCount = crownFloorsFor(spec);
   const mLim = mainLimitC(p);
+  const wantTowers = sculptOf(spec).towerCount;
 
   const towerPlate = (podium: PathsD, zTop: number): PathsD => {
     const P = clipAbove(podium, planes21, zTop + PARAPET);
@@ -619,12 +650,19 @@ function towerStack(input: SiteInput, a: SiteAnalysis, env: Envelope, p: CP): St
         if (alt.k && alt.k <= one.k + 3 && (gain > 1 || (gain >= -0.03 * Math.min(one.gfa, p.cap) && alt.k < one.k))) one = alt;
       }
     }
-    const solo: TowerScheme = { regions: [one.plate], levels: Array.from({ length: one.k }, () => one.plate), plates: [one.plate], ks: [one.k] };
-    if (!one.k || (one.gfa >= p.cap - 1 && one.k <= TOWER_COMFORT_FLOORS) || Number.isFinite(mLim)) return solo;
+    const solo: TowerScheme = {
+      regions: [one.plate],
+      levels: Array.from({ length: one.k }, () => one.plate),
+      plates: [one.plate],
+      ks: [one.k],
+    };
+    // the brief may name the tower count: one monolith, or a cluster of 2–4 whenever that cluster fits
+    if (!one.k || wantTowers === 1) return solo;
+    if (wantTowers == null && ((one.gfa >= p.cap - 1 && one.k <= TOWER_COMFORT_FLOORS) || Number.isFinite(mLim))) return solo;
     const slotsFor = towerSlotter(clipAbove(fp, planes21, deck(Math.min(TOWER_COMFORT_FLOORS, kMax)) + PARAPET), n, depth);
     let best = solo;
     let bestGfa = one.gfa;
-    for (let N = 2; N <= maxTowers; N++) {
+    for (let N = 2; N <= (wantTowers != null ? Math.min(wantTowers, maxTowers) : maxTowers); N++) {
       const slots = slotsFor(N);
       if (slots.length < N) break;
       const c = cluster(fp, slots, deck, podiumArea, kMax);
@@ -635,7 +673,8 @@ function towerStack(input: SiteInput, a: SiteAnalysis, env: Envelope, p: CP): St
         plates: c.plates,
         ks: c.ks,
       };
-      if (c.gfa >= p.cap - 1 && c.K <= TOWER_COMFORT_FLOORS) return sch;
+      if (wantTowers === N) return sch;
+      if (wantTowers == null && c.gfa >= p.cap - 1 && c.K <= TOWER_COMFORT_FLOORS) return sch;
       if (c.gfa > bestGfa * 1.02) {
         best = sch;
         bestGfa = c.gfa;
@@ -1031,6 +1070,451 @@ function carveSculpted(c: Carved, n: XY, own: Owner, cols: number[][]): boolean 
   return stepped > 0;
 }
 
+// ------------------------------------------------------------------------------------------- sculpting
+//
+// Parametric sculpting runs last, on the finished, carved stack: every sculptable floor's plate is chamfered, scaled
+// (taper, tier), rotated (twist, tier) and shifted (tier) in plan about its tower's axis, then intersected with the
+// legal plate at that height (the setback footprint inside the ground floor, under the 2 : 1 plane with the parapet),
+// so setbacks, the plane and the fire road hold by construction. Floor heights never change. A sculpted stack is only
+// kept when the full checklist still passes; otherwise the sculpting is retried without growth, then at 60% and 30%
+// intensity, and dropped (with a note) when even that fails.
+
+/** Floors the sculpting may reshape: main-use floors above the ground floor, off the podium, without parking. */
+export const sculptable = (f: Floor): boolean => f.level > 1 && f.part !== 'podium' && f.use === 'main' && f.parkingArea < 0.5;
+
+/** Each floor's rank among the sculptable floors (bottom-up; −1 for the others) and how many there are. */
+export function sculptRanks(floors: readonly Floor[]): { rank: number[]; count: number } {
+  let count = 0;
+  const rank = floors.map((f) => (sculptable(f) ? count++ : -1));
+  return { rank, count };
+}
+
+/** The tier a sculptable floor (rank of count) falls in: the first tier holding its mid-height fraction; −1 for none. */
+export function tierIndexAt(tiers: readonly SculptTier[], rank: number, count: number): number {
+  if (rank < 0 || count <= 0) return -1;
+  const f = (rank + 0.5) / count;
+  return tiers.findIndex((t) => f >= t.fromFrac && (f < t.toFrac || (t.toFrac >= 1 && f <= 1)));
+}
+
+/** The tier of each floor of a floor stack (bottom-up, as a design lists them) under a spec; −1 where none applies. */
+export function sculptTierIndices(floors: readonly Floor[], spec: CustomBuildingSpec): number[] {
+  const tiers = sculptOf(spec).tiers;
+  const { rank, count } = sculptRanks(floors);
+  return floors.map((_, i) => tierIndexAt(tiers, rank[i], count));
+}
+
+interface SculptCtx {
+  env: Envelope;
+  regime: Regime;
+  n: XY;
+  own: Owner;
+  bridges: Set<number>;
+}
+
+/** Sky gardens opened by tiers on a sculpted stack, and whether any plate grew past its allocated area. */
+interface Sculpted {
+  floors: Floor[];
+  gardens: number;
+  grew: boolean;
+}
+
+/** The octagon that chamfers the corners of a plate's road-aligned bounding box by `c` metres. */
+function chamferOctagon(ps: PathsD, n: XY, c: number): PathD | null {
+  const b = uvBounds(ps, n);
+  const k = Math.min(c, 0.45 * (b.uMax - b.uMin), 0.45 * (b.vMax - b.vMin));
+  if (k < 0.05) return null;
+  const t: XY = [-n[1], n[0]];
+  const P = (u: number, v: number) => ({ x: n[0] * u + t[0] * v, y: n[1] * u + t[1] * v });
+  const [u0, u1, v0, v1] = [b.uMin, b.uMax, b.vMin, b.vMax];
+  return [P(u0 + k, v0), P(u1 - k, v0), P(u1, v0 + k), P(u1, v1 - k), P(u1 - k, v1), P(u0 + k, v1), P(u0, v1 - k), P(u0, v0 + k)];
+}
+
+/** The largest outer piece of a polygon set; null when the set has a hole (a sculpted plate stays one simple ring). */
+function largestPiece(ps: PathsD): PathsD | null {
+  if (hasHole(ps)) return null;
+  let best: PathD | null = null;
+  let A = 0;
+  for (const q of ps) {
+    const a = areaD(q);
+    if (a > A) [best, A] = [q, a];
+  }
+  return best ? [best] : [];
+}
+
+function sculptStack(floors: Floor[], s: Sculpt, ctx: SculptCtx, lambda: number, grow: boolean): Sculpted | null {
+  const { rank, count } = sculptRanks(floors);
+  if (!count) return null;
+  const { n, own } = ctx;
+  const t: XY = [-n[1], n[0]];
+  const planes = ctx.regime === 'B' ? ctx.env.planes.filter((pl) => pl.kind === 'plane') : ctx.env.planes;
+  const ground = ringsToPaths(floors.filter((f) => f.level === 1).flatMap((f) => f.rings));
+  const legal = intersectD(ringsToPaths(ctx.env.footprint), ground, FillRule.NonZero, PREC);
+  if (!legal.length) return null;
+  // each column's axis (its plate centre at its lowest sculptable floor) and half extents along the street / the depth
+  const frames = new Map<number, { P: XY; hu: number; hv: number }>();
+  floors.forEach((f, i) => {
+    if (rank[i] < 0) return;
+    for (const o of new Set(f.rings.map(own))) {
+      if (o < 0 || frames.has(o)) continue;
+      const b = uvBounds(ringsToPaths(f.rings.filter((r) => own(r) === o)), n);
+      const uc = (b.uMin + b.uMax) / 2;
+      const vc = (b.vMin + b.vMax) / 2;
+      frames.set(o, { P: [n[0] * uc + t[0] * vc, n[1] * uc + t[1] * vc], hu: (b.uMax - b.uMin) / 2, hv: (b.vMax - b.vMin) / 2 });
+    }
+  });
+  const out = floors.slice();
+  const opened = new Set<number>();
+  let gardens = 0;
+  let grew = false;
+  for (let i = 0; i < floors.length; i++) {
+    const f = floors[i];
+    const k = rank[i];
+    if (k < 0 || ctx.bridges.has(i)) continue;
+    const ti = tierIndexAt(s.tiers, k, count);
+    const tier = ti >= 0 ? s.tiers[ti] : null;
+    const up = count > 1 ? k / (count - 1) : 0;
+    const theta = (lambda * (s.twistPerFloorDeg * k + (tier?.rotationDeg ?? 0)) * Math.PI) / 180;
+    const [cs, sn] = [Math.cos(theta), Math.sin(theta)];
+    const taper = 1 + lambda * (s.taperTopRatio - 1) * up;
+    const sx = taper * (1 + lambda * ((tier?.scaleX ?? 1) - 1));
+    const sy = taper * (1 + lambda * ((tier?.scaleY ?? 1) - 1));
+    const chamfer = lambda * s.cornerChamferM;
+    const allowed = clipAbove(legal, planes, f.z1 + PARAPET);
+    const cols = [...new Set(f.rings.map(own))];
+    // rings of each column as they stand on this floor; unowned rings (none in practice) stay as they are
+    const now = new Map<number, PathsD>(cols.map((o) => [o, ringsToPaths(f.rings.filter((r) => own(r) === o))]));
+    for (const o of cols) {
+      const fr = frames.get(o);
+      if (o < 0 || !fr) continue;
+      const mine = now.get(o)!;
+      const A0 = area(mine);
+      const oct = chamfer > 0.05 ? chamferOctagon(mine, n, chamfer) : null;
+      const src = oct ? intersectD(mine, [oct], FillRule.NonZero, PREC) : mine;
+      const ox = lambda * (tier?.offsetXFrac ?? 0) * fr.hv;
+      const oy = lambda * (tier?.offsetYFrac ?? 0) * fr.hu;
+      const others = cols.filter((x) => x !== o).flatMap((x) => now.get(x)!);
+      const keepOut = others.length ? inflatePathsD(others, 1, JoinType.Miter, EndType.Polygon, 2, PREC) : [];
+      const shape = (extra: number): PathsD | null => {
+        const moved: PathsD = src.map((path) =>
+          path.map((q) => {
+            const dx = q.x - fr.P[0];
+            const dy = q.y - fr.P[1];
+            const x = (dx * t[0] + dy * t[1]) * sx * extra;
+            const y = (dx * n[0] + dy * n[1]) * sy * extra;
+            const X = x * cs - y * sn + ox;
+            const Y = x * sn + y * cs + oy;
+            return { x: fr.P[0] + t[0] * X + n[0] * Y, y: fr.P[1] + t[1] * X + n[1] * Y };
+          }),
+        );
+        let c = intersectD(moved, allowed, FillRule.NonZero, PREC);
+        if (keepOut.length && c.length) c = differenceD(c, keepOut, FillRule.NonZero, PREC);
+        return largestPiece(c);
+      };
+      let got = shape(1);
+      if (got && !grow && area(got) > A0 + 0.01) {
+        // no growth allowed: shrink uniformly until the plate is no bigger than the floor it replaces
+        let [lo, hi] = [0.3, 1];
+        let fit: PathsD | null = null;
+        for (let it = 0; it < 16; it++) {
+          const mid = (lo + hi) / 2;
+          const g = shape(mid);
+          if (g && area(g) <= A0 + 0.01) [fit, lo] = [g, mid];
+          else hi = mid;
+        }
+        got = fit;
+      }
+      if (!got) return null;
+      const A = area(got);
+      if (A < 30 || A < 0.15 * A0) return null;
+      if (A > A0 + 0.5) grew = true;
+      now.set(o, got);
+    }
+    let rings: PathsD = cols.flatMap((o) => now.get(o)!);
+    let garden = false;
+    // a tier's sky garden: its first floor pulls in 3 m on every side, a planted deck on the floor below
+    if (tier?.skyGarden && !opened.has(ti) && i + 1 < floors.length && !f.skyGarden) {
+      opened.add(ti);
+      const pulled = cols.flatMap((o) => (o < 0 ? now.get(o)! : insetPaths(now.get(o)!, 3)));
+      const A = area(pulled);
+      if (A >= 30 && A >= 0.3 * area(rings) && !hasHole(pulled) && pulled.length === rings.length) {
+        rings = pulled;
+        garden = true;
+        gardens++;
+      }
+    }
+    const nf = reshapeFloor(f, rings);
+    out[i] = garden ? { ...nf, skyGarden: true } : nf;
+  }
+  return { floors: out, gardens, grew };
+}
+
+/** One line for the notes on what the sculpting did (and at what intensity). */
+function sculptNote(s: Sculpt, lambda: number, r: Sculpted): string {
+  const parts: string[] = [];
+  const f1 = (x: number) => fmt(x, Math.abs(x) % 1 ? 1 : 0);
+  if (Math.abs(s.twistPerFloorDeg) > 1e-6) parts.push(`a ${f1(lambda * s.twistPerFloorDeg)}° twist per floor`);
+  if (Math.abs(s.taperTopRatio - 1) > 1e-6) {
+    const k = 1 + lambda * (s.taperTopRatio - 1);
+    parts.push(k < 1 ? `a taper to ${Math.round(k * 100)}% at the crown` : `a ${Math.round((k - 1) * 100)}% flare towards the crown`);
+  }
+  if (s.cornerChamferM > 1e-6) parts.push(`${f1(lambda * s.cornerChamferM)} m chamfered corners`);
+  if (s.tiers.length) parts.push(`${s.tiers.length} sculpted tier${s.tiers.length === 1 ? '' : 's'}`);
+  if (r.gardens) parts.push(`${r.gardens} tier sky garden${r.gardens === 1 ? '' : 's'}`);
+  const at = lambda < 1 ? ` at ${Math.round(lambda * 100)}% of the briefed intensity (the full sculpt broke a ย.7 check)` : '';
+  return `Sculpted massing: ${parts.join(', ') || 'custom plates'}${at}; every sculpted floor is clipped to the setbacks and the 2 : 1 plane at its own height${r.grew ? ', and the floors that grew still keep FAR, open space and parking within the limits' : ', never larger than the floor it replaces'}.`;
+}
+
+// ------------------------------------------------------------------------------------------- custom elements
+
+/** One placed copy of a custom element: a footprint rectangle (centre, axes, size) between z0 and z0 + h. */
+export interface ElementInstance {
+  id: string;
+  kind: ElementKind;
+  material: ElementMaterial;
+  colorHex: string;
+  opacity: number;
+  anchor: ElementAnchor;
+  /** Footprint centre (local metres). */
+  c: XY;
+  /** Unit axes of the footprint: along its width and along its depth. */
+  ax: XY;
+  ay: XY;
+  w: number;
+  d: number;
+  z0: number;
+  h: number;
+  copy: number;
+  copies: number;
+}
+
+/** The four footprint corners of an element copy (counter-clockwise). */
+export function elementCorners(e: Pick<ElementInstance, 'c' | 'ax' | 'ay' | 'w' | 'd'>): XY[] {
+  const { c, ax, ay } = e;
+  const hw = e.w / 2;
+  const hd = e.d / 2;
+  const P = (x: number, y: number): XY => [c[0] + ax[0] * x + ay[0] * y, c[1] + ax[1] * x + ay[1] * y];
+  const r = [P(-hw, -hd), P(hw, -hd), P(hw, hd), P(-hw, hd)];
+  return (r[1][0] - r[0][0]) * (r[2][1] - r[0][1]) - (r[1][1] - r[0][1]) * (r[2][0] - r[0][0]) < 0 ? r.reverse() : r;
+}
+
+interface AnchorFrame {
+  c: XY;
+  hx: number;
+  hy: number;
+  z: number;
+}
+
+/** Plan axes of a design: X along its street, Y into the plot (the ground floor's longest edge without a street). */
+function designAxes(d: Design): { X: XY; Y: XY } | null {
+  const s = d.street?.find((q) => Number.isFinite(q[0]) && Number.isFinite(q[1]) && Math.hypot(q[0], q[1]) > 1e-6);
+  if (s) {
+    const L = Math.hypot(s[0], s[1]);
+    const Y: XY = [-s[0] / L, -s[1] / L];
+    return { X: [Y[1], -Y[0]], Y };
+  }
+  const g = d.floors[0]?.rings[0];
+  if (!g || g.length < 2) return null;
+  let best = 0;
+  let X: XY = [1, 0];
+  for (let i = 0; i < g.length; i++) {
+    const a = g[i];
+    const b = g[(i + 1) % g.length];
+    const L = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    if (L > best) [best, X] = [L, [(b[0] - a[0]) / L, (b[1] - a[1]) / L]];
+  }
+  return { X, Y: [-X[1], X[0]] };
+}
+
+/** Where each anchor sits: ground (the whole site), podium top, a mid-tower floor, the roof. */
+function anchorFrames(d: Design, X: XY, Y: XY): Record<ElementAnchor, AnchorFrame> | null {
+  const floors = d.floors;
+  if (!floors.length) return null;
+  const frame = (rings: XY[][], z: number): AnchorFrame => {
+    let [x0, x1, y0, y1] = [Infinity, -Infinity, Infinity, -Infinity];
+    for (const r of rings)
+      for (const p of r) {
+        const x = p[0] * X[0] + p[1] * X[1];
+        const y = p[0] * Y[0] + p[1] * Y[1];
+        [x0, x1, y0, y1] = [Math.min(x0, x), Math.max(x1, x), Math.min(y0, y), Math.max(y1, y)];
+      }
+    if (!Number.isFinite(x0)) return { c: [0, 0], hx: 0, hy: 0, z };
+    const xc = (x0 + x1) / 2;
+    const yc = (y0 + y1) / 2;
+    return { c: [X[0] * xc + Y[0] * yc, X[1] * xc + Y[1] * yc], hx: (x1 - x0) / 2, hy: (y1 - y0) / 2, z };
+  };
+  const g = floors.filter((f) => f.level === 1).flatMap((f) => f.rings);
+  const site = [...g, ...(d.site?.plantedRings ?? []), ...(d.site?.fireRoadRings ?? [])];
+  const { rank, count } = sculptRanks(floors);
+  const first = rank.indexOf(0);
+  const podiumAt = (() => {
+    for (let i = floors.length - 1; i >= 0; i--) if (floors[i].part === 'podium') return i;
+    return first > 0 ? first - 1 : 0;
+  })();
+  const midAt = count ? rank.indexOf(Math.floor(count / 2)) : Math.floor((floors.length - 1) / 2);
+  const topAt = floors.reduce((b, f, i) => (f.z1 > floors[b].z1 ? i : b), 0);
+  return {
+    ground: frame(site.length ? site : g, 0),
+    podium: frame(floors[podiumAt].rings, floors[podiumAt].z1),
+    mid: frame(floors[midAt].rings, floors[midAt].z1),
+    roof: frame(floors[topAt].rings, floors[topAt].z1),
+  };
+}
+
+/** Lowest and highest an element may start above ground: ground items sit at most 8 m up, nothing goes below grade. */
+const elementBase = (e: CustomElement, A: AnchorFrame) =>
+  e.anchor === 'ground' ? Math.min(8, Math.max(0, e.zOffsetM)) : Math.max(0, A.z + e.zOffsetM);
+
+/** Centre-to-centre spacing of the copies, or the radius of a radial ring. */
+function elementSpacing(e: CustomElement): number {
+  if (e.spacingM != null && Number.isFinite(e.spacingM)) return e.spacingM;
+  const n = e.repeatCount;
+  if (e.repeatAxis === 'radial') return Math.max(2, (Math.max(e.widthM, e.depthM) * 1.35 * n) / (2 * Math.PI));
+  const s = e.repeatAxis === 'y' ? e.depthM : e.widthM;
+  return s + Math.max(0.8, 0.6 * s);
+}
+
+function instancesOf(e: CustomElement, frames: Record<ElementAnchor, AnchorFrame>, X: XY, Y: XY): ElementInstance[] {
+  const A = frames[e.anchor] ?? frames.ground;
+  const base: XY = [A.c[0] + X[0] * e.xFrac * A.hx + Y[0] * e.yFrac * A.hy, A.c[1] + X[1] * e.xFrac * A.hx + Y[1] * e.yFrac * A.hy];
+  const phi = (e.rotationDeg * Math.PI) / 180;
+  const rot = (v: XY, a: number): XY => [v[0] * Math.cos(a) - v[1] * Math.sin(a), v[0] * Math.sin(a) + v[1] * Math.cos(a)];
+  const ax = rot(X, phi);
+  const ay = rot(Y, phi);
+  const n = Math.max(1, Math.round(e.repeatCount));
+  const sp = elementSpacing(e);
+  const z0 = elementBase(e, A);
+  const out: ElementInstance[] = [];
+  for (let j = 0; j < n; j++) {
+    let c = base;
+    let [bx, by] = [ax, ay];
+    if (n > 1 && e.repeatAxis === 'radial') {
+      const a = (2 * Math.PI * j) / n;
+      c = [base[0] + sp * (Math.cos(a) * ax[0] + Math.sin(a) * ay[0]), base[1] + sp * (Math.cos(a) * ax[1] + Math.sin(a) * ay[1])];
+      [bx, by] = [rot(ax, a), rot(ay, a)];
+    } else if (n > 1) {
+      const o = (j - (n - 1) / 2) * sp;
+      const dir = e.repeatAxis === 'y' ? ay : ax;
+      c = [base[0] + dir[0] * o, base[1] + dir[1] * o];
+    }
+    out.push({
+      id: e.id,
+      kind: e.kind,
+      material: e.material,
+      colorHex: e.colorHex,
+      opacity: e.opacity,
+      anchor: e.anchor,
+      c,
+      ax: bx,
+      ay: by,
+      w: e.widthM,
+      d: e.depthM,
+      z0,
+      h: e.heightM,
+      copy: j,
+      copies: n,
+    });
+  }
+  return out;
+}
+
+/**
+ * Every placed copy of a design's custom elements (the engine has already fitted them to the plot, the setbacks, the
+ * 2 : 1 plane and the 23 m mid-rise cap). Anchors: ground = the whole site, podium = the podium roof, mid = the middle
+ * sculptable floor, roof = the top roof deck; offsets are fractions of the anchor's half extents along the street (x)
+ * and into the plot (y).
+ */
+export function customElementInstances(
+  d: Design,
+  elements: readonly CustomElement[] = d.customSpec ? elementsOf(d.customSpec) : [],
+): ElementInstance[] {
+  if (!elements.length) return [];
+  const axes = designAxes(d);
+  if (!axes) return [];
+  const frames = anchorFrames(d, axes.X, axes.Y);
+  if (!frames) return [];
+  return elements.flatMap((e) => instancesOf(e, frames, axes.X, axes.Y));
+}
+
+/**
+ * Fit the spec's custom elements to the site: ground items on the plot, raised items inside the ground floor's
+ * footprint (so never over the setbacks or the fire road), every top under the 2 : 1 plane and, in regime B, below
+ * 23 m. An element that does not fit is shrunk (and pulled towards its anchor's centre) or, failing that, dropped.
+ */
+function fitElements(d: Design, input: SiteInput, env: Envelope, spec: CustomBuildingSpec): { spec: CustomBuildingSpec; notes: string[] } {
+  const els = elementsOf(spec);
+  if (!els.length || !d.floors.length) return { spec, notes: [] };
+  const axes = designAxes(d);
+  const frames = axes ? anchorFrames(d, axes.X, axes.Y) : null;
+  if (!axes || !frames) return { spec, notes: [] };
+  const plot: PathsD = ringsToPaths([input.plot]);
+  const ground = ringsToPaths(d.floors.filter((f) => f.level === 1).flatMap((f) => f.rings));
+  const raised = intersectD(ground, ringsToPaths(env.footprint), FillRule.NonZero, PREC);
+  const planes = env.planes.filter((pl) => pl.kind === 'plane');
+  const cap = d.regime === 'B' ? DECK_MAX : Infinity;
+  const kept: CustomElement[] = [];
+  const trimmed: string[] = [];
+  const dropped: string[] = [];
+  for (const e of els) {
+    const region = e.anchor === 'ground' ? plot : raised;
+    let fit: { e: CustomElement; inst: ElementInstance[] } | null = null;
+    search: for (const pull of [1, 0.7, 0.4, 0]) {
+      for (const k of [1, 0.85, 0.7, 0.55, 0.4, 0.25]) {
+        const cand: CustomElement = {
+          ...e,
+          xFrac: e.xFrac * pull,
+          yFrac: e.yFrac * pull,
+          widthM: Math.max(1, e.widthM * k),
+          depthM: Math.max(1, e.depthM * k),
+          spacingM: k < 1 || e.spacingM != null ? elementSpacing(e) * k : null,
+        };
+        const inst = instancesOf(cand, frames, axes.X, axes.Y);
+        if (
+          inst.every(
+            (q) =>
+              region.length && area(differenceD([elementCorners(q).map(([x, y]) => ({ x, y }))], region, FillRule.NonZero, PREC)) < 0.01,
+          )
+        ) {
+          fit = { e: cand, inst };
+          break search;
+        }
+      }
+    }
+    if (!fit) {
+      dropped.push(e.id);
+      continue;
+    }
+    // under the 2 : 1 plane at every corner of every copy, and below 23 m in regime B
+    let ceil = cap;
+    for (const q of fit.inst) for (const p of elementCorners(q)) ceil = Math.min(ceil, planes.length ? heightAt(planes, p) : Infinity);
+    const z0 = fit.inst[0].z0;
+    const h = Math.min(fit.e.heightM, ceil - z0 - 0.05);
+    if (!(h >= 0.3)) {
+      dropped.push(e.id);
+      continue;
+    }
+    const out: CustomElement = {
+      ...fit.e,
+      heightM: h,
+      zOffsetM: e.anchor === 'ground' ? z0 : Math.max(-6, z0 - (frames[e.anchor]?.z ?? 0)),
+    };
+    if (
+      out.widthM < e.widthM - 1e-6 ||
+      out.depthM < e.depthM - 1e-6 ||
+      out.heightM < e.heightM - 1e-6 ||
+      out.xFrac !== e.xFrac ||
+      out.yFrac !== e.yFrac
+    )
+      trimmed.push(e.id);
+    kept.push(out);
+  }
+  const notes: string[] = [];
+  const list = (xs: string[]) => xs.map((x) => `'${x}'`).join(', ');
+  notes.push(
+    `Custom elements: ${kept.length} of ${els.length} placed${trimmed.length ? `; ${list(trimmed)} trimmed to stay on the plot, inside the ground floor's footprint and under the ${d.regime === 'B' ? '23 m cap and the ' : ''}2 : 1 plane` : ''}${dropped.length ? `; ${list(dropped)} dropped (no legal room for ${dropped.length === 1 ? 'it' : 'them'})` : ''}. They are architectural features with no floor area of their own.`,
+  );
+  return { spec: { ...spec, customElements: kept }, notes };
+}
+
 // ------------------------------------------------------------------------------------------- checks
 
 /** The standard checklist (designs.ts finish), with the storey-height and unit checks under the builder's programme. */
@@ -1122,13 +1606,13 @@ function attempt(input: SiteInput, a: SiteAnalysis, env: Envelope, regime: Regim
   const style = spec.massing.style;
   let stack: Stack | null = null;
   let why = '';
-  const notes: string[] = [];
+  const pre: string[] = [];
   if (regime === 'B') {
     const court = style === 'courtyard-u' ? 'prefer' : style === 'auto' ? 'auto' : 'never';
     stack = blockStack(input, a, env, p, 'B', court);
     if (!stack) why = 'No floor fits under the mid-rise envelope';
     else if (style === 'courtyard-u' && !stack.court)
-      notes.push('A U-shaped court does not fit this footprint (wings ≈ 15 m deep around a court ≥ 9 m wide), so the block stays solid.');
+      pre.push('A U-shaped court does not fit this footprint (wings ≈ 15 m deep around a court ≥ 9 m wide), so the block stays solid.');
   } else if (style === 'terraced-ziggurat') {
     stack = blockStack(input, a, env, p, 'C', 'never');
     if (!stack) why = 'No floor fits inside the high-rise insets';
@@ -1139,7 +1623,8 @@ function attempt(input: SiteInput, a: SiteAnalysis, env: Envelope, regime: Regim
       // a podium with nothing above it: a stepped high-rise block instead
       stack = blockStack(input, a, env, p, 'C', 'never');
       if (stack && !stack.floors.some((f) => f.part === 'tower')) stack = null;
-      if (stack) notes.push(`No separate tower here (${why.charAt(0).toLowerCase()}${why.slice(1)}), so the high-rise is one block on the podium.`);
+      if (stack)
+        pre.push(`No separate tower here (${why.charAt(0).toLowerCase()}${why.slice(1)}), so the high-rise is one block on the podium.`);
     } else stack = r;
   }
   if (!stack) return { reason: why || 'Nothing fits' };
@@ -1158,7 +1643,8 @@ function attempt(input: SiteInput, a: SiteAnalysis, env: Envelope, regime: Regim
   const t0 = totalsC(p, c.floors);
   const padRequired = regime === 'C' && t0.deck >= HIGH_RISE_H;
   if (style === 'terraced-ziggurat') {
-    if (!carveZiggurat(c, n, padRequired)) c.notes.push('Too few main floors to step into ziggurat terraces here; the block keeps its full plates.');
+    if (!carveZiggurat(c, n, padRequired))
+      c.notes.push('Too few main floors to step into ziggurat terraces here; the block keeps its full plates.');
   } else if (style !== 'courtyard-u') {
     const crown = crownFloorsFor(spec);
     // the standard mid-rise keeps a flat top; towers and sculpted blocks take the crown step the spec asks for
@@ -1170,117 +1656,160 @@ function attempt(input: SiteInput, a: SiteAnalysis, env: Envelope, regime: Regim
     else c.notes.push('No mid-tower sky garden: a mid-rise block below 23 m has no tower of 10 floors or more.');
   }
   if (style === 'sculpted-step') carveSculpted(c, n, own, columnFloors(c.floors, own, columns, carvable));
-  const floors = c.floors;
-  const t = totalsC(p, floors);
-  if (t.mainGross <= 0)
-    return {
-      reason: 'Parking demand fills every floor; no room for the main use',
+  const carved = c.floors;
+  const N = regions.length > 1 ? floorsPerTower(carved, regions).filter((k) => k > 0) : [];
+  const want = sculptOf(spec).towerCount;
+  if (want != null) {
+    const got = stack.form === 'tower' ? Math.max(1, N.length) : 0;
+    if (!got)
+      pre.push(
+        `The brief asks for ${want} tower${want === 1 ? '' : 's'}, but this massing is a single block, so the count does not apply.`,
+      );
+    else if (got !== want)
+      pre.push(
+        `The brief asks for ${want} tower${want === 1 ? '' : 's'}; ${got === 1 ? 'only one tower' : `${got} towers`} fit${got === 1 ? 's' : ''} the 6 m insets, the 16 m spacing and the 2 : 1 plane here.`,
+      );
+  }
+
+  const compose = (floors: Floor[], extra: string[]): Design | { reason: string } => {
+    const notes = [...pre];
+    const t = totalsC(p, floors);
+    if (t.mainGross <= 0)
+      return {
+        reason: 'Parking demand fills every floor; no room for the main use',
+      };
+
+    // ---- notes
+    const { prof } = p;
+    const unitWord = spec.program.unitLabel;
+    if (regime === 'C')
+      notes.unshift(
+        `High-rise (regime C) ${MASSING_WORD[style]}: ${a.regimeC.reason}; 6 m clear on every side, a 6 m fire road and a 10 × 10 m roof pad.`,
+      );
+    else {
+      const towerish = style === 'tower-podium' || style === 'sculpted-step';
+      notes.unshift(
+        `Mid-rise (regime B) ${towerish ? 'block' : MASSING_WORD[style]}: roof deck below 23 m and under 10,000 m² of floor area, so the high-rise rules never apply${towerish ? `; the ${MASSING_WORD[style]} needs the high-rise regime, so it is read here as a compact block` : ''}.`,
+      );
+    }
+    const storeys = `${floors.length} store${floors.length === 1 ? 'y' : 'ys'}: ${fmt(prof.ground, 1)} m ground floor${floors.length > 1 + stack.pk ? `, ${fmt(prof.typical, 2)} m typical floors` : ''}${stack.pk ? `, ${stack.pk} parking floor${stack.pk === 1 ? '' : 's'} at ${fmt(prof.parking, 1)} m` : ''}`;
+    notes.push(
+      t.units > 0
+        ? `Programme: ${fmt(t.units)} ${unitWord} of ≈ ${fmt(prof.unit!.unit)} m² at ${Math.round(prof.netToGross * 100)}% net-to-gross on ${storeys}.`
+        : `Programme: ${fmt(t.net)} m² of net ${input.type === 'office' ? 'lettable office space' : 'area'} at ${Math.round(prof.netToGross * 100)}% net-to-gross on ${storeys}.`,
+    );
+    if (t.retailGross > 0.5) {
+      const g = floors[0];
+      const L = streetFrontage(ringsToPaths(g.rings), p.street);
+      const byShare = p.retailShare * (g.area - g.lobbyArea);
+      const why =
+        Number.isFinite(p.retailCap) && t.retailGross >= p.retailCap - 1
+          ? `capped by the ย.7 commerce limit of ${fmt(p.retailCap)} m²`
+          : t.retailGross < byShare - 1
+            ? `the full ${DESIGN.mixed.shopDepth} m-deep street frontage; the brief's ${Math.round(p.retailShare * 100)}% of the ground floor would run deeper than a shop`
+            : `${Math.round(p.retailShare * 100)}% of the ground floor after the lobby, as briefed`;
+      notes.push(
+        `Street-front shops and cafés: ${fmt(t.retailGross)} m² along ${fmt(L)} m of street faces (${why}), parked at 1 per ${PARKING_RATE.commercial} m².`,
+      );
+    } else if (p.retailShare > 0)
+      notes.push('No street-front shops fit: the ground floor has no street face or the caps leave no room for them.');
+    if (stack.compact)
+      notes.push(
+        `Large site: the capped programme stands as a compact ${stack.compact.floors}-storey block on the street side instead of a ${fmt(stack.compact.plate)} m² slab; ${fmtArea(stack.compact.open)} of the plot stays open.`,
+      );
+    if (stack.phase?.capped)
+      notes.push(
+        `Capped programme on a large footprint: the podium takes a ${fmt(stack.phase.parcel)} m² street-front parcel of the ${fmt(stack.phase.full)} m² buildable area, so the ${fmt(p.cap)} m² cap stands as a tower rather than a low slab; ${fmtArea(p.site - (floors[0]?.area ?? 0))} of the plot stays open.`,
+      );
+    else if (stack.phase) {
+      const left = p.cap - t.gfa;
+      notes.push(
+        `Large site (${fmtArea(p.site)}): phase 1 of a masterplan on a ${fmt(stack.phase.parcel)} m² street-front parcel of the ${fmt(stack.phase.full)} m² high-rise footprint${left > 50 ? `; ${fmt(left)} m² of the GFA cap is left for later phases` : ''}.`,
+      );
+    }
+    if (stack.court) {
+      const from = stack.pk + 2;
+      notes.push(
+        `Floors ${from}–${floors.length} wrap a U-shaped courtyard open to the street: wings ≈ ${stack.court.wing} m deep so every ${unitWord.replace(/s$/, '')} faces daylight, around a ${fmt(stack.court.court)} m² court on the roof of the ${stack.pk ? `${stack.pk + 1}-storey base` : 'ground floor'}.`,
+      );
+    }
+    if (stack.form === 'tower') {
+      const tf = floors.filter((f) => f.part === 'tower');
+      if (N.length > 1)
+        notes.push(
+          `${N.length === 2 ? 'Twin towers' : `${N.length}-tower cluster`} of ${N.join(' / ')} floors on a ${stack.pk + 1}-storey podium, plates ${fmt(spec.massing.towerDepth)} m deep and ≥ 16 m apart, stepping down from the tallest at the back of the plot where the 2 : 1 plane is highest.`,
+        );
+      else
+        notes.push(
+          `Tower of ${tf.length} floors × ≈ ${fmt(tf[0]?.area ?? 0)} m², ${fmt(spec.massing.towerDepth)} m deep, on a ${stack.pk + 1}-storey podium (ground lobby + ${stack.pk} parking floor${stack.pk === 1 ? '' : 's'}), set at the back of the plot where the 2 : 1 plane is highest.`,
+        );
+    }
+    if (stack.bridge)
+      notes.push(
+        `Sky-bridge: an enclosed, glazed ${SKY_BRIDGE.storeys}-storey link spans the ${fmt(stack.bridge.gap, 1)} m between the two closest towers on floors ${stack.bridge.levels.map((l) => stack!.pk + 2 + l).join('–')}; its ${fmt(stack.bridge.area * SKY_BRIDGE.storeys)} m² count in the GFA like any floor.`,
+      );
+    else if (spec.massing.skyBridge)
+      notes.push(
+        N.length > 1
+          ? 'No sky-bridge: no two towers face each other 6–36 m apart over the podium with room for a bridge under the 2 : 1 plane.'
+          : 'No sky-bridge: this plot carries a single tower, and the bridge needs twin towers.',
+      );
+    notes.push(...c.notes, ...extra);
+    if (spec.massing.maxStoreys != null)
+      notes.push(`Height capped at ${spec.massing.maxStoreys} storeys as briefed; this design has ${floors.length}.`);
+    const bays = t.parkingSupplied;
+    notes.push(
+      bays > 0
+        ? `Parking: ${fmt(bays)} bays for ${fmt(t.parkingRequired)} required (${t.parkingBasis}), on the ground floor${stack.pk ? ` and ${stack.pk} parking floor${stack.pk === 1 ? '' : 's'} (3.0 m)` : ''}; no basement, so the planted open space stays on natural ground.`
+        : `Parking: none required (${t.parkingBasis}).`,
+    );
+    if (regime === 'C')
+      notes.push(
+        input.toggles.fireRoadPlanted
+          ? 'The 6 m clear band around the building doubles as the fire-engine road, in grass-block counted as planted (Assumptions).'
+          : 'The 6 m clear band around the building doubles as the fire-engine road (paved, uncovered); the planted open space lies beyond it.',
+      );
+    else if (t.deck >= HIGH_RISE_H - 0.5 || t.grossAll >= EXTRA_LARGE_GFA - 50)
+      notes.push('A mid-rise cap binds: the roof deck stays below 23 m and the floor area under 10,000 m².');
+
+    const d: Design = {
+      id: 'custom',
+      name: spec.name,
+      tagline: spec.tagline,
+      regime,
+      feasible: true,
+      floors,
+      totals: t,
+      checks: [],
+      notes,
+      customSpec: spec,
+      unitLabel: spec.program.unitLabel,
     };
-
-  // ---- notes
-  const { prof } = p;
-  const unitWord = spec.program.unitLabel;
-  const N = regions.length > 1 ? floorsPerTower(floors, regions).filter((k) => k > 0) : [];
-  if (regime === 'C')
-    notes.unshift(
-      `High-rise (regime C) ${MASSING_WORD[style]}: ${a.regimeC.reason}; 6 m clear on every side, a 6 m fire road and a 10 × 10 m roof pad.`,
-    );
-  else {
-    const towerish = style === 'tower-podium' || style === 'sculpted-step';
-    notes.unshift(
-      `Mid-rise (regime B) ${towerish ? 'block' : MASSING_WORD[style]}: roof deck below 23 m and under 10,000 m² of floor area, so the high-rise rules never apply${towerish ? `; the ${MASSING_WORD[style]} needs the high-rise regime, so it is read here as a compact block` : ''}.`,
-    );
-  }
-  const storeys = `${floors.length} store${floors.length === 1 ? 'y' : 'ys'}: ${fmt(prof.ground, 1)} m ground floor${floors.length > 1 + stack.pk ? `, ${fmt(prof.typical, 2)} m typical floors` : ''}${stack.pk ? `, ${stack.pk} parking floor${stack.pk === 1 ? '' : 's'} at ${fmt(prof.parking, 1)} m` : ''}`;
-  notes.push(
-    t.units > 0
-      ? `Programme: ${fmt(t.units)} ${unitWord} of ≈ ${fmt(prof.unit!.unit)} m² at ${Math.round(prof.netToGross * 100)}% net-to-gross on ${storeys}.`
-      : `Programme: ${fmt(t.net)} m² of net ${input.type === 'office' ? 'lettable office space' : 'area'} at ${Math.round(prof.netToGross * 100)}% net-to-gross on ${storeys}.`,
-  );
-  if (t.retailGross > 0.5) {
-    const g = floors[0];
-    const L = streetFrontage(ringsToPaths(g.rings), p.street);
-    const byShare = p.retailShare * (g.area - g.lobbyArea);
-    const why =
-      Number.isFinite(p.retailCap) && t.retailGross >= p.retailCap - 1
-        ? `capped by the ย.7 commerce limit of ${fmt(p.retailCap)} m²`
-        : t.retailGross < byShare - 1
-          ? `the full ${DESIGN.mixed.shopDepth} m-deep street frontage; the brief's ${Math.round(p.retailShare * 100)}% of the ground floor would run deeper than a shop`
-          : `${Math.round(p.retailShare * 100)}% of the ground floor after the lobby, as briefed`;
-    notes.push(`Street-front shops and cafés: ${fmt(t.retailGross)} m² along ${fmt(L)} m of street faces (${why}), parked at 1 per ${PARKING_RATE.commercial} m².`);
-  } else if (p.retailShare > 0) notes.push('No street-front shops fit: the ground floor has no street face or the caps leave no room for them.');
-  if (stack.compact)
-    notes.push(
-      `Large site: the capped programme stands as a compact ${stack.compact.floors}-storey block on the street side instead of a ${fmt(stack.compact.plate)} m² slab; ${fmtArea(stack.compact.open)} of the plot stays open.`,
-    );
-  if (stack.phase?.capped)
-    notes.push(
-      `Capped programme on a large footprint: the podium takes a ${fmt(stack.phase.parcel)} m² street-front parcel of the ${fmt(stack.phase.full)} m² buildable area, so the ${fmt(p.cap)} m² cap stands as a tower rather than a low slab; ${fmtArea(p.site - (floors[0]?.area ?? 0))} of the plot stays open.`,
-    );
-  else if (stack.phase) {
-    const left = p.cap - t.gfa;
-    notes.push(
-      `Large site (${fmtArea(p.site)}): phase 1 of a masterplan on a ${fmt(stack.phase.parcel)} m² street-front parcel of the ${fmt(stack.phase.full)} m² high-rise footprint${left > 50 ? `; ${fmt(left)} m² of the GFA cap is left for later phases` : ''}.`,
-    );
-  }
-  if (stack.court) {
-    const from = stack.pk + 2;
-    notes.push(
-      `Floors ${from}–${floors.length} wrap a U-shaped courtyard open to the street: wings ≈ ${stack.court.wing} m deep so every ${unitWord.replace(/s$/, '')} faces daylight, around a ${fmt(stack.court.court)} m² court on the roof of the ${stack.pk ? `${stack.pk + 1}-storey base` : 'ground floor'}.`,
-    );
-  }
-  if (stack.form === 'tower') {
-    const tf = floors.filter((f) => f.part === 'tower');
-    if (N.length > 1)
-      notes.push(
-        `${N.length === 2 ? 'Twin towers' : `${N.length}-tower cluster`} of ${N.join(' / ')} floors on a ${stack.pk + 1}-storey podium, plates ${fmt(spec.massing.towerDepth)} m deep and ≥ 16 m apart, stepping down from the tallest at the back of the plot where the 2 : 1 plane is highest.`,
-      );
-    else
-      notes.push(
-        `Tower of ${tf.length} floors × ≈ ${fmt(tf[0]?.area ?? 0)} m², ${fmt(spec.massing.towerDepth)} m deep, on a ${stack.pk + 1}-storey podium (ground lobby + ${stack.pk} parking floor${stack.pk === 1 ? '' : 's'}), set at the back of the plot where the 2 : 1 plane is highest.`,
-      );
-  }
-  if (stack.bridge)
-    notes.push(
-      `Sky-bridge: an enclosed, glazed ${SKY_BRIDGE.storeys}-storey link spans the ${fmt(stack.bridge.gap, 1)} m between the two closest towers on floors ${stack.bridge.levels.map((l) => stack!.pk + 2 + l).join('–')}; its ${fmt(stack.bridge.area * SKY_BRIDGE.storeys)} m² count in the GFA like any floor.`,
-    );
-  else if (spec.massing.skyBridge)
-    notes.push(
-      N.length > 1
-        ? 'No sky-bridge: no two towers face each other 6–36 m apart over the podium with room for a bridge under the 2 : 1 plane.'
-        : 'No sky-bridge: this plot carries a single tower, and the bridge needs twin towers.',
-    );
-  notes.push(...c.notes);
-  if (spec.massing.maxStoreys != null) notes.push(`Height capped at ${spec.massing.maxStoreys} storeys as briefed; this design has ${floors.length}.`);
-  const bays = t.parkingSupplied;
-  notes.push(
-    bays > 0
-      ? `Parking: ${fmt(bays)} bays for ${fmt(t.parkingRequired)} required (${t.parkingBasis}), on the ground floor${stack.pk ? ` and ${stack.pk} parking floor${stack.pk === 1 ? '' : 's'} (3.0 m)` : ''}; no basement, so the planted open space stays on natural ground.`
-      : `Parking: none required (${t.parkingBasis}).`,
-  );
-  if (regime === 'C')
-    notes.push(
-      input.toggles.fireRoadPlanted
-        ? 'The 6 m clear band around the building doubles as the fire-engine road, in grass-block counted as planted (Assumptions).'
-        : 'The 6 m clear band around the building doubles as the fire-engine road (paved, uncovered); the planted open space lies beyond it.',
-    );
-  else if (t.deck >= HIGH_RISE_H - 0.5 || t.grossAll >= EXTRA_LARGE_GFA - 50)
-    notes.push('A mid-rise cap binds: the roof deck stays below 23 m and the floor area under 10,000 m².');
-
-  const d: Design = {
-    id: 'custom',
-    name: spec.name,
-    tagline: spec.tagline,
-    regime,
-    feasible: true,
-    floors,
-    totals: t,
-    checks: [],
-    notes,
-    customSpec: spec,
-    unitLabel: spec.program.unitLabel,
+    return customChecks(d, input, a, env, p, stack!);
   };
-  return customChecks(d, input, a, env, p, stack);
+
+  const plain = compose(carved, []);
+  const sculpt = sculptOf(spec);
+  if (!isSculpted(sculpt) || !isDesign(plain)) return plain;
+  const ctx: SculptCtx = { env, regime, n, own, bridges: c.bridges };
+  for (const [lambda, grow] of [
+    [1, true],
+    [1, false],
+    [0.6, false],
+    [0.3, false],
+  ] as const) {
+    const r = sculptStack(carved, sculpt, ctx, lambda, grow);
+    if (!r) continue;
+    const alt = compose(r.floors, [sculptNote(sculpt, lambda, r)]);
+    if (isDesign(alt) && alt.feasible) return alt;
+  }
+  return {
+    ...plain,
+    notes: [
+      ...plain.notes,
+      'Sculpting skipped: no twist, taper, chamfer or tier setting tried (down to 30% of the brief) kept every floor inside the setbacks and the 2 : 1 plane with all the ย.7 checks passing, so the floors keep their plain plates.',
+    ],
+  };
 }
 
 function failedCustom(spec: CustomBuildingSpec, regime: Regime, reason: string, notes: string[]): Design {
@@ -1309,7 +1838,13 @@ const isDesign = (x: Design | { reason: string }): x is Design => 'floors' in x;
  * saying why); 'auto' takes C for towers wherever it is allowed, B for a U-court, and otherwise whichever regime
  * builds more floor area (C only when it adds > 10%). Infeasible only when neither regime fits.
  */
-export function generateCustomDesign(input: SiteInput, analysis: SiteAnalysis, envB: Envelope, envC: Envelope, spec: CustomBuildingSpec): Design {
+export function generateCustomDesign(
+  input: SiteInput,
+  analysis: SiteAnalysis,
+  envB: Envelope,
+  envC: Envelope,
+  spec: CustomBuildingSpec,
+): Design {
   const type = spec.legalBasis;
   const inp: SiteInput = input.type === type ? input : { ...input, type };
   const a = input.type === type ? analysis : analyseSite(inp);
@@ -1324,9 +1859,20 @@ export function generateCustomDesign(input: SiteInput, analysis: SiteAnalysis, e
   let chosen: Design | null = null;
   const fallback: string[] = [];
   let failure = '';
-  if (pref === 'C' && !cOk) fallback.push(`You asked for a high-rise, but regime C isn't allowed here (${envC.reason || a.regimeC.reason}), so this is a mid-rise below 23 m instead.`);
+  if (pref === 'C' && !cOk)
+    fallback.push(
+      `You asked for a high-rise, but regime C isn't allowed here (${envC.reason || a.regimeC.reason}), so this is a mid-rise below 23 m instead.`,
+    );
   const first: Regime[] =
-    pref === 'B' ? ['B'] : pref === 'C' ? [cOk ? 'C' : 'B'] : !cOk || style === 'courtyard-u' ? ['B'] : style === 'tower-podium' ? ['C'] : ['B', 'C'];
+    pref === 'B'
+      ? ['B']
+      : pref === 'C'
+        ? [cOk ? 'C' : 'B']
+        : !cOk || style === 'courtyard-u'
+          ? ['B']
+          : style === 'tower-podium'
+            ? ['C']
+            : ['B', 'C'];
   const tried = new Map<Regime, Design | { reason: string }>();
   for (const r of first) tried.set(r, run(r));
   const got = [...tried.values()].filter(isDesign);
@@ -1360,5 +1906,6 @@ export function generateCustomDesign(input: SiteInput, analysis: SiteAnalysis, e
     failure = [...tried.values()].map((x) => (isDesign(x) ? x.reason : x.reason)).filter(Boolean)[0] ?? 'Nothing fits on this site';
     return failedCustom(spec, first[0], failure, [...head, ...fallback]);
   }
-  return { ...chosen, notes: [...head, ...fallback, ...chosen.notes] };
+  const fitted = fitElements(chosen, inp, chosen.regime === 'B' ? envB : envC, spec);
+  return { ...chosen, customSpec: fitted.spec, notes: [...head, ...fallback, ...chosen.notes, ...fitted.notes] };
 }

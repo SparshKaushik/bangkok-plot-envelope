@@ -12,8 +12,8 @@
 import * as THREE from 'three';
 import earcut from 'earcut';
 import { differenceD, EndType, FillRule, inflatePathsD, intersectD, JoinType, unionD, type PathsD } from 'clipper2-ts';
-import { bridgeRingIndices } from '../engine/customDesign';
-import type { CustomBuildingSpec } from '../engine/customSpec';
+import { bridgeRingIndices, customElementInstances, sculptTierIndices, type ElementInstance } from '../engine/customDesign';
+import { facadeExtrasOf, sculptOf, type CustomBuildingSpec, type FacadeExtras } from '../engine/customSpec';
 import type { Design, Floor, FloorUse } from '../engine/designs';
 import type { BuildingType } from '../engine/types';
 import { fromPath, pathsArea, toPath } from '../engine/envelope';
@@ -1727,7 +1727,9 @@ function paintCladding(p: Painter, rand: () => number, rowH: number, f: FacadeSp
   const bw = TEX / bays;
   const prim = f.primaryHex;
   const pick = (xs: string[]) => xs[Math.floor(rand() * xs.length)];
-  const pane = (x: number, y: number, w: number, h: number, share: number, dark: [string, string] = ['#2b3a49', '#1a232d']) => {
+  const tint = f.glassHex && /^#[0-9a-fA-F]{6}$/.test(f.glassHex) ? f.glassHex : null;
+  const glassDark: [string, string] = tint ? [shade(tint, 0.62), shade(tint, 0.34)] : ['#2b3a49', '#1a232d'];
+  const pane = (x: number, y: number, w: number, h: number, share: number, dark: [string, string] = glassDark) => {
     const lit = rand() < share;
     const gl = pick(glow);
     rect(p, x, y, w, h, lit ? vgrad(p.c, y, y + h, shade(gl, 0.55), shade(gl, 0.3)) : vgrad(p.c, y, y + h, dark[0], dark[1]), 0.1);
@@ -1885,6 +1887,73 @@ function paintCladding(p: Painter, rand: () => number, rowH: number, f: FacadeSp
   }
 }
 
+/** A facade pattern over the painted cladding: diagrid, ribbons, louvres, fins, arches, perforation or a checker. */
+function paintPattern(p: Painter, rand: () => number, rowH: number, f: FacadeSpec, x: FacadeExtras) {
+  const accent = f.accentHex;
+  const prim = f.primaryHex;
+  const bays = f.windowBays;
+  const bw = TEX / bays;
+  const line = (x0: number, y0: number, x1: number, y1: number, w: number, color: string, rough: number) => {
+    for (const [ctx, style] of [
+      [p.c, color],
+      [p.r, `rgb(${Math.round(rough * 255)},${Math.round(rough * 255)},${Math.round(rough * 255)})`],
+      [p.e, '#000'],
+    ] as const) {
+      ctx.strokeStyle = style;
+      ctx.lineWidth = w;
+      ctx.beginPath();
+      ctx.moveTo(x0, y0);
+      ctx.lineTo(x1, y1);
+      ctx.stroke();
+    }
+  };
+  switch (x.pattern) {
+    case 'diagrid': {
+      // diamonds two storeys tall and one bay pair wide, so the tile repeats seamlessly
+      const W = TEX / Math.max(1, Math.round(bays / 2));
+      for (let x0 = -TEX; x0 <= 2 * TEX; x0 += W) {
+        line(x0, 0, x0 + TEX / 2, TEX, 7, accent, 0.35);
+        line(x0 + TEX / 2, 0, x0, TEX, 7, accent, 0.35);
+      }
+      break;
+    }
+    case 'ribbon':
+      for (let row = 0; row < STOREYS; row++) rect(p, 0, row * rowH + rowH * 0.66, TEX, rowH * 0.34, vgrad(p.c, row * rowH + rowH * 0.66, (row + 1) * rowH, prim, shade(prim, 0.8)), 0.55);
+      break;
+    case 'vertical-louvres':
+      for (let lx = 3; lx < TEX; lx += 11) rect(p, lx, 0, 4, TEX, accent, 0.4);
+      break;
+    case 'horizontal-fins':
+      for (let row = 0; row < STOREYS; row++) for (const k of [0.3, 0.55]) rect(p, 0, row * rowH + rowH * k, TEX, 5, accent, 0.4);
+      break;
+    case 'arched':
+      for (let row = 0; row < STOREYS; row++)
+        for (let b = 0; b < bays; b++) {
+          const w = bw * 0.78;
+          const x0 = b * bw + (bw - w) / 2;
+          for (const [ctx, style] of [
+            [p.c, prim],
+            [p.r, '#aaa'],
+          ] as const) {
+            archPath(ctx, x0, row * rowH + 6, w, rowH - 14);
+            ctx.strokeStyle = style;
+            ctx.lineWidth = 7;
+            ctx.stroke();
+          }
+        }
+      break;
+    case 'perforated':
+      for (let row = 0; row < STOREYS; row++)
+        for (let yy = row * rowH + rowH * 0.72; yy < (row + 1) * rowH - 4; yy += 7) for (let xx = 3; xx < TEX; xx += 7) rect(p, xx, yy, 3, 3, rand() < 0.5 ? shade(prim, 0.55) : '#1a1d22', 0.9);
+      break;
+    case 'checker':
+      for (let row = 0; row < STOREYS; row++)
+        for (let b = 0; b < bays; b++) if ((row + b) % 2 === 0) rect(p, b * bw + 4, row * rowH + 6, bw - 8, rowH - 12, vgrad(p.c, row * rowH, (row + 1) * rowH, prim, shade(prim, 0.82)), 0.7);
+      break;
+    default:
+  }
+}
+
 /** Ground-floor lobby glazing (one storey a tile): tall lit panes, mullions in the accent (glass lobby: silver), transom. */
 function paintLobby(p: Painter, rand: () => number, glow: string[], f: FacadeSpec) {
   rect(p, 0, 0, TEX, TEX, '#3c3a36', 0.6);
@@ -2008,11 +2077,22 @@ const CLAD_BAND: Record<FacadeSpec['cladding'], number> = {
 class Look {
   readonly spec: Spec;
   readonly glow: (typeof GLOWS)[keyof typeof GLOWS];
+  readonly x: FacadeExtras;
   private readonly mats = new Map<string, THREE.Material>();
+  private readonly tints = new Map<string, Look>();
 
   constructor(spec: Spec) {
     this.spec = spec;
     this.glow = GLOWS[spec.facade.glow] ?? GLOWS['warm-amber'];
+    this.x = facadeExtrasOf(spec);
+  }
+
+  /** The same look in another primary colour (a sculpted tier, the podium): its own materials, freed with the group. */
+  tinted(hex: string | null | undefined): Look {
+    if (!hex || hex === this.spec.facade.primaryHex) return this;
+    let v = this.tints.get(hex);
+    if (!v) this.tints.set(hex, (v = new Look({ ...this.spec, facade: { ...this.spec.facade, primaryHex: hex } })));
+    return v;
   }
 
   mat<T extends THREE.Material>(key: string, make: () => T): T {
@@ -2030,12 +2110,16 @@ class Look {
     return this.mat(`facade:${kind}`, () => {
       const key =
         kind === 'main'
-          ? `main|${f.cladding}|${f.windowBays}|${f.glow}|${f.primaryHex}|${f.accentHex}`
+          ? `main|${f.cladding}|${f.windowBays}|${f.glow}|${f.primaryHex}|${f.accentHex}|${this.x.pattern}|${this.x.glassHex ?? ''}`
           : kind === 'lobby'
             ? `lobby|${f.streetLevel}|${f.glow}|${f.accentHex}`
             : `screen|${f.cladding}|${f.windowBays}|${f.primaryHex}`;
       const cv = facadeCanvases(key, kind === 'lobby' ? 1 : STOREYS, (p, rand, rowH) =>
-        kind === 'main' ? paintCladding(p, rand, rowH, f, this.glow.win) : kind === 'lobby' ? paintLobby(p, rand, this.glow.win, f) : paintScreen(p, rand, rowH, f),
+        kind === 'main'
+          ? (paintCladding(p, rand, rowH, f, this.glow.win), paintPattern(p, rand, rowH, f, this.x))
+          : kind === 'lobby'
+            ? paintLobby(p, rand, this.glow.win, f)
+            : paintScreen(p, rand, rowH, f),
       );
       const tex = (c: HTMLCanvasElement, srgb: boolean) => {
         const t = new THREE.CanvasTexture(c);
@@ -2084,7 +2168,55 @@ class Look {
     return this.std('awning', c, 0.8, { emissive: c, emissiveIntensity: 0.12 });
   }
   get bridgeGlass() {
-    return this.std('bridge-glass', 0x5d7f99, 0.12, { metalness: 0.6, emissive: hexNum(this.spec.crown.glowHex, 0xffd384), emissiveIntensity: 0.32 });
+    const c = this.x.glassHex ? hexNum(this.x.glassHex, 0x5d7f99) : 0x5d7f99;
+    return this.std('bridge-glass', c, 0.12, { metalness: 0.6, emissive: hexNum(this.spec.crown.glowHex, 0xffd384), emissiveIntensity: 0.32 });
+  }
+  /** Expressed slab bands: their own colour when the spec names one. */
+  get slabEdge() {
+    return this.x.slabEdgeHex ? this.std('slab-edge', hexNum(this.x.slabEdgeHex, 0xc9bda8), 0.6, { metalness: 0.1 }) : this.slab;
+  }
+  /** Balustrade glass in the glazing tint (the default look keeps the shared balustrade glass). */
+  get rail() {
+    if (!this.x.glassHex && Math.abs(this.x.glassOpacity - 0.78) < 1e-6) return MAT.glass();
+    const c = this.x.glassHex ? hexNum(this.x.glassHex, 0x9ec3da) : 0x9ec3da;
+    return this.std('rail-glass', c, 0.1, {
+      metalness: 0.2,
+      transparent: true,
+      opacity: Math.min(0.9, (0.32 * this.x.glassOpacity) / 0.78),
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    });
+  }
+  /** A custom element's material (flat ones get a polygon offset so decks and pads never z-fight their slab). */
+  element(material: ElementInstance['material'], colorHex: string, opacity: number, flat = false): THREE.MeshStandardMaterial {
+    const color = hexNum(colorHex, 0xd8cbb4);
+    const glassy = material === 'glass';
+    const a = glassy ? (opacity < 1 ? opacity : Math.min(0.9, (0.45 * this.x.glassOpacity) / 0.78)) : opacity;
+    const tint = glassy && this.x.glassHex && colorHex === '#d8cbb4' ? hexNum(this.x.glassHex, color) : color;
+    const look: Record<ElementInstance['material'], THREE.MeshStandardMaterialParameters> = {
+      stone: { roughness: 0.85, metalness: 0.02 },
+      wood: { roughness: 0.72, metalness: 0.02 },
+      glass: { roughness: 0.06, metalness: 0.5 },
+      metal: { roughness: 0.3, metalness: 0.85 },
+      concrete: { roughness: 0.92, metalness: 0.03 },
+      emissive: { roughness: 0.45, metalness: 0.05, emissive: color, emissiveIntensity: 1.3 },
+      water: { roughness: 0.05, metalness: 0.1, emissive: color, emissiveIntensity: 0.45 },
+      foliage: { roughness: 0.95, metalness: 0, emissive: 0x081a0f },
+    };
+    const key = `el:${material}:${tint}:${a.toFixed(2)}:${flat ? 'f' : ''}`;
+    return this.mat(
+      key,
+      () =>
+        new THREE.MeshStandardMaterial({
+          color: tint,
+          side: THREE.DoubleSide,
+          ...look[material],
+          ...(a < 0.999 ? { transparent: true, opacity: a, depthWrite: false } : {}),
+          ...(flat ? { polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 } : {}),
+        }),
+    );
   }
 }
 
@@ -3126,6 +3258,285 @@ function terraceEdge(kit: Kit, region: XY[], floor: PathsD, z: number, salt: str
 
 // ---- the design
 
+/**
+ * Diagrid exoskeleton members on the outer walls of one floor: diagonals between points every half module along each
+ * wall, mirrored floor to floor so consecutive floors close into diamonds. They stand just inside the outline (4 to
+ * 30 cm in), in front of the recessed glazing and behind the slab band, so nothing crosses the legal plate.
+ */
+function diagrid(buf: Buf, ring: XY[], floor: PathsD, z0: number, z1: number, level: number, module: number) {
+  const W = 0.32;
+  const [d0, d1] = [0.04, 0.3];
+  for (const [a, b, n] of outerEdges(ring, floor, 2)) {
+    const L = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    const t: XY = [(b[0] - a[0]) / L, (b[1] - a[1]) / L];
+    const m = 2 * Math.max(1, Math.round(L / module));
+    const step = L / m;
+    const at = (s: number, z: number, d: number) => {
+      const c = Math.min(L - 0.06, Math.max(0.06, s));
+      return [a[0] + t[0] * c - n[0] * d, a[1] + t[1] * c - n[1] * d, z];
+    };
+    for (let j = 0; j < m; j++) {
+      const up = (j + level) % 2 === 0;
+      const [s0, s1] = up ? [j * step, (j + 1) * step] : [(j + 1) * step, j * step];
+      // the member's in-wall perpendicular: (−dz, ds) normalised
+      const ds = s1 - s0;
+      const dz = z1 - z0;
+      const k = Math.hypot(ds, dz);
+      const [ps, pz] = [(-dz / k) * (W / 2), (ds / k) * (W / 2)];
+      const q = (d: number) => [at(s0 - ps, z0 - pz, d), at(s1 - ps, z1 - pz, d), at(s1 + ps, z1 + pz, d), at(s0 + ps, z0 + pz, d)];
+      const [f0, f1, f2, f3] = q(d0);
+      const [g0, g1, g2, g3] = q(d1);
+      buf.quad(f0, f1, f2, f3);
+      buf.quad(g0, g1, f1, f0);
+      buf.quad(f3, f2, g2, g3);
+    }
+  }
+}
+
+/** A point of an element copy's footprint frame (x along its width, y along its depth) at height z. */
+const elAt = (e: ElementInstance, x: number, y: number, z: number): number[] => [e.c[0] + e.ax[0] * x + e.ay[0] * y, e.c[1] + e.ax[1] * x + e.ay[1] * y, z];
+const elXY = (e: ElementInstance, x: number, y: number): XY => [e.c[0] + e.ax[0] * x + e.ay[0] * y, e.c[1] + e.ax[1] * x + e.ay[1] * y];
+/** An axis-aligned box in an element's frame (x0..x1 × y0..y1 × z0..z1), closed underneath when it floats. */
+function elBox(buf: Buf, e: ElementInstance, x0: number, x1: number, y0: number, y1: number, z0: number, z1: number) {
+  if (x1 - x0 < 1e-4 || y1 - y0 < 1e-4 || z1 - z0 < 1e-4) return;
+  const r = ccw([elXY(e, x0, y0), elXY(e, x1, y0), elXY(e, x1, y1), elXY(e, x0, y1)]);
+  buf.box(r, z0, z1);
+  if (z0 > 0.05) buf.cap(r, [], z0);
+}
+/** An elliptic ring (n sides) inscribed in an element's footprint, scaled by k. */
+const elEllipse = (e: ElementInstance, k: number, n = 24): XY[] =>
+  ccw(Array.from({ length: n }, (_, j) => elXY(e, (k * e.w * Math.cos((2 * Math.PI * j) / n)) / 2, (k * e.d * Math.sin((2 * Math.PI * j) / n)) / 2)));
+
+/**
+ * One copy of a custom element, drawn inside its footprint rectangle between z0 and z0 + h: boxes and cylinders,
+ * arches with piers and a round-headed opening, domes on a drum, spires, fin arrays, cantilevered decks with glass
+ * rails, glazed sky-bridges, pergolas, glass atriums, pools, tree groves, helipads and twisted sculptures.
+ */
+function customElement(kit: Kit, look: Look, e: ElementInstance) {
+  const { w, d, z0, h } = e;
+  if (!(w > 0 && d > 0 && h > 0) || ![...e.c, ...e.ax, ...e.ay, z0, h].every(Number.isFinite)) return;
+  const z1 = z0 + h;
+  const hw = w / 2;
+  const hd = d / 2;
+  // buffers on first use, so a kind never allocates a material it does not draw with
+  const mat = () => kit.buf(look.element(e.material, e.colorHex, e.opacity));
+  const flat = () => kit.buf(look.element(e.material, e.colorHex, e.opacity, true));
+  const glass = () => kit.buf(look.element('glass', e.material === 'glass' ? e.colorHex : '#d8cbb4', e.material === 'glass' ? e.opacity : 1));
+  const frame = () => kit.buf(MAT.alu());
+  switch (e.kind) {
+    case 'box':
+      elBox(mat(), e, -hw, hw, -hd, hd, z0, z1);
+      break;
+    case 'cylinder': {
+      const r = elEllipse(e, 1);
+      mat().sides(r, z0, z1);
+      mat().cap(r, [], z1);
+      if (z0 > 0.05) mat().cap(r, [], z0);
+      break;
+    }
+    case 'dome': {
+      // a drum, then an ellipsoidal cupola with a lantern finial
+      const drum = Math.min(0.25 * h, 0.4 * Math.min(w, d));
+      const base = elEllipse(e, 1);
+      mat().sides(base, z0, z0 + drum);
+      if (z0 > 0.05) mat().cap(base, [], z0);
+      const lat = 8;
+      const lon = 24;
+      const H = h - drum;
+      const pt = (i: number, j: number) => {
+        const phi = (i / lat) * (Math.PI / 2);
+        const th = (j / lon) * 2 * Math.PI;
+        return elAt(e, hw * Math.cos(phi) * Math.cos(th), hd * Math.cos(phi) * Math.sin(th), z0 + drum + H * Math.sin(phi));
+      };
+      for (let i = 0; i < lat; i++)
+        for (let j = 0; j < lon; j++) {
+          if (i === lat - 1) mat().tri(pt(i, j), pt(i, j + 1), pt(lat, 0));
+          else mat().quad(pt(i, j), pt(i, j + 1), pt(i + 1, j + 1), pt(i + 1, j));
+        }
+      break;
+    }
+    case 'spire': {
+      // a plinth, then an eight-sided taper to a point
+      const plinth = Math.min(0.1 * h, 1.2);
+      elBox(mat(), e, -hw, hw, -hd, hd, z0, z0 + plinth);
+      const ring = elEllipse(e, 0.8, 8);
+      const tip = elAt(e, 0, 0, z1);
+      for (let j = 0; j < ring.length; j++) {
+        const p = ring[j];
+        const q = ring[(j + 1) % ring.length];
+        mat().tri([p[0], p[1], z0 + plinth], [q[0], q[1], z0 + plinth], tip);
+      }
+      break;
+    }
+    case 'arch': {
+      // two piers and a round-headed opening, extruded through the depth
+      const pier = Math.max(0.3, 0.18 * w);
+      const r = Math.max(0.2, hw - pier);
+      const band = Math.max(0.25, 0.12 * h);
+      const rise = Math.max(0.1, Math.min(r, h - band - 0.3));
+      const zs = z1 - band - rise;
+      elBox(mat(), e, -hw, -hw + pier, -hd, hd, z0, zs);
+      elBox(mat(), e, hw - pier, hw, -hd, hd, z0, zs);
+      const N = 16;
+      const inner = (k: number) => {
+        const a = (k / N) * Math.PI;
+        return [r * Math.cos(a), zs + rise * Math.sin(a)];
+      };
+      const outer = (k: number) => [hw * Math.cos((k / N) * Math.PI), z1];
+      for (let k = 0; k < N; k++) {
+        const [ix0, iz0] = inner(k);
+        const [ix1, iz1] = inner(k + 1);
+        const [ox0] = outer(k);
+        const [ox1] = outer(k + 1);
+        for (const y of [-hd, hd]) mat().quad(elAt(e, ix0, y, iz0), elAt(e, ix1, y, iz1), elAt(e, ox1, y, z1), elAt(e, ox0, y, z1));
+        mat().quad(elAt(e, ix0, -hd, iz0), elAt(e, ix0, hd, iz0), elAt(e, ix1, hd, iz1), elAt(e, ix1, -hd, iz1));
+      }
+      // spandrel ends and the top
+      for (const x of [-hw, hw]) mat().quad(elAt(e, x, -hd, zs), elAt(e, x, hd, zs), elAt(e, x, hd, z1), elAt(e, x, -hd, z1));
+      mat().quad(elAt(e, -hw, -hd, z1), elAt(e, hw, -hd, z1), elAt(e, hw, hd, z1), elAt(e, -hw, hd, z1));
+      break;
+    }
+    case 'fin-array': {
+      const n = Math.max(3, Math.min(40, Math.round(w / 0.9)));
+      const t = Math.min(0.14, (0.5 * w) / n);
+      for (let j = 0; j < n; j++) {
+        const x = -hw + t / 2 + ((w - t) * j) / Math.max(1, n - 1);
+        elBox(mat(), e, x - t / 2, x + t / 2, -hd, hd, z0, z1);
+      }
+      break;
+    }
+    case 'cantilever-deck': {
+      const slab = Math.min(0.35, h);
+      elBox(mat(), e, -hw, hw, -hd, hd, z0, z0 + slab);
+      flat().cap(ccw([elXY(e, -hw, -hd), elXY(e, hw, -hd), elXY(e, hw, hd), elXY(e, -hw, hd)]), [], z0 + slab + 0.01);
+      const rail = Math.min(1.05, h - slab);
+      if (rail > 0.2) {
+        const ring = ccw([elXY(e, -hw + 0.04, -hd + 0.04), elXY(e, hw - 0.04, -hd + 0.04), elXY(e, hw - 0.04, hd - 0.04), elXY(e, -hw + 0.04, hd - 0.04)]);
+        kit.buf(look.rail).sides(ring, z0 + slab, z0 + slab + rail);
+      }
+      break;
+    }
+    case 'sky-bridge': {
+      const s = Math.min(0.35, h / 4);
+      elBox(mat(), e, -hw, hw, -hd, hd, z0, z0 + s);
+      elBox(mat(), e, -hw, hw, -hd, hd, z1 - s, z1);
+      for (const y of [-hd + 0.05, hd - 0.05]) glass().quad(elAt(e, -hw, y, z0 + s), elAt(e, hw, y, z0 + s), elAt(e, hw, y, z1 - s), elAt(e, -hw, y, z1 - s));
+      const m = Math.max(1, Math.round(w / 1.6));
+      for (let j = 0; j <= m; j++) {
+        const x = Math.max(-hw, Math.min(hw - 0.08, -hw + (w * j) / m - 0.04));
+        for (const y of [-hd, hd - 0.1]) elBox(frame(), e, x, x + 0.08, y, y + 0.1, z0 + s, z1 - s);
+      }
+      break;
+    }
+    case 'pergola': {
+      const post = Math.min(0.25, 0.2 * Math.min(w, d));
+      const top = Math.min(0.22, 0.2 * h);
+      for (const [x, y] of [
+        [-hw, -hd],
+        [hw - post, -hd],
+        [hw - post, hd - post],
+        [-hw, hd - post],
+      ])
+        elBox(mat(), e, x, x + post, y, y + post, z0, z1 - top);
+      elBox(mat(), e, -hw, hw, -hd, -hd + post, z1 - top, z1);
+      elBox(mat(), e, -hw, hw, hd - post, hd, z1 - top, z1);
+      const n = Math.max(2, Math.round(w / 0.6));
+      for (let j = 0; j <= n; j++) {
+        const x = -hw + ((w - 0.08) * j) / n;
+        elBox(mat(), e, x, x + 0.08, -hd, hd, z1 - top * 0.5, z1);
+      }
+      break;
+    }
+    case 'glass-atrium': {
+      // glass walls under a glass pyramid, with a slim metal frame
+      const wall = z0 + 0.72 * h;
+      const ring = ccw([elXY(e, -hw, -hd), elXY(e, hw, -hd), elXY(e, hw, hd), elXY(e, -hw, hd)]);
+      glass().sides(ring, z0, wall);
+      const apex = elAt(e, 0, 0, z1);
+      for (let j = 0; j < 4; j++) {
+        const p = ring[j];
+        const q = ring[(j + 1) % 4];
+        glass().tri([p[0], p[1], wall], [q[0], q[1], wall], apex);
+      }
+      const f = 0.1;
+      for (const [x, y] of [
+        [-hw, -hd],
+        [hw - f, -hd],
+        [hw - f, hd - f],
+        [-hw, hd - f],
+      ])
+        elBox(frame(), e, x, x + f, y, y + f, z0, wall);
+      elBox(frame(), e, -hw, hw, -hd, -hd + f, wall - f, wall);
+      elBox(frame(), e, -hw, hw, hd - f, hd, wall - f, wall);
+      elBox(frame(), e, -hw, -hw + f, -hd, hd, wall - f, wall);
+      elBox(frame(), e, hw - f, hw, -hd, hd, wall - f, wall);
+      break;
+    }
+    case 'water-pool': {
+      const rim = Math.min(0.45, h);
+      const c = Math.min(0.4, 0.2 * Math.min(w, d));
+      const outer: PathsD = [toPath(ccw([elXY(e, -hw, -hd), elXY(e, hw, -hd), elXY(e, hw, hd), elXY(e, -hw, hd)]))];
+      const inner: PathsD = [toPath(ccw([elXY(e, -hw + c, -hd + c), elXY(e, hw - c, -hd + c), elXY(e, hw - c, hd - c), elXY(e, -hw + c, hd - c)]))];
+      slabOf(kit.buf(MAT.coping()), minus(outer, inner), z0, z0 + rim);
+      caps(kit.buf(look.element('water', e.colorHex, Math.min(e.opacity, 0.92), true)), inner, z0 + Math.max(0.03, rim - 0.08));
+      break;
+    }
+    case 'tree-grove': {
+      // trees on a jittered grid inside the footprint (canopies kept in), all under the element's height
+      const rnd = rng(hashStr(`grove:${e.id}:${e.copy}`));
+      const s = Math.max(0.3, Math.min(1.2, h / 6.2));
+      const R = 2.2 * s;
+      const sp = Math.max(2.4, 3.6 * s);
+      const nx = Math.max(1, Math.floor((w - 2 * R) / sp) + 1);
+      const ny = Math.max(1, Math.floor((d - 2 * R) / sp) + 1);
+      for (let i = 0; i < nx; i++)
+        for (let j = 0; j < ny; j++) {
+          if (kit.trees.length >= MAX_TREES) break;
+          const x = nx === 1 ? 0 : -hw + R + ((w - 2 * R) * i) / (nx - 1);
+          const y = ny === 1 ? 0 : -hd + R + ((d - 2 * R) * j) / (ny - 1);
+          const [px, py] = elXY(e, x, y);
+          const t = underCeil(
+            { x: px, y: py, z: z0, s, h: 0.9 + rnd() * 0.15, w: Math.min(1.1, 1.4 / s), tint: Math.floor(rnd() * 15), palm: rnd() < 0.3, planter: 0, color: new THREE.Color(hexNum(e.colorHex, 0x3f7d3c)) },
+            z1,
+          );
+          if (t) kit.trees.push(t);
+        }
+      if (z0 > 0.05) caps(kit.buf(MAT.green()), [toPath(ccw([elXY(e, -hw, -hd), elXY(e, hw, -hd), elXY(e, hw, hd), elXY(e, -hw, hd)]))], z0 + 0.02);
+      break;
+    }
+    case 'helipad': {
+      const side = Math.min(w, d);
+      const pad = Math.min(0.3, h);
+      elBox(kit.buf(look.element('concrete', '#5b616b', 1)), e, -side / 2, side / 2, -side / 2, side / 2, z0, z0 + pad);
+      kit.buf(MAT.helipad()).cap(ccw([elXY(e, -side / 2, -side / 2), elXY(e, side / 2, -side / 2), elXY(e, side / 2, side / 2), elXY(e, -side / 2, side / 2)]), [], z0 + pad + 0.01, side, e.c, e.ax);
+      break;
+    }
+    case 'sculpture': {
+      // stacked, twisting, tapering blocks: each square fits the footprint at any rotation
+      const n = 7;
+      const S = Math.min(w, d) / Math.SQRT2;
+      for (let j = 0; j < n; j++) {
+        const k = 1 - (0.55 * j) / (n - 1);
+        const a = (j * 13 * Math.PI) / 180;
+        const c = Math.cos(a);
+        const sn = Math.sin(a);
+        const half = (S * k) / 2;
+        const ring = ccw(
+          [
+            [-half, -half],
+            [half, -half],
+            [half, half],
+            [-half, half],
+          ].map(([x, y]) => elXY(e, x * c - y * sn, x * sn + y * c)),
+        );
+        const za = z0 + (h * j) / n;
+        mat().box(ring, za, za + h / n);
+      }
+      break;
+    }
+  }
+}
+
 function customDesignObject(d: Design, spec: Spec, plot?: XY[]): THREE.Group {
   const group = new THREE.Group();
   const floors = [...d.floors].sort((a, b) => a.level - b.level);
@@ -3136,7 +3547,17 @@ function customDesignObject(d: Design, spec: Spec, plot?: XY[]): THREE.Group {
   const bal = BALCONY[F.balcony] ?? BALCONY.deep;
   const band = CLAD_BAND[F.cladding] ?? 0.3;
   const finLook = FIN_LOOK[F.finFinish] ?? FIN_LOOK.slab;
-  const finMat: THREE.Material = finLook.color == null ? look.slab : look.std('fin', finLook.color, finLook.rough, { metalness: finLook.metal });
+  const finOf = (l: Look): THREE.Material => (finLook.color == null ? l.slab : look.std('fin', finLook.color, finLook.rough, { metalness: finLook.metal }));
+  const finMat = finOf(look);
+  const X = look.x;
+  // sculpted tiers and the podium may carry their own colourway
+  const tierOf = sculptTierIndices(floors, spec);
+  const tiers = sculptOf(spec).tiers;
+  const lookOf = (f: Floor, fi: number): Look => {
+    if (f.level === 1 || f.part === 'podium' || f.use === 'parking' || f.parkingArea > 0.5 * f.area) return look.tinted(X.podiumHex);
+    const t = tierOf[fi];
+    return t >= 0 ? look.tinted(tiers[t]?.facadeHex) : look;
+  };
   const greenEvery = F.greenWallEvery >= 2 ? F.greenWallEvery : 0;
   const ringsOf = (f: Floor) => f.rings.filter((r) => r.length >= 3).map(ccw);
   const memo = new Map<string, XY[][]>();
@@ -3200,6 +3621,7 @@ function customDesignObject(d: Design, spec: Spec, plot?: XY[]): THREE.Group {
     const next = floors[fi + 1];
 
     // ---- articulation of this floor
+    const L = lookOf(f, fi);
     const ground = f.level === 1;
     const parking = !ground && (f.use === 'parking' || f.parkingArea > 0.5 * f.area);
     const shops = ground && f.retailArea > 0.5 && street.length > 0;
@@ -3208,7 +3630,7 @@ function customDesignObject(d: Design, spec: Spec, plot?: XY[]): THREE.Group {
     let recess = bal.recess;
     let every = F.finSpacing;
     let finW = finLook.w;
-    let finM: THREE.Material = finMat;
+    let finM: THREE.Material = finOf(L);
     let finSetback = bal.finSetback;
     let bandH = band;
     if (ground) {
@@ -3218,14 +3640,19 @@ function customDesignObject(d: Design, spec: Spec, plot?: XY[]): THREE.Group {
       groundRecess = recess;
       finSetback = 0.02;
       bandH = 0.42;
-      if (sl === 'colonnade') [every, finW, finM] = [4.5, 0.6, look.stone];
+      if (sl === 'colonnade') [every, finW, finM] = [4.5, 0.6, L.stone];
       else if (sl === 'glass-lobby') [every, finW, finM] = [3, 0.08, MAT.alu()];
       else if (sl === 'porte-cochere') [every, finW, finM] = [6, 0.3, champagne];
-      else [every, finW, finM] = [6, 0.45, look.slab];
+      else [every, finW, finM] = [6, 0.45, L.slab];
     } else if (parking) {
       fac = 'parking';
-      [recess, every, finW, finM, finSetback, bandH] = [0.3, 6, 0.2, look.slab, 0.02, 0.32];
+      [recess, every, finW, finM, finSetback, bandH] = [0.3, 6, 0.2, L.slab, 0.02, 0.32];
     } else if (isGreen) recess = Math.max(recess, 0.9);
+    // the facade pattern's structure: dense louvres, a deep spandrel ribbon (fins, diagrid: drawn below)
+    if (!ground && !parking) {
+      if (X.pattern === 'vertical-louvres') [every, finW] = [1.2, 0.07];
+      else if (X.pattern === 'ribbon') bandH = Math.max(bandH, 0.8);
+    }
     const balcony = !ground && !parking;
     const glassRail = balcony && bal.glass && (F.balcony !== 'staggered' || f.level % 2 === 0);
     const staggerPanel = balcony && F.balcony === 'staggered' && f.level % 2 === 1;
@@ -3238,11 +3665,11 @@ function customDesignObject(d: Design, spec: Spec, plot?: XY[]): THREE.Group {
       const glazing = insetRings(`${tKey}#${recess}`, towerPs, recess, towerRings);
       if (shops) {
         const shopBuf = kit.buf(facadeMaterial('retail'));
-        const lobbyBuf = kit.buf(look.facade('lobby'));
+        const lobbyBuf = kit.buf(L.facade('lobby'));
         for (const g of glazing) wallsByStreet(shopBuf, lobbyBuf, g, f.z0, zt, street);
         if (F.streetLevel === 'shopfront-awnings') for (const r of towerRings) slopedAwnings(kit.buf(look.awning), r, street, Math.min(3.1, 0.7 * zt), every, finW, recess);
       } else {
-        const fb = kit.buf(look.facade(fac));
+        const fb = kit.buf(L.facade(fac));
         for (const g of glazing) walls(fb, g, f.z0, zt, k / storeys, (k + 1) / storeys);
       }
     }
@@ -3253,9 +3680,10 @@ function customDesignObject(d: Design, spec: Spec, plot?: XY[]): THREE.Group {
     const nextPs = toPaths(nextRings);
     const isRoof = rings.map((r) => !next || (!same && pathsArea(meet([toPath(r)], nextPs)) < 1));
     const crowned = (ri: number) => isRoof[ri] && !isBridge[ri] && f.part !== 'podium';
-    const slab = kit.buf(look.slab);
+    const slab = kit.buf(L.slab);
+    const edgeBuf = kit.buf(L.slabEdge);
     rings.forEach((r, ri) => {
-      if (!isBridge[ri]) (crowned(ri) ? kit.buf(look.crownFrame) : slab).sides(r, zt, f.z1);
+      if (!isBridge[ri]) (crowned(ri) ? kit.buf(look.crownFrame) : edgeBuf).sides(r, zt, f.z1);
     });
     const exposed = same ? [] : opened(next ? minus(floorPs, nextPs) : floorPs, 0.6);
     const hasExposed = exposed.length > 0 && pathsArea(exposed) >= 2;
@@ -3289,14 +3717,23 @@ function customDesignObject(d: Design, spec: Spec, plot?: XY[]): THREE.Group {
 
     // ---- balustrades, louvres, rails and green troughs (towers and blocks only)
     if (towerRings.length && balcony) {
-      if (glassRail) for (const r of insetRings(`${tKey}#bal`, towerPs, 0.04, towerRings)) kit.buf(MAT.glass()).sides(r, f.z0 + 0.05, f.z0 + 1.05);
-      if (staggerPanel) for (const r of towerRings) slabOf(kit.buf(look.accent), edgeBand(r, floorPs, 0.03, 0.09), f.z0 + 0.05, f.z0 + 1.05);
+      if (glassRail) for (const r of insetRings(`${tKey}#bal`, towerPs, 0.04, towerRings)) kit.buf(look.rail).sides(r, f.z0 + 0.05, f.z0 + 1.05);
+      if (staggerPanel) for (const r of towerRings) slabOf(kit.buf(L.accent), edgeBand(r, floorPs, 0.03, 0.09), f.z0 + 0.05, f.z0 + 1.05);
       if (F.balcony === 'juliet') for (const r of insetRings(`${tKey}#jul${recess}`, towerPs, recess - 0.07, towerRings)) kit.buf(MAT.rail()).sides(r, f.z0 + 0.96, f.z0 + 1.02);
       if (F.balcony === 'brise-soleil')
         for (const r of towerRings) {
           const louvre = edgeBand(r, floorPs, 0.14, recess - 0.06);
           for (let j = 0; j < 3; j++) slabOf(kit.buf(finMat), louvre, zt - 0.2 - j * 0.24, zt - 0.15 - j * 0.24);
         }
+      if (X.pattern === 'horizontal-fins')
+        for (const r of towerRings) {
+          const blade = edgeBand(r, floorPs, 0.04, Math.max(0.2, Math.min(0.65, recess - 0.06)));
+          for (const k of [0.36, 0.68]) {
+            const z = f.z0 + k * (zt - f.z0);
+            slabOf(kit.buf(L.accent), blade, z, z + 0.07);
+          }
+        }
+      if (X.pattern === 'diagrid') for (const r of towerRings) diagrid(kit.buf(L.accent), r, floorPs, f.z0, f.z1, f.level, Math.max(4, 2 * F.finSpacing));
       if (isGreen) {
         const d0 = finSetback + 0.12;
         const d1 = Math.min(d0 + 0.55, recess - 0.1);
@@ -3305,7 +3742,7 @@ function customDesignObject(d: Design, spec: Spec, plot?: XY[]): THREE.Group {
     }
 
     // ---- fins through runs of identical floors
-    const runKey = `${tKey}#${recess}#${fac}#${finW}#${every}`;
+    const runKey = `${tKey}#${recess}#${fac}#${finW}#${every}#${finM.uuid}`;
     if (run && run.key === runKey) run.z1 = zt;
     else {
       endRun();
@@ -3328,7 +3765,7 @@ function customDesignObject(d: Design, spec: Spec, plot?: XY[]): THREE.Group {
         const glowBand = edgeBand(r, floorPs, 0.1, 0.22);
         caps(kit.buf(MAT.deck()), minus(mine, glowBand), f.z1);
         slabOf(kit.buf(look.crownGlow), glowBand, f.z1, f.z1 + 0.12);
-        parapets(kit.buf(MAT.glass()), r, floorPs, f.z1, 1.05, 0.04);
+        parapets(kit.buf(look.rail), r, floorPs, f.z1, 1.05, 0.04);
         return;
       }
       if (isRoof[ri]) {
@@ -3341,7 +3778,7 @@ function customDesignObject(d: Design, spec: Spec, plot?: XY[]): THREE.Group {
         if (next?.skyGarden) {
           // mid-tower sky garden: turf, planters, compact trees and warm lights under the floor above
           caps(kit.buf(MAT.green()), ps, f.z1);
-          parapets(kit.buf(MAT.glass()), p.outer, floorPs, f.z1, 1.05, 0.04);
+          parapets(kit.buf(look.rail), p.outer, floorPs, f.z1, 1.05, 0.04);
           terraceEdge(kit, p.outer, floorPs, f.z1, salt, 60);
           themedTrees(kit, inset(ps, 1.7), f.z1, 4.2, 24, `${salt}:sky`, { palms: 0, sMin: 0.42, sMax: 0.48, hMin: 0.85, hMax: 0.95, ceil: ceilOver(ps, fi) });
           bollards(kit, look, inset(ps, 0.9), f.z1, 3.5, 40, []);
@@ -3351,7 +3788,7 @@ function customDesignObject(d: Design, spec: Spec, plot?: XY[]): THREE.Group {
         const court = !podiumTop && pathsArea(ps) >= 150 && inset(ps, 4).length > 0 && clearAbove(ps, fi) > 4.5;
         if (podiumTop || court) {
           // podium sky-park, courtyard or sky terrace: landscaped with the open-area theme once the ground is known
-          parapets(podiumTop ? slab : kit.buf(MAT.glass()), p.outer, floorPs, f.z1, PARAPET_H, podiumTop ? PARAPET_T : 0.04);
+          parapets(podiumTop ? slab : kit.buf(look.rail), p.outer, floorPs, f.z1, PARAPET_H, podiumTop ? PARAPET_T : 0.04);
           const ar = areaOf('deck', ps, f.z1, 2, salt, ceilOver(ps, fi));
           if (ar) areas.push(ar);
           continue;
@@ -3359,13 +3796,16 @@ function customDesignObject(d: Design, spec: Spec, plot?: XY[]): THREE.Group {
         // terraces (crown steps, sculpted steps, ziggurat tiers): planted at the balustrade
         const planted = spec.massing.style === 'terraced-ziggurat';
         caps(kit.buf(planted ? MAT.green() : MAT.terrace()), ps, f.z1);
-        parapets(kit.buf(MAT.glass()), p.outer, floorPs, f.z1, 1.05, 0.04);
+        parapets(kit.buf(look.rail), p.outer, floorPs, f.z1, 1.05, 0.04);
         terraceEdge(kit, p.outer, floorPs, f.z1, salt, planted ? 80 : 30);
         if (planted) themedTrees(kit, inset(ps, 1.1), f.z1, 5, 30, `${salt}:tier`, { palms: 0.2, sMin: 0.35, sMax: 0.45, hMin: 0.85, hMax: 1.0, ceil: ceilOver(ps, fi) });
       }
     });
   });
   endRun();
+
+  // ---- freeform architectural elements (already fitted to the plot, the footprint and the height limits)
+  for (const e of customElementInstances(d)) customElement(kit, look, e);
 
   // ---- street level: the porte-cochère's double-height portal
   if (F.streetLevel === 'porte-cochere')

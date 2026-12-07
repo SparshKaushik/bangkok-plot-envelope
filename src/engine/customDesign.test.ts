@@ -6,12 +6,14 @@ import { pointInRing, type LngLat, type XY } from '../geo/local';
 import { designObject } from '../map/designMesh';
 import { disposeGroup } from '../map/meshes';
 import { analyseSite } from './analysis';
-import { FLOOR } from './constants';
-import { bridgeRingIndices, generateCustomDesign } from './customDesign';
-import { sanitizeCustomSpec, type CustomBuildingSpec } from './customSpec';
-import { CUSTOM_PRESETS } from './customSpec.fixtures';
+import { FLOOR, PARAPET } from './constants';
+import { bridgeRingIndices, customElementInstances, elementCorners, generateCustomDesign, sculptable, sculptTierIndices } from './customDesign';
+import { CustomBuildingSpecSchema, ELEMENT_KINDS, FACADE_PATTERNS, sanitizeCustomSpec, sculptOf, type CustomBuildingSpec } from './customSpec';
+import { CUSTOM_PRESETS, SCULPTED_FIXTURES } from './customSpec.fixtures';
 import type { Design } from './designs';
-import { buildEnvelope, pathsArea, ringsToPaths } from './envelope';
+import { buildEnvelope, clipAbove, heightAt, pathsArea, ringsToPaths } from './envelope';
+import { differenceD, FillRule, intersectD } from 'clipper2-ts';
+import { DECK_MAX } from './designs';
 import { DEFAULT_TOGGLES, type BuildingType, type EdgeSpec, type SiteInput } from './types';
 
 const road = (W: number): EdgeSpec => ({ kind: 'road', roadWidth: W, isPublic: true, roadName: 'Rd', roadKey: 'r' });
@@ -494,4 +496,309 @@ describe('custom design: 3D model', () => {
     draw(0);
     expect(canvases).toBeGreaterThan(n);
   });
+});
+
+// ------------------------------------------------------------------------------------------- sculpting & elements
+
+/** The site's envelopes for a design's regime, as the engine built them. */
+function envFor(site: string, spec: CustomBuildingSpec, regime: 'B' | 'C') {
+  const input = SITES[site](spec.legalBasis);
+  const a = analyseSite(input);
+  return { input, env: buildEnvelope(input, a, regime) };
+}
+
+/** Independent legality of every floor: inside the setback footprint and the ground floor, under the 2 : 1 plane. */
+function legalPlates(site: string, d: Design, spec: CustomBuildingSpec) {
+  const { env } = envFor(site, spec, d.regime);
+  const fp = ringsToPaths(env.footprint);
+  const ground = ringsToPaths(d.floors[0].rings);
+  const planes = env.planes.filter((pl) => pl.kind === 'plane');
+  for (const f of d.floors) {
+    const ps = ringsToPaths(f.rings);
+    expect(pathsArea(differenceD(ps, fp, FillRule.NonZero, 3))).toBeLessThan(0.5);
+    if (f.level > 1) expect(pathsArea(differenceD(ps, ground, FillRule.NonZero, 3))).toBeLessThan(0.5);
+    expect(pathsArea(differenceD(ps, clipAbove(ps, planes, f.z1 + PARAPET), FillRule.NonZero, 3))).toBeLessThan(0.5);
+    for (const r of f.rings) for (const v of r) expect(heightAt(planes, v) - (f.z1 + PARAPET)).toBeGreaterThan(-0.02);
+  }
+}
+
+const sculpted = (id: string, edit: (s: CustomBuildingSpec) => void) => variant(id, edit);
+/** Generous per-test timeout: these build many designs and meshes, and the suite runs files in parallel. */
+const SLOW = 120_000;
+
+describe('custom design: parametric sculpting', () => {
+  const CASES: [string, (s: CustomBuildingSpec) => void][] = [
+    ['twist', (s) => (s.massing.twistPerFloorDeg = 3)],
+    ['strong twist', (s) => (s.massing.twistPerFloorDeg = 12)],
+    ['taper', (s) => (s.massing.taperTopRatio = 0.55)],
+    ['flare', (s) => (s.massing.taperTopRatio = 1.15)],
+    ['chamfer', (s) => (s.massing.cornerChamferM = 6)],
+    [
+      'tiers',
+      (s) =>
+        (s.massing.tiers = [
+          { fromFrac: 0.3, toFrac: 0.5, scaleX: 0.7, scaleY: 0.8, offsetXFrac: 0, offsetYFrac: 0, rotationDeg: 0, skyGarden: true, facadeHex: '#aa7733' },
+          { fromFrac: 0.7, toFrac: 1, scaleX: 1.25, scaleY: 1, offsetXFrac: 0.35, offsetYFrac: -0.2, rotationDeg: 20, skyGarden: false, facadeHex: null },
+        ]),
+    ],
+    [
+      'everything',
+      (s) => {
+        s.massing.twistPerFloorDeg = -4;
+        s.massing.taperTopRatio = 0.7;
+        s.massing.cornerChamferM = 3;
+        s.massing.tiers = [{ fromFrac: 0.4, toFrac: 0.6, scaleX: 1.2, scaleY: 0.6, offsetXFrac: -0.3, offsetYFrac: 0.3, rotationDeg: -30, skyGarden: true, facadeHex: '#123456' }];
+      },
+    ],
+  ];
+  for (const site of Object.keys(SITES))
+    for (const [name, edit] of CASES)
+      it(`${name} on ${site}: feasible, inside the setbacks and the 2 : 1 plane, areas reconciled`, () => {
+        for (const base of ['tropical-wellness', 'coliving-lofts']) {
+          const spec = sculpted(base, edit);
+          const d = run(site, spec);
+          expect(d.feasible, d.reason).toBe(true);
+          reconcile(d);
+          legalPlates(site, d, spec);
+          heights(d, spec);
+          const note = d.notes.find((n) => /^Sculpted massing|^Sculpting skipped/.test(n));
+          // every case here sculpts (none needs the fallback)
+          expect(note).toMatch(/^Sculpted massing/);
+          // the plain design under the same brief: sculpting never changes the floor count or the heights
+          const plain = run(site, preset(base));
+          {
+            expect(d.floors.length).toBe(plain.floors.length);
+            d.floors.forEach((f, i) => expect(f.z1).toBeCloseTo(plain.floors[i].z1, 6));
+            // something actually changed shape (a flare may find the plates already filling the legal envelope)
+            if (name !== 'flare') expect(d.floors.some((f, i) => JSON.stringify(f.rings) !== JSON.stringify(plain.floors[i].rings))).toBe(true);
+            // the ground floor and podium never move
+            d.floors.forEach((f, i) => {
+              if (!sculptable(plain.floors[i])) expect(f.rings).toEqual(plain.floors[i].rings);
+            });
+          }
+        }
+      }, SLOW);
+
+  it('a twist rotates successive floors progressively about the tower axis', () => {
+    const spec = sculpted('signature-hq', (s) => (s.massing.twistPerFloorDeg = 2));
+    const d = run('bearing', spec);
+    expect(d.notes.some((n) => /2° twist per floor/.test(n))).toBe(true);
+    const tower = d.floors.filter(sculptable);
+    // the longest edge's bearing turns by about 2° a floor (until the envelope clips it)
+    const bearing = (r: XY[]) => {
+      let best = 0;
+      let ang = 0;
+      for (let i = 0; i < r.length; i++) {
+        const a = r[i];
+        const b = r[(i + 1) % r.length];
+        const L = Math.hypot(b[0] - a[0], b[1] - a[1]);
+        if (L > best) [best, ang] = [L, Math.atan2(b[1] - a[1], b[0] - a[0])];
+      }
+      return ang;
+    };
+    const turn = (bearing(tower[3].rings[0]) - bearing(tower[0].rings[0])) * (180 / Math.PI);
+    const wrapped = ((turn % 180) + 270) % 180 - 90;
+    expect(Math.abs(Math.abs(wrapped) - 6)).toBeLessThan(1.5);
+  }, SLOW);
+
+  it('taper shrinks the top plates; tiers mark their floors and open a sky garden', () => {
+    const t = run('bearing', sculpted('signature-hq', (s) => (s.massing.taperTopRatio = 0.6)));
+    const plain = run('bearing', preset('signature-hq'));
+    const top = t.floors.length - 1;
+    expect(t.floors[top].area).toBeLessThan(0.7 * plain.floors[top].area);
+    expect(t.totals!.gfa).toBeLessThan(plain.totals!.gfa);
+    const fx = SCULPTED_FIXTURES.find((f) => f.id === 'jenga-skyboxes')!.spec;
+    const d = run('giant', fx);
+    expect(d.feasible, d.reason).toBe(true);
+    const idx = sculptTierIndices(d.floors, d.customSpec!);
+    expect(new Set(idx.filter((i) => i >= 0)).size).toBe(3);
+    // every sculptable floor in a tier, none of the podium
+    d.floors.forEach((f, i) => {
+      if (!sculptable(f)) expect(idx[i]).toBe(-1);
+    });
+    expect(d.floors.filter((f) => f.skyGarden).length).toBeGreaterThanOrEqual(1);
+    reconcile(d);
+    legalPlates('giant', d, fx);
+  }, SLOW);
+
+  it('towerCount: a single monolith or twin towers on the giant plot', () => {
+    const one = run('giant', sculpted('biophilic-skybridge', (s) => ((s.massing.towerCount = 1), (s.massing.style = 'tower-podium'))));
+    expect(one.feasible).toBe(true);
+    expect(one.notes.some((n) => /Twin towers|-tower cluster/.test(n))).toBe(false);
+    expect(one.notes.some((n) => /^Tower of \d+ floors/.test(n))).toBe(true);
+    const two = run('giant', sculpted('tropical-wellness', (s) => (s.massing.towerCount = 2)));
+    expect(two.feasible).toBe(true);
+    expect(two.notes.some((n) => /^Twin towers/.test(n))).toBe(true);
+    reconcile(one);
+    reconcile(two);
+    // a small plot cannot take twins: a note says so
+    const tight = run('bearing', sculpted('tropical-wellness', (s) => (s.massing.towerCount = 3)));
+    expect(tight.notes.some((n) => /The brief asks for 3 towers/.test(n))).toBe(true);
+  }, SLOW);
+
+  it('is deterministic and stays backward compatible with specs that predate the sculpting fields', () => {
+    const fx = SCULPTED_FIXTURES[0].spec;
+    expect(JSON.stringify(run('chaloem', fx))).toBe(JSON.stringify(run('chaloem', fx)));
+    // an old spec (no sculpting, materials or elements) parses with neutral defaults and builds what it always built
+    const old = structuredClone(CUSTOM_PRESETS[2].spec) as Record<string, any>;
+    for (const k of ['twistPerFloorDeg', 'taperTopRatio', 'cornerChamferM', 'towerCount', 'tiers']) delete old.massing[k];
+    for (const k of ['pattern', 'podiumHex', 'glassHex', 'glassOpacity', 'slabEdgeHex']) delete old.facade[k];
+    delete old.customElements;
+    const s = sanitizeCustomSpec(old);
+    expect(sculptOf(s)).toEqual({ twistPerFloorDeg: 0, taperTopRatio: 1, cornerChamferM: 0, towerCount: null, tiers: [] });
+    expect(s.facade.pattern).toBe('standard');
+    expect(s.facade.glassOpacity).toBe(0.78);
+    expect(s.customElements).toEqual([]);
+    expect(JSON.stringify(run('bearing', s).floors)).toBe(JSON.stringify(run('bearing', CUSTOM_PRESETS[2].spec).floors));
+  }, SLOW);
+
+  it('the sanitizer clamps wild values instead of rejecting the spec', () => {
+    const s = sanitizeCustomSpec({
+      ...structuredClone(CUSTOM_PRESETS[0].spec),
+      massing: { ...CUSTOM_PRESETS[0].spec.massing, twistPerFloorDeg: 90, taperTopRatio: 0.1, cornerChamferM: 50, towerCount: 9, tiers: Array.from({ length: 9 }, () => ({ fromFrac: 0.9, toFrac: 0.2, scaleX: 3, rotationDeg: 400, facadeHex: 'red' })) },
+      facade: { ...CUSTOM_PRESETS[0].spec.facade, glassOpacity: 2, glassHex: 'nope', podiumHex: '#ABCDEF' },
+      customElements: [{ id: 'A b!', kind: 'warp-drive', widthM: 900, repeatCount: 50 }, { id: 'a-b' }, {}],
+    });
+    expect(sculptOf(s)).toMatchObject({ twistPerFloorDeg: 12, taperTopRatio: 0.45, cornerChamferM: 8, towerCount: 4 });
+    expect(s.massing.tiers!.length).toBe(6);
+    expect(s.massing.tiers![0]).toMatchObject({ fromFrac: 0.2, toFrac: 0.9, scaleX: 1.25, rotationDeg: 45, facadeHex: null });
+    expect(s.facade).toMatchObject({ glassOpacity: 0.95, glassHex: null, podiumHex: '#abcdef' });
+    const ids = s.customElements!.map((e) => e.id);
+    expect(new Set(ids).size).toBe(3);
+    expect(s.customElements![0]).toMatchObject({ kind: 'box', widthM: 40, repeatCount: 12 });
+    expect(CustomBuildingSpecSchema.safeParse(s).success).toBe(true);
+  }, SLOW);
+});
+
+describe('custom design: freeform elements', () => {
+  it('fits every element on the plot / inside the footprint, under the 2 : 1 plane and the 23 m cap', () => {
+    for (const site of Object.keys(SITES)) {
+      const spec = SCULPTED_FIXTURES[0].spec;
+      const d = run(site, spec);
+      expect(d.feasible, d.reason).toBe(true);
+      expect(d.notes.some((n) => /^Custom elements: \d+ of 15 placed/.test(n))).toBe(true);
+      const kept = d.customSpec!.customElements!;
+      expect(kept.length).toBeGreaterThan(0);
+      const { input, env } = envFor(site, spec, d.regime);
+      const planes = env.planes.filter((pl) => pl.kind === 'plane');
+      const plot = ringsToPaths([input.plot]);
+      const ground = intersectD(ringsToPaths(d.floors[0].rings), ringsToPaths(env.footprint), FillRule.NonZero, 3);
+      const inst = customElementInstances(d);
+      expect(inst.length).toBe(kept.reduce((s, e) => s + e.repeatCount, 0));
+      for (const e of inst) {
+        const ring = elementCorners(e);
+        const region = e.anchor === 'ground' ? plot : ground;
+        expect(pathsArea(differenceD(ringsToPaths([ring]), region, FillRule.NonZero, 3)), e.id).toBeLessThan(0.02);
+        for (const p of ring) expect(e.z0 + e.h, e.id).toBeLessThanOrEqual(heightAt(planes, p) + 1e-6);
+        if (d.regime === 'B') expect(e.z0 + e.h).toBeLessThan(DECK_MAX + 1e-6);
+        expect(e.z0).toBeGreaterThanOrEqual(0);
+        expect([e.w, e.d, e.h, ...e.c].every(Number.isFinite)).toBe(true);
+      }
+      // the fitted spec is stable: fitting it again changes nothing
+      const again = run(site, d.customSpec!);
+      expect(again.customSpec!.customElements).toEqual(kept);
+    }
+  }, SLOW);
+
+  it('anchors: roof items sit on the top deck, podium items on the podium roof, ground items on the ground', () => {
+    const d = run('bearing', SCULPTED_FIXTURES[0].spec);
+    const top = Math.max(...d.floors.map((f) => f.z1));
+    const podium = Math.max(...d.floors.filter((f) => f.part === 'podium').map((f) => f.z1));
+    for (const e of customElementInstances(d)) {
+      if (e.anchor === 'roof') expect(e.z0).toBeCloseTo(top, 6);
+      if (e.anchor === 'podium') expect(e.z0).toBeCloseTo(podium, 6);
+      if (e.anchor === 'ground') expect(e.z0).toBe(0);
+    }
+    // a radial ring spreads its copies around the centre; a row lines them up
+    const ring = customElementInstances(d).filter((e) => e.id === 'palm-ring');
+    const row = customElementInstances(d).filter((e) => e.id === 'colonnade');
+    expect(ring.length).toBe(6);
+    expect(row.length).toBe(8);
+    const cx = ring.reduce((s, e) => s + e.c[0], 0) / ring.length;
+    const cy = ring.reduce((s, e) => s + e.c[1], 0) / ring.length;
+    const radii = ring.map((e) => Math.hypot(e.c[0] - cx, e.c[1] - cy));
+    expect(Math.max(...radii) - Math.min(...radii)).toBeLessThan(1e-6);
+  }, SLOW);
+
+  it('drops an element with no legal room and says so; a too-tall spire is trimmed under the plane', () => {
+    const spec = sanitizeCustomSpec({
+      ...structuredClone(CUSTOM_PRESETS[2].spec),
+      massing: { ...CUSTOM_PRESETS[2].spec.massing, preferredRegime: 'B', maxStoreys: 4 },
+      customElements: [
+        { id: 'giant-box', kind: 'box', anchor: 'roof', widthM: 40, depthM: 40, heightM: 35, zOffsetM: 24 },
+        { id: 'tall-spire', kind: 'spire', anchor: 'roof', widthM: 2, depthM: 2, heightM: 35 },
+      ],
+    });
+    const d = run('samthahan', spec);
+    expect(d.regime).toBe('B');
+    const kept = d.customSpec!.customElements!;
+    expect(kept.map((e) => e.id)).toEqual(['tall-spire']);
+    expect(kept[0].heightM).toBeLessThan(35);
+    expect(d.notes.some((n) => /'giant-box' dropped/.test(n) && /'tall-spire' trimmed/.test(n))).toBe(true);
+    for (const e of customElementInstances(d)) expect(e.z0 + e.h).toBeLessThan(23);
+    // the cap binds the spire: it rises to just under 23 m
+    expect(Math.max(...customElementInstances(d).map((e) => e.z0 + e.h))).toBeGreaterThan(22);
+  }, SLOW);
+});
+
+describe('custom design: sculpted 3D model', () => {
+  it('builds finite, non-empty meshes for every element kind, pattern and sculpt, on the plot', () => {
+    for (const site of ['bearing', 'giant', 'samthahan']) {
+      for (const fx of SCULPTED_FIXTURES) {
+        const d = run(site, fx.spec);
+        const input = SITES[site](fx.spec.legalBasis);
+        const o = designObject(d, fx.spec.legalBasis, input.plot);
+        const st = meshStats(o, input.plot);
+        expect(st.bad).toBe(0);
+        expect(st.merged).toBeGreaterThan(1000);
+        expect(st.off).toBeLessThan(0.01);
+        // nothing (elements included) rises above the 2 : 1 plane's reach: the top deck plus the roof items' fitted heights
+        const tops = customElementInstances(d).map((e) => e.z0 + e.h);
+        expect(st.builtTop).toBeLessThanOrEqual(Math.max(Math.max(...d.floors.map((f) => f.z1)) + 1.45, ...tops) + 1e-3);
+        disposeGroup(o);
+      }
+      for (const pattern of FACADE_PATTERNS) {
+        const spec = sculpted('tropical-wellness', (s) => ((s.facade.pattern = pattern), (s.massing.twistPerFloorDeg = 1.5)));
+        const d = run(site, spec);
+        const o = designObject(d, spec.legalBasis, SITES[site](spec.legalBasis).plot);
+        const st = meshStats(o, SITES[site](spec.legalBasis).plot);
+        expect(st.bad, pattern).toBe(0);
+        expect(st.off, pattern).toBeLessThan(0.01);
+        disposeGroup(o);
+      }
+    }
+  }, SLOW);
+
+  it('each element kind adds its own geometry', () => {
+    const base = run('bearing', preset('tropical-wellness'));
+    const plot = SITES.bearing('hotel').plot;
+    const count = (d: Design) => meshStats(designObject(d, 'hotel', plot), plot);
+    const plain = count(base);
+    for (const kind of ELEMENT_KINDS) {
+      const spec = sanitizeCustomSpec({
+        ...structuredClone(preset('tropical-wellness')),
+        customElements: [{ id: kind, kind, anchor: kind === 'helipad' || kind === 'dome' || kind === 'spire' ? 'roof' : 'ground', xFrac: 0.3, yFrac: 0.5, widthM: 6, depthM: 5, heightM: 4, material: kind === 'glass-atrium' ? 'glass' : 'stone' }],
+      });
+      const d = run('bearing', spec);
+      expect(d.customSpec!.customElements!.length, kind).toBe(1);
+      const st = count(d);
+      expect(st.bad, kind).toBe(0);
+      expect(st.merged + st.instanced, kind).toBeGreaterThan(plain.merged + plain.instanced);
+    }
+  }, SLOW);
+
+  it('per-tier colours, the podium colour and the glass tint each get their own materials', () => {
+    const fx = SCULPTED_FIXTURES.find((f) => f.id === 'jenga-skyboxes')!.spec;
+    const d = run('giant', fx);
+    const o = designObject(d, fx.legalBasis, SITES.giant(fx.legalBasis).plot);
+    const colours = new Set(
+      materialsOf(o)
+        .filter((m): m is MeshStandardMaterial => !m.userData.shared && !!(m as MeshStandardMaterial).color && !(m as MeshStandardMaterial).map)
+        .map((m) => m.color.getHexString()),
+    );
+    for (const hex of ['b0613d', 'f2efe8', '30353b']) expect(colours.has(hex), hex).toBe(true);
+    // three tier looks + the base look paint distinct facades
+    expect(facadesOf(o).length).toBeGreaterThanOrEqual(4);
+    disposeGroup(o);
+  }, SLOW);
 });

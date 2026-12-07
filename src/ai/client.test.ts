@@ -14,6 +14,7 @@ import {
 } from './client';
 import type { CustomBuildingSpec } from '../engine/customSpec';
 import { CUSTOM_PRESETS } from '../engine/customSpec.fixtures';
+import { sculptOf } from '../engine/customSpec';
 
 const SITE: SiteBriefContext = {
   areaM2: 3521,
@@ -89,6 +90,14 @@ describe('buildAgentSystemPrompt', () => {
     expect(p).toContain('Sukhumvit Road');
     expect(p).toContain('Tropical Wellness Resort');
     expect(p).toContain('update_facade_and_crown');
+  });
+
+  it('tells the model it is not limited to presets, names the sculpting tools, and keeps the legal guarantee', () => {
+    const p = buildAgentSystemPrompt(SITE, CUSTOM_PRESETS[0].spec);
+    expect(p).toContain('NOT limited to presets');
+    for (const word of ['sculpt_custom_elements', 'twistPerFloorDeg', 'taperTopRatio', 'tiers', 'diagrid', 'glassHex', 'dome', 'cantilever']) expect(p).toContain(word);
+    expect(p).toMatch(/clips every sculpted floor to the setbacks and the 2:1/);
+    expect(p).toMatch(/1–2 crisp/);
   });
 
   it('warns the agent when high-rise is blocked on a narrow soi', () => {
@@ -404,5 +413,232 @@ describe('runBuildingAgent (agentic tool-calling loop)', () => {
 
     const err = new AiClientError('unknown', `Echo: ${FAKE_KEYS.google}`);
     expect(formatAiError(err, 'google', FAKE_KEYS.google)).not.toContain(FAKE_KEYS.google);
+  });
+});
+
+// ------------------------------------------------------------------------------------------- creative tools
+
+type ClaudeStep = { tools?: { name: string; input: Record<string, unknown> }[]; text?: string };
+
+/** A fake Claude endpoint that plays the given steps in order, recording each request body. */
+function claudeScript(steps: ClaudeStep[], bodies: unknown[] = []) {
+  let i = 0;
+  globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+    bodies.push(JSON.parse(String(init?.body ?? '{}')));
+    const step = steps[Math.min(i, steps.length - 1)];
+    i++;
+    const content = step.tools
+      ? step.tools.map((t, k) => ({ type: 'tool_use', id: `toolu_${i}_${k}`, name: t.name, input: t.input }))
+      : [{ type: 'text', text: step.text ?? 'Done.' }];
+    return jsonResponse({
+      id: `msg_${i}`,
+      type: 'message',
+      role: 'assistant',
+      model: 'claude-opus-5-5',
+      content,
+      stop_reason: step.tools ? 'tool_use' : 'end_turn',
+      usage: { input_tokens: 10, output_tokens: 10 },
+    });
+  }) as typeof fetch;
+  return () => i;
+}
+
+describe('runBuildingAgent: sculpting, materials and freeform elements across turns', () => {
+  it('sculpts tiers and twist, restyles the glass and adds / updates / removes / replaces / clears elements live', async () => {
+    const live: CustomBuildingSpec[] = [];
+    const bodies: unknown[] = [];
+    // ---- turn 1: sculpt the tower, add a roof dome and a colonnade, restyle the facade
+    claudeScript(
+      [
+        {
+          tools: [
+            {
+              name: 'update_massing_and_floors',
+              input: {
+                twistPerFloorDeg: 3,
+                taperTopRatio: 0.8,
+                cornerChamferM: 2.5,
+                towerCount: 1,
+                tiers: [{ fromFrac: 0.4, toFrac: 0.6, scaleX: 1.2, offsetXFrac: 0.3, skyGarden: true, facadeHex: '#B0613D' }],
+              },
+            },
+            {
+              name: 'sculpt_custom_elements',
+              input: {
+                mode: 'add',
+                elements: [
+                  { id: 'roof-dome', kind: 'dome', anchor: 'roof', widthM: 10, depthM: 10, heightM: 6, material: 'glass', colorHex: '#9fd0e8' },
+                  { id: 'colonnade', kind: 'cylinder', anchor: 'ground', yFrac: -0.7, widthM: 1, depthM: 1, heightM: 5, repeatCount: 8, repeatAxis: 'x' },
+                ],
+              },
+            },
+            { name: 'update_facade_and_crown', input: { pattern: 'diagrid', glassHex: '#1F6F5C', glassOpacity: 0.6, podiumHex: '#3b3b3f', slabEdgeHex: 'bogus' } },
+          ],
+        },
+        { text: 'Twisted the tower with a cantilevered terracotta sky-box, a glass roof dome, a stone colonnade and an emerald diagrid skin.' },
+      ],
+      bodies,
+    );
+    const r1 = await runBuildingAgent({
+      modelId: 'claude-opus-5-5',
+      apiKey: FAKE_KEYS.anthropic,
+      prompt: 'Make it a twisting tower with a terracotta sky-box, a roof dome, a colonnade and an emerald diagrid',
+      site: SITE,
+      currentSpec: CUSTOM_PRESETS[0].spec,
+      history: [],
+      onSpecUpdate: (sp) => live.push(sp),
+      evaluateSpec: () => ({ feasible: true, regime: 'C', floors: 19, gfaM2: 16000, heightM: 64, units: 180, unitLabel: 'suites', farUsed: 4.5, osrPct: 12, failedChecks: [] }),
+    });
+    const toolNames = ((bodies[0] as { tools?: { name: string }[] }).tools ?? []).map((t) => t.name);
+    for (const n of ['get_current_design', 'create_building', 'update_massing_and_floors', 'update_facade_and_crown', 'update_roof_and_grounds', 'sculpt_custom_elements'])
+      expect(toolNames).toContain(n);
+    expect(live.length).toBe(3);
+    // the massing update leaves the program and facade alone, and clamps / normalises the tier
+    expect(sculptOf(live[0])).toMatchObject({ twistPerFloorDeg: 3, taperTopRatio: 0.8, cornerChamferM: 2.5, towerCount: 1 });
+    expect(live[0].massing.tiers![0]).toMatchObject({ fromFrac: 0.4, toFrac: 0.6, scaleX: 1.2, scaleY: 1, offsetXFrac: 0.3, skyGarden: true, facadeHex: '#b0613d' });
+    expect(live[0].facade).toEqual(CUSTOM_PRESETS[0].spec.facade);
+    // elements arrive live, with stable ids, keeping the sculpt
+    expect(live[1].customElements!.map((e) => e.id)).toEqual(['roof-dome', 'colonnade']);
+    expect(live[1].customElements![1]).toMatchObject({ kind: 'cylinder', repeatCount: 8, repeatAxis: 'x', material: 'stone' });
+    expect(sculptOf(live[1]).twistPerFloorDeg).toBe(3);
+    // materials: valid colours lower-cased, an invalid one left at its default
+    expect(live[2].facade).toMatchObject({ pattern: 'diagrid', glassHex: '#1f6f5c', glassOpacity: 0.6, podiumHex: '#3b3b3f', slabEdgeHex: null });
+    expect(live[2].customElements!.length).toBe(2);
+    expect(r1.spec!.facade.pattern).toBe('diagrid');
+    expect(r1.toolEvents.map((t) => t.label)).toEqual(expect.arrayContaining([expect.stringMatching(/twist/), expect.stringMatching(/Sculpted dome, cylinder/), expect.stringMatching(/diagrid pattern/)]));
+    expect(JSON.stringify(bodies[1])).toContain('16000');
+
+    // ---- turn 2: tweak the dome by id, drop the colonnade, add a helipad; the history carries on
+    live.length = 0;
+    claudeScript([
+      {
+        tools: [
+          { name: 'sculpt_custom_elements', input: { mode: 'add', elements: [{ id: 'roof-dome', colorHex: '#c9a54a', material: 'metal', heightM: 8 }, { id: 'helipad', kind: 'helipad', anchor: 'roof', yFrac: 0.4 }] } },
+          { name: 'sculpt_custom_elements', input: { mode: 'remove', ids: ['COLONNADE'] } },
+        ],
+      },
+      { text: 'Gilded the dome, removed the colonnade and added a rooftop helipad.' },
+    ]);
+    const r2 = await runBuildingAgent({
+      modelId: 'claude-opus-5-5',
+      apiKey: FAKE_KEYS.anthropic,
+      prompt: 'Make the dome gold and taller, drop the colonnade, add a helipad',
+      site: SITE,
+      currentSpec: r1.spec,
+      history: r1.messages,
+      onSpecUpdate: (sp) => live.push(sp),
+    });
+    expect(live.length).toBe(2);
+    const dome = live[0].customElements!.find((e) => e.id === 'roof-dome')!;
+    // a surgical update: only the sent fields change
+    expect(dome).toMatchObject({ kind: 'dome', anchor: 'roof', widthM: 10, heightM: 8, colorHex: '#c9a54a', material: 'metal' });
+    expect(live[0].customElements!.map((e) => e.id)).toEqual(['roof-dome', 'colonnade', 'helipad']);
+    expect(live[1].customElements!.map((e) => e.id)).toEqual(['roof-dome', 'helipad']);
+    expect(r2.messages).toHaveLength(4);
+    expect(sculptOf(r2.spec!).tiers.length).toBe(1);
+    expect(r2.spec!.facade.glassHex).toBe('#1f6f5c');
+
+    // ---- turn 3: replace the whole set, then clear it, then clear the sculpting
+    live.length = 0;
+    claudeScript([
+      {
+        tools: [
+          { name: 'sculpt_custom_elements', input: { mode: 'replace', elements: [{ id: 'grove', kind: 'tree-grove', anchor: 'ground', widthM: 12, depthM: 8, heightM: 7, material: 'foliage' }] } },
+          { name: 'sculpt_custom_elements', input: { mode: 'clear' } },
+          { name: 'update_massing_and_floors', input: { tiers: null, towerCount: null, twistPerFloorDeg: 0 } },
+        ],
+      },
+      { text: 'Back to a calm straight tower without extras.' },
+    ]);
+    const r3 = await runBuildingAgent({
+      modelId: 'claude-opus-5-5',
+      apiKey: FAKE_KEYS.anthropic,
+      prompt: 'Try just a grove… actually no extras at all, and drop the sculpting',
+      site: SITE,
+      currentSpec: r2.spec,
+      history: r2.messages,
+      onSpecUpdate: (sp) => live.push(sp),
+    });
+    expect(live[0].customElements!.map((e) => e.id)).toEqual(['grove']);
+    expect(live[1].customElements).toEqual([]);
+    expect(sculptOf(live[2])).toMatchObject({ twistPerFloorDeg: 0, towerCount: null, tiers: [] });
+    // untouched sculpt settings survive
+    expect(sculptOf(live[2])).toMatchObject({ taperTopRatio: 0.8, cornerChamferM: 2.5 });
+    expect(r3.reply).toContain('calm');
+  });
+
+  it('create_building takes the full creative brief in one call; Gemini can sculpt too', async () => {
+    const live: CustomBuildingSpec[] = [];
+    claudeScript([
+      {
+        tools: [
+          {
+            name: 'create_building',
+            input: {
+              name: 'Jenga Lantern',
+              tagline: 'Shifted sky-boxes over a stone arcade',
+              legalBasis: 'condo',
+              twistPerFloorDeg: -2,
+              tiers: [
+                { fromFrac: 0.2, toFrac: 0.5, offsetXFrac: 0.25 },
+                { fromFrac: 0.5, toFrac: 0.8, offsetXFrac: -0.25, facadeHex: '#30353b' },
+              ],
+              pattern: 'vertical-louvres',
+              glassHex: '#8a6a3a',
+              customElements: [{ id: 'arcade', kind: 'arch', anchor: 'ground', yFrac: -0.8, widthM: 5, depthM: 1.5, heightM: 6, repeatCount: 5 }],
+            },
+          },
+        ],
+      },
+      { text: 'Created Jenga Lantern.' },
+    ]);
+    const res = await runBuildingAgent({
+      modelId: 'claude-sonnet-5-5',
+      apiKey: FAKE_KEYS.anthropic,
+      prompt: 'A Jenga tower with a stone arcade',
+      site: SITE,
+      currentSpec: null,
+      history: [],
+      onSpecUpdate: (sp) => live.push(sp),
+    });
+    expect(live.length).toBe(1);
+    expect(sculptOf(res.spec!)).toMatchObject({ twistPerFloorDeg: -2, taperTopRatio: 1, cornerChamferM: 0 });
+    expect(res.spec!.massing.tiers!.map((t) => t.offsetXFrac)).toEqual([0.25, -0.25]);
+    expect(res.spec!.facade).toMatchObject({ pattern: 'vertical-louvres', glassHex: '#8a6a3a', glassOpacity: 0.78, podiumHex: null });
+    expect(res.spec!.customElements![0]).toMatchObject({ id: 'arcade', kind: 'arch', repeatCount: 5, material: 'stone' });
+
+    // Gemini 4: the same tools, function-call style
+    let call = 0;
+    globalThis.fetch = (async () => {
+      call++;
+      if (call === 1)
+        return jsonResponse({
+          candidates: [
+            {
+              content: {
+                role: 'model',
+                parts: [{ functionCall: { name: 'sculpt_custom_elements', args: { mode: 'add', elements: [{ id: 'spire', kind: 'spire', anchor: 'roof', heightM: 14, material: 'metal' }] } } }],
+              },
+              finishReason: 'STOP',
+            },
+          ],
+          usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 10, totalTokenCount: 20 },
+        });
+      return jsonResponse({
+        candidates: [{ content: { role: 'model', parts: [{ text: 'Added a metal spire.' }] }, finishReason: 'STOP' }],
+        usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 10, totalTokenCount: 20 },
+      });
+    }) as unknown as typeof fetch;
+    const g = await runBuildingAgent({
+      modelId: 'gemini-4-carbon',
+      apiKey: FAKE_KEYS.google,
+      prompt: 'Add a spire',
+      site: SITE,
+      currentSpec: res.spec,
+      history: res.messages,
+      onSpecUpdate: () => {},
+    });
+    expect(g.spec!.customElements!.map((e) => e.id)).toEqual(['arcade', 'spire']);
+    expect(g.spec!.massing.tiers!.length).toBe(2);
   });
 });

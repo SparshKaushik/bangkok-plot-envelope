@@ -1,6 +1,6 @@
 // Test fixtures: hand-tuned CustomBuildingSpec references covering every massing style, cladding, crown and amenity.
 // Only the test suites import this file, so none of it reaches the production bundle.
-import { sanitizeCustomSpec, type CustomBuildingSpec } from './customSpec';
+import { sanitizeCustomSpec, type CustomBuildingSpec, type CustomElementInput } from './customSpec';
 
 /** Four reference specs that exercise every renderer feature; used only by the test suites (not shipped in the UI). */
 export const CUSTOM_PRESETS: { id: string; prompt: string; spec: CustomBuildingSpec }[] = [
@@ -207,6 +207,56 @@ export const CUSTOM_PRESETS: { id: string; prompt: string; spec: CustomBuildingS
         pavilions: false,
         pathLighting: true,
       },
+    }),
+  },
+];
+
+/** Every element kind once, with repeats, on every anchor: exercises the custom-element fitting and renderer. */
+export const EVERY_ELEMENT: CustomElementInput[] = [
+  { id: 'gate-arch', kind: 'arch', anchor: 'ground', xFrac: 0, yFrac: -0.8, widthM: 6, depthM: 1.2, heightM: 6, material: 'stone', colorHex: '#e8dcc4' },
+  { id: 'colonnade', kind: 'cylinder', anchor: 'ground', xFrac: 0, yFrac: -0.7, widthM: 1, depthM: 1, heightM: 5, repeatCount: 8, repeatAxis: 'x', material: 'stone' },
+  { id: 'lotus-pool', kind: 'water-pool', anchor: 'ground', xFrac: 0.5, yFrac: 0.6, widthM: 10, depthM: 5, heightM: 0.45, material: 'water', colorHex: '#2bc4c4' },
+  { id: 'palm-ring', kind: 'tree-grove', anchor: 'ground', xFrac: -0.55, yFrac: 0.55, widthM: 4, depthM: 4, heightM: 7, repeatCount: 6, repeatAxis: 'radial', material: 'foliage', colorHex: '#3f7d3c' },
+  { id: 'teak-sala', kind: 'pergola', anchor: 'ground', xFrac: 0.6, yFrac: -0.2, widthM: 5, depthM: 4, heightM: 3, material: 'wood', colorHex: '#8a5a32' },
+  { id: 'gold-sculpture', kind: 'sculpture', anchor: 'ground', xFrac: -0.4, yFrac: -0.5, widthM: 2.5, depthM: 2.5, heightM: 4.5, material: 'metal', colorHex: '#c9a54a' },
+  { id: 'podium-atrium', kind: 'glass-atrium', anchor: 'podium', xFrac: -0.5, yFrac: -0.4, widthM: 8, depthM: 8, heightM: 5, material: 'glass' },
+  { id: 'podium-box', kind: 'box', anchor: 'podium', xFrac: 0.6, yFrac: -0.5, widthM: 6, depthM: 4, heightM: 3, material: 'concrete', colorHex: '#9a9a9a' },
+  { id: 'sky-deck', kind: 'cantilever-deck', anchor: 'mid', xFrac: 0, yFrac: -0.6, widthM: 10, depthM: 3, heightM: 1.4, material: 'wood' },
+  { id: 'fin-screen', kind: 'fin-array', anchor: 'mid', xFrac: 0.4, yFrac: 0, zOffsetM: -3, widthM: 8, depthM: 1, heightM: 6, material: 'metal', colorHex: '#8d6b43' },
+  { id: 'link', kind: 'sky-bridge', anchor: 'mid', xFrac: -0.4, yFrac: 0, widthM: 8, depthM: 4, heightM: 4, material: 'glass' },
+  { id: 'roof-dome', kind: 'dome', anchor: 'roof', xFrac: -0.3, yFrac: 0, widthM: 8, depthM: 8, heightM: 6, material: 'glass', colorHex: '#9fd0e8' },
+  { id: 'roof-spire', kind: 'spire', anchor: 'roof', xFrac: 0.4, yFrac: 0.2, widthM: 2, depthM: 2, heightM: 12, material: 'metal' },
+  { id: 'helipad', kind: 'helipad', anchor: 'roof', xFrac: 0, yFrac: 0.3, widthM: 10, depthM: 10, heightM: 0.3, material: 'concrete' },
+  { id: 'lanterns', kind: 'cylinder', anchor: 'roof', xFrac: 0, yFrac: -0.6, widthM: 1, depthM: 1, heightM: 1.2, repeatCount: 5, repeatAxis: 'x', material: 'emissive', colorHex: '#ffd384' },
+];
+
+/** Sculpted references: twist, taper, chamfer, tiers, tower count, patterns, glass and every element kind (tests only). */
+export const SCULPTED_FIXTURES: { id: string; spec: CustomBuildingSpec }[] = [
+  {
+    id: 'twisting-diagrid',
+    spec: sanitizeCustomSpec({
+      ...structuredClone(CUSTOM_PRESETS[0].spec),
+      name: 'Twisting Diagrid',
+      massing: { ...CUSTOM_PRESETS[0].spec.massing, twistPerFloorDeg: 2.5, taperTopRatio: 0.75, cornerChamferM: 3 },
+      facade: { ...CUSTOM_PRESETS[0].spec.facade, pattern: 'diagrid', glassHex: '#1f6f5c', glassOpacity: 0.6, podiumHex: '#3b3b3f', slabEdgeHex: '#e8e2d4' },
+      customElements: EVERY_ELEMENT,
+    }),
+  },
+  {
+    id: 'jenga-skyboxes',
+    spec: sanitizeCustomSpec({
+      ...structuredClone(CUSTOM_PRESETS[1].spec),
+      name: 'Jenga Sky-Boxes',
+      massing: {
+        ...CUSTOM_PRESETS[1].spec.massing,
+        style: 'tower-podium',
+        tiers: [
+          { fromFrac: 0.25, toFrac: 0.45, scaleX: 0.8, offsetXFrac: 0.25, skyGarden: true, facadeHex: '#b0613d' },
+          { fromFrac: 0.45, toFrac: 0.7, scaleY: 0.85, offsetXFrac: -0.25, rotationDeg: 8, facadeHex: '#f2efe8' },
+          { fromFrac: 0.7, toFrac: 1, scaleX: 1.2, scaleY: 1.1, facadeHex: '#30353b' },
+        ],
+      },
+      facade: { ...CUSTOM_PRESETS[1].spec.facade, pattern: 'horizontal-fins', glassHex: '#8a6a3a' },
     }),
   },
 ];

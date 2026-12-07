@@ -10,6 +10,10 @@ import {
   CLADDING_STYLES,
   CROWN_STYLES,
   CustomBuildingSpecSchema,
+  ELEMENT_ANCHORS,
+  ELEMENT_KINDS,
+  ELEMENT_MATERIALS,
+  FACADE_PATTERNS,
   FIN_FINISHES,
   GLOW_PALETTES,
   LANDSCAPE_THEMES,
@@ -17,9 +21,13 @@ import {
   ROOF_AMENITIES,
   SPORTS_FEATURES,
   STREET_STYLES,
+  REPEAT_AXES,
   WATER_FEATURES,
+  elementsOf,
   sanitizeCustomSpec,
+  sculptOf,
   type CustomBuildingSpec,
+  type CustomElement,
 } from '../engine/customSpec';
 import { findModel, findProvider, type AiProviderId } from './models';
 
@@ -305,6 +313,20 @@ function defaultBaseSpec(site: SiteBriefContext): CustomBuildingSpec {
 // ---------------------------------------------------------------------------------------------------------------------
 // System prompt
 
+/** A one-line summary of a spec for the system prompt: programme, form, sculpting, materials and elements. */
+function describeSpec(spec: CustomBuildingSpec): string {
+  const sc = sculptOf(spec);
+  const sculpt: string[] = [];
+  if (sc.twistPerFloorDeg) sculpt.push(`${sc.twistPerFloorDeg}°/floor twist`);
+  if (sc.taperTopRatio !== 1) sculpt.push(`top ratio ${sc.taperTopRatio}`);
+  if (sc.cornerChamferM) sculpt.push(`${sc.cornerChamferM} m chamfers`);
+  if (sc.towerCount) sculpt.push(`${sc.towerCount} tower${sc.towerCount === 1 ? '' : 's'}`);
+  if (sc.tiers.length) sculpt.push(`${sc.tiers.length} tier${sc.tiers.length === 1 ? '' : 's'}`);
+  const els = elementsOf(spec);
+  const pattern = spec.facade.pattern && spec.facade.pattern !== 'standard' ? `, ${spec.facade.pattern} pattern` : '';
+  return `"${spec.name}" (${spec.legalBasis} rules, ${spec.massing.style}${sculpt.length ? ` sculpted with ${sculpt.join(', ')}` : ''}, ${spec.facade.cladding} cladding${pattern}, ${spec.crown.style} crown, ${spec.roof.amenity} roof, ${spec.openArea.waterFeature} + ${spec.openArea.sportsFeature}${els.length ? `; elements: ${els.map((e) => `${e.id} (${e.kind} @ ${e.anchor})`).join(', ')}` : ''}).`;
+}
+
 export function buildAgentSystemPrompt(site: SiteBriefContext, currentSpec: CustomBuildingSpec | null): string {
   const area = Math.round(site.areaM2);
   const maxGfa = Math.round(site.areaM2 * site.farCap);
@@ -314,9 +336,7 @@ export function buildAgentSystemPrompt(site: SiteBriefContext, currentSpec: Cust
       ? `Only mid-rise (Regime B, ≤ 23 m) is allowed here. High-rise is blocked (${site.highRiseReason ?? 'road width < 10 m'}). Design a standout mid-rise and mention the cap briefly if the user asks for a tall tower.`
       : `Tight site (${site.highRiseReason ?? 'narrow road or tight setbacks'}): keep massing compact and low.`;
 
-  const currentSummary = currentSpec
-    ? `Active custom building: "${currentSpec.name}" (${currentSpec.legalBasis} rules, ${currentSpec.massing.style}, ${currentSpec.facade.cladding} cladding, ${currentSpec.crown.style} crown, ${currentSpec.roof.amenity} roof, ${currentSpec.openArea.waterFeature} + ${currentSpec.openArea.sportsFeature}).`
-    : 'No custom building is on the map yet.';
+  const currentSummary = currentSpec ? `Active custom building: ${describeSpec(currentSpec)}` : 'No custom building is on the map yet.';
 
   return [
     'You are an interactive Bangkok architectural massing assistant inside a live 3D Bangkok 2013 Comprehensive Plan (zone ย.7) tool.',
@@ -331,6 +351,14 @@ export function buildAgentSystemPrompt(site: SiteBriefContext, currentSpec: Cust
     '- Always use your tools to make changes directly on the 3D building. Every tool call updates the 3D model LIVE while you work and returns the exact reconciled Bangkok ย.7 floor count, GFA, units, and compliance checks.',
     '- When there is no custom building yet (or the user asks for a completely new building), call `create_building` with a full, specific concept.',
     '- When the user asks for a refinement or small tweak to the current building, ONLY call the small surgical update tool(s) needed (`update_massing_and_floors`, `update_facade_and_crown`, `update_roof_and_grounds`) — do not reset unrelated features.',
+    '- Use `sculpt_custom_elements` to add, replace, remove or clear freeform 3D elements by `id` (re-using an id updates that element in place), so later turns can tweak a single dome or colonnade surgically.',
+    '',
+    'CREATIVE FREEDOM — you are NOT limited to presets:',
+    '- Sculpt the massing itself: `twistPerFloorDeg` (−12–12° per floor) for twisting towers, `taperTopRatio` (0.45–1.15) for obelisks or flared crowns, `cornerChamferM` (0–8 m) for octagonal / diamond plans, `towerCount` (1–4) for a monolith, twins or a pavilion cluster, and up to 6 `tiers` (height fractions with scale, offset, rotation, sky garden and their own facade colour) for cantilevered sky-boxes, shifted Jenga blocks, recessed waists, stepped terraces and multi-tone stacks.',
+    '- Dress it boldly: facade `pattern` (diagrid exoskeleton, ribbon, vertical-louvres, horizontal-fins, arched, perforated, checker), a distinct `podiumHex`, a `glassHex` tint (emerald, bronze, champagne, obsidian, cobalt…), `glassOpacity` and `slabEdgeHex` bands, on top of cladding, fins, balconies and crowns.',
+    '- Add bespoke elements: domes, arches, spires, fin arrays, cantilevered decks, sky-bridges, pergolas, glass atriums, pools, tree groves, helipads and sculptures, anchored to the ground, podium, mid-tower or roof, in stone, teak, glass, metal, concrete, glowing, water or foliage, repeated along x / y or in a radial ring (colonnades, lantern rows, palm rings).',
+    '- Think inventive contemporary Bangkok: twisting towers, Jenga sky-boxes, diagrid exoskeletons, arched stone colonnades, rooftop glass domes, bamboo / teak pavilions, floating sky decks, bespoke palettes and site features.',
+    '- Be daring: the deterministic engine clips every sculpted floor to the setbacks and the 2:1 road-width plane at its own height, keeps FAR, open space and parking legal (backing the sculpt off if a check would fail), and fits every element on the plot and under the height limits. Read the returned figures and notes, and adapt.',
     '- Keep your final message SHORT (1–2 crisp, plain-English sentences) summarizing what changed on the 3D model and mentioning any Bangkok ย.7 legal limit that adjusted it (e.g. 23 m mid-rise cap). No bullet lists or markdown walls.',
   ].join('\n');
 }
@@ -340,6 +368,56 @@ export function buildAgentSystemPrompt(site: SiteBriefContext, currentSpec: Cust
 
 const LEGAL_BASIS = ['condo', 'mixed', 'dorm', 'hotel', 'office'] as const;
 const REGIME_PREF = ['auto', 'B', 'C'] as const;
+
+const hexField = (what: string) => z.string().nullable().optional().describe(`${what} as #rrggbb (null resets to the default).`);
+
+const tierInput = z.object({
+  fromFrac: z.number().min(0).max(1).describe('Bottom of the zone as a fraction of the sculptable floors (0 = just above the podium).'),
+  toFrac: z.number().min(0).max(1).describe('Top of the zone (exclusive; 1 = the roof).'),
+  scaleX: z.number().min(0.45).max(1.25).optional().describe('Plan scale along the street (0.45–1.25).'),
+  scaleY: z.number().min(0.45).max(1.25).optional().describe('Plan scale across the depth (0.45–1.25).'),
+  offsetXFrac: z.number().min(-0.35).max(0.35).optional().describe('Shift along the street, fraction of the half-length (−0.35–0.35): cantilevers, Jenga shifts.'),
+  offsetYFrac: z.number().min(-0.35).max(0.35).optional().describe('Shift across the depth, fraction of the half-depth (−0.35–0.35).'),
+  rotationDeg: z.number().min(-45).max(45).optional().describe('Plan rotation of the zone (−45–45°).'),
+  skyGarden: z.boolean().optional().describe('Open the zone’s first floor as a planted sky garden.'),
+  facadeHex: z.string().optional().describe('Facade colour of this zone (#rrggbb): multi-tone stacks.'),
+});
+
+const sculptFields = {
+  twistPerFloorDeg: z.number().min(-12).max(12).optional().describe('Progressive plan rotation per floor in degrees (−12–12; 0 = none): twisting towers.'),
+  taperTopRatio: z.number().min(0.45).max(1.15).optional().describe('Top-floor plan scale vs. the bottom (0.45–1.15; < 1 tapers, > 1 flares; 1 = straight).'),
+  cornerChamferM: z.number().min(0).max(8).optional().describe('Corner chamfer in metres (0–8): octagonal / diamond plans.'),
+  towerCount: z.number().int().min(1).max(4).nullable().optional().describe('Number of towers (1–4) or null for automatic.'),
+  tiers: z.array(tierInput).max(6).nullable().optional().describe('Custom vertical zones (max 6; replaces the current list; null or [] clears).'),
+};
+
+const facadeExtraFields = {
+  pattern: z.enum(FACADE_PATTERNS).optional().describe('Facade pattern: standard, diagrid (3D exoskeleton), ribbon, vertical-louvres, horizontal-fins, arched, perforated, checker.'),
+  podiumHex: hexField('Podium / base colour distinct from the tower'),
+  glassHex: hexField('Glazing tint (emerald, bronze, champagne, obsidian, cobalt…)'),
+  glassOpacity: z.number().min(0.35).max(0.95).optional().describe('Opacity of glass rails, bridges and glass elements (0.35–0.95).'),
+  slabEdgeHex: hexField('Expressed floor-slab band colour'),
+};
+
+const elementInput = z.object({
+  id: z.string().describe('Short stable id, e.g. "roof-dome" or "colonnade" (re-use it to update this element later).'),
+  kind: z.enum(ELEMENT_KINDS).optional().describe('box, cylinder, arch, dome, spire, fin-array, cantilever-deck, sky-bridge, pergola, glass-atrium, water-pool, tree-grove, helipad, sculpture.'),
+  anchor: z.enum(ELEMENT_ANCHORS).optional().describe('ground (the site), podium (podium roof), mid (mid-tower floor), roof (top roof deck).'),
+  xFrac: z.number().min(-0.9).max(0.9).optional().describe('Offset along the street as a fraction of the anchor’s half-length (−0.9–0.9).'),
+  yFrac: z.number().min(-0.9).max(0.9).optional().describe('Offset into the plot as a fraction of the anchor’s half-depth (−0.9 = street side, 0.9 = back).'),
+  zOffsetM: z.number().min(-6).max(24).optional().describe('Vertical offset from the anchor level in metres (−6–24).'),
+  widthM: z.number().min(1).max(40).optional().describe('Width in metres (1–40).'),
+  depthM: z.number().min(1).max(40).optional().describe('Depth in metres (1–40).'),
+  heightM: z.number().min(0.3).max(35).optional().describe('Height in metres (0.3–35).'),
+  rotationDeg: z.number().min(-180).max(180).optional().describe('Plan rotation (−180–180°).'),
+  colorHex: z.string().optional().describe('Colour #rrggbb.'),
+  material: z.enum(ELEMENT_MATERIALS).optional().describe('stone, wood, glass, metal, concrete, emissive, water, foliage.'),
+  opacity: z.number().min(0.2).max(1).optional().describe('Opacity (0.2–1).'),
+  repeatCount: z.number().int().min(1).max(12).optional().describe('Copies (1–12): colonnades, lantern rows, palm rings.'),
+  repeatAxis: z.enum(REPEAT_AXES).optional().describe('x (along the street), y (into the plot) or radial (a ring).'),
+  spacingM: z.number().min(0.5).max(60).nullable().optional().describe('Spacing between copies, or the ring radius (null = automatic).'),
+});
+type ElementInput = z.infer<typeof elementInput>;
 
 const createBuildingInput = z.object({
   name: z.string().describe('Short catchy building name (e.g. "Siam Teak Retreat").'),
@@ -377,6 +455,9 @@ const createBuildingInput = z.object({
   landscape: z.enum(LANDSCAPE_THEMES).optional().describe('Landscaping palette.'),
   pavilions: z.boolean().optional().describe('Shaded garden sala / cabanas.'),
   pathLighting: z.boolean().optional().describe('Warm glowing garden path bollards.'),
+  ...sculptFields,
+  ...facadeExtraFields,
+  customElements: z.array(elementInput).max(24).optional().describe('Freeform 3D elements (max 24).'),
 });
 
 const updateMassingInput = z.object({
@@ -394,6 +475,7 @@ const updateMassingInput = z.object({
   groundRetailShare: z.number().min(0).max(0.75).optional().describe('Ground retail/café share (0–0.75).'),
   avgUnitArea: z.number().min(15).max(160).optional().describe('Average unit/room size in m².'),
   unitLabel: z.string().optional().describe('Unit noun (units, suites, lofts, rooms, offices).'),
+  ...sculptFields,
 });
 
 const updateFacadeInput = z.object({
@@ -409,6 +491,7 @@ const updateFacadeInput = z.object({
   crownStyle: z.enum(CROWN_STYLES).optional().describe('Crown style: illuminated-halo, vertical-fins, thai-pavilion, timber-trellis, stepped-lantern, minimal.'),
   crownAccentHex: z.string().optional().describe('Crown frame #rrggbb hex color.'),
   crownGlowHex: z.string().optional().describe('Crown glow #rrggbb hex color.'),
+  ...facadeExtraFields,
 });
 
 const updateRoofGroundsInput = z.object({
@@ -419,7 +502,114 @@ const updateRoofGroundsInput = z.object({
   landscape: z.enum(LANDSCAPE_THEMES).optional().describe('Landscape theme: tropical-palms, zen-courtyard, mediterranean, urban-plaza.'),
   pavilions: z.boolean().optional().describe('Toggle shaded garden pavilions/cabanas.'),
   pathLighting: z.boolean().optional().describe('Toggle warm glowing path bollards.'),
+  customElements: z.array(elementInput).max(24).optional().describe('Optional: add or update (by id) site / roof elements such as pools, groves, pergolas or helipads.'),
 });
+
+const sculptElementsInput = z.object({
+  mode: z
+    .enum(['add', 'replace', 'remove', 'clear'])
+    .describe('add: add new elements or update existing ones by id (only the given fields change); replace: the list becomes exactly `elements`; remove: delete the `ids`; clear: delete all.'),
+  elements: z.array(elementInput).max(24).optional().describe('Elements for add / replace.'),
+  ids: z.array(z.string()).optional().describe('Element ids to remove.'),
+});
+
+const ELEMENT_DEFAULTS: Omit<CustomElement, 'id'> = {
+  kind: 'box',
+  anchor: 'ground',
+  xFrac: 0,
+  yFrac: 0,
+  zOffsetM: 0,
+  widthM: 6,
+  depthM: 6,
+  heightM: 4,
+  rotationDeg: 0,
+  colorHex: '#d8cbb4',
+  material: 'stone',
+  opacity: 1,
+  repeatCount: 1,
+  repeatAxis: 'x',
+  spacingM: null,
+};
+
+/** One tool element merged over an existing element (or the defaults); only the fields the model sent change. */
+function mergeElement(input: ElementInput, cur?: CustomElement): CustomElement {
+  const base: CustomElement = cur ?? { id: input.id, ...ELEMENT_DEFAULTS };
+  const pick = <K extends keyof ElementInput & keyof CustomElement>(k: K) => (input[k] !== undefined && input[k] !== null ? input[k] : base[k]);
+  return {
+    ...base,
+    id: strOr(input.id, base.id, 24),
+    kind: input.kind ?? base.kind,
+    anchor: input.anchor ?? base.anchor,
+    xFrac: pick('xFrac') as number,
+    yFrac: pick('yFrac') as number,
+    zOffsetM: pick('zOffsetM') as number,
+    widthM: pick('widthM') as number,
+    depthM: pick('depthM') as number,
+    heightM: pick('heightM') as number,
+    rotationDeg: pick('rotationDeg') as number,
+    colorHex: hexOr(input.colorHex, base.colorHex),
+    material: input.material ?? base.material,
+    opacity: pick('opacity') as number,
+    repeatCount: pick('repeatCount') as number,
+    repeatAxis: input.repeatAxis ?? base.repeatAxis,
+    spacingM: input.spacingM === null ? null : input.spacingM !== undefined ? input.spacingM : base.spacingM,
+  };
+}
+
+/** Add new elements or update existing ones by id (ids match case-insensitively). */
+function upsertElements(cur: readonly CustomElement[], inputs: readonly ElementInput[]): CustomElement[] {
+  const out = cur.slice();
+  for (const inp of inputs) {
+    const key = inp.id.trim().toLowerCase();
+    const at = out.findIndex((e) => e.id.toLowerCase() === key);
+    if (at >= 0) out[at] = mergeElement(inp, out[at]);
+    else out.push(mergeElement(inp));
+  }
+  return out;
+}
+
+/** The massing with the sculpting fields the model sent applied (null tiers / towerCount clear them). */
+function applySculpt<M extends CustomBuildingSpec['massing']>(m: M, input: Partial<Record<keyof typeof sculptFields, unknown>>): M {
+  const i = input as { twistPerFloorDeg?: number; taperTopRatio?: number; cornerChamferM?: number; towerCount?: number | null; tiers?: z.infer<typeof tierInput>[] | null };
+  const cur = sculptOf({ massing: m });
+  return {
+    ...m,
+    twistPerFloorDeg: numOr(i.twistPerFloorDeg, cur.twistPerFloorDeg, -12, 12),
+    taperTopRatio: numOr(i.taperTopRatio, cur.taperTopRatio, 0.45, 1.15),
+    cornerChamferM: numOr(i.cornerChamferM, cur.cornerChamferM, 0, 8),
+    towerCount: i.towerCount === null ? null : i.towerCount !== undefined ? numOr(i.towerCount, 1, 1, 4, true) : cur.towerCount,
+    tiers:
+      i.tiers === null
+        ? []
+        : i.tiers !== undefined
+          ? i.tiers.slice(0, 6).map((t) => ({
+              fromFrac: numOr(t.fromFrac, 0, 0, 1),
+              toFrac: numOr(t.toFrac, 1, 0, 1),
+              scaleX: numOr(t.scaleX, 1, 0.45, 1.25),
+              scaleY: numOr(t.scaleY, 1, 0.45, 1.25),
+              offsetXFrac: numOr(t.offsetXFrac, 0, -0.35, 0.35),
+              offsetYFrac: numOr(t.offsetYFrac, 0, -0.35, 0.35),
+              rotationDeg: numOr(t.rotationDeg, 0, -45, 45),
+              skyGarden: !!t.skyGarden,
+              facadeHex: t.facadeHex && HEX.test(t.facadeHex.trim()) ? t.facadeHex.trim().toLowerCase() : null,
+            }))
+          : cur.tiers,
+  };
+}
+
+/** The facade with the material fields the model sent applied (null colours reset to the default). */
+function applyFacadeExtras<F extends CustomBuildingSpec['facade']>(f: F, input: Partial<Record<keyof typeof facadeExtraFields, unknown>>): F {
+  const i = input as { pattern?: F['pattern']; podiumHex?: string | null; glassHex?: string | null; glassOpacity?: number; slabEdgeHex?: string | null };
+  const hex = (v: string | null | undefined, curV: string | null | undefined) => (v === null ? null : v !== undefined ? hexOr(v, curV ?? '') || null : (curV ?? null));
+  return {
+    ...f,
+    pattern: i.pattern ?? f.pattern ?? 'standard',
+    podiumHex: hex(i.podiumHex, f.podiumHex),
+    glassHex: hex(i.glassHex, f.glassHex),
+    glassOpacity: numOr(i.glassOpacity, f.glassOpacity ?? 0.78, 0.35, 0.95),
+    slabEdgeHex: hex(i.slabEdgeHex, f.slabEdgeHex),
+  };
+}
 
 function summarizeLabel(toolName: string, input: Record<string, unknown>): string {
   switch (toolName) {
@@ -435,6 +625,11 @@ function summarizeLabel(toolName: string, input: Record<string, unknown>): strin
       if (input.skyBridge !== undefined) parts.push(input.skyBridge ? 'sky-bridge' : 'no sky-bridge');
       if (input.legalBasis) parts.push(`${input.legalBasis} rules`);
       if (input.groundRetailShare !== undefined) parts.push('ground retail');
+      if (input.twistPerFloorDeg !== undefined) parts.push('twist');
+      if (input.taperTopRatio !== undefined) parts.push('taper');
+      if (input.cornerChamferM !== undefined) parts.push('chamfers');
+      if (input.towerCount !== undefined) parts.push(input.towerCount === null ? 'auto towers' : `${input.towerCount} towers`);
+      if (input.tiers !== undefined) parts.push('tiers');
       return parts.length ? `Updated form: ${parts.join(', ')}` : 'Updated massing & floors';
     }
     case 'update_facade_and_crown': {
@@ -443,6 +638,8 @@ function summarizeLabel(toolName: string, input: Record<string, unknown>): strin
       if (input.balcony) parts.push(`${input.balcony} balconies`);
       if (input.greenWallEvery !== undefined) parts.push(Number(input.greenWallEvery) > 0 ? 'green walls' : 'no green walls');
       if (input.crownStyle) parts.push(`${input.crownStyle} crown`);
+      if (input.pattern) parts.push(`${input.pattern} pattern`);
+      if (input.glassHex !== undefined) parts.push('glass tint');
       return parts.length ? `Updated facade: ${parts.join(', ')}` : 'Updated facade & crown';
     }
     case 'update_roof_and_grounds': {
@@ -452,6 +649,21 @@ function summarizeLabel(toolName: string, input: Record<string, unknown>): strin
       if (input.sportsFeature) parts.push(String(input.sportsFeature));
       if (input.landscape) parts.push(String(input.landscape));
       return parts.length ? `Updated amenities: ${parts.join(', ')}` : 'Updated roof & grounds';
+    }
+    case 'sculpt_custom_elements': {
+      const els = (input.elements as { id?: string; kind?: string }[] | undefined) ?? [];
+      const ids = (input.ids as string[] | undefined) ?? [];
+      const names = els.map((e) => e.kind ?? e.id ?? 'element').slice(0, 3);
+      switch (input.mode) {
+        case 'clear':
+          return 'Cleared custom elements';
+        case 'remove':
+          return `Removed ${ids.length ? ids.slice(0, 3).join(', ') : 'elements'}`;
+        case 'replace':
+          return `Set elements: ${names.join(', ') || 'none'}`;
+        default:
+          return `Sculpted ${names.join(', ') || 'elements'}`;
+      }
     }
     default:
       return toolName;
@@ -493,6 +705,7 @@ export async function runBuildingAgent(args: RunBuildingAgentArgs): Promise<RunB
         crown: clean.crown,
         roof: clean.roof,
         openArea: clean.openArea,
+        customElements: clean.customElements ?? [],
       },
       bangkokY7Result: feedback,
     };
@@ -587,7 +800,10 @@ export async function runBuildingAgent(args: RunBuildingAgentArgs): Promise<RunB
                 pavilions: input.pavilions ?? true,
                 pathLighting: input.pathLighting ?? true,
               },
+              customElements: upsertElements([], input.customElements ?? []),
             };
+            spec.massing = applySculpt({ ...spec.massing, twistPerFloorDeg: 0, taperTopRatio: 1, cornerChamferM: 0, towerCount: null, tiers: [] }, input);
+            spec.facade = applyFacadeExtras({ ...spec.facade, pattern: 'standard', podiumHex: null, glassHex: null, glassOpacity: 0.78, slabEdgeHex: null }, input);
             return commitSpec(spec);
           }),
       }),
@@ -626,6 +842,7 @@ export async function runBuildingAgent(args: RunBuildingAgentArgs): Promise<RunB
                 unitLabel: input.unitLabel !== undefined ? strOr(input.unitLabel, cur.program.unitLabel, 16) : cur.program.unitLabel,
               },
             };
+            next.massing = applySculpt(next.massing, input);
             return commitSpec(next);
           }),
       }),
@@ -657,6 +874,7 @@ export async function runBuildingAgent(args: RunBuildingAgentArgs): Promise<RunB
                 glowHex: hexOr(input.crownGlowHex, cur.crown.glowHex),
               },
             };
+            next.facade = applyFacadeExtras(next.facade, input);
             return commitSpec(next);
           }),
       }),
@@ -682,8 +900,30 @@ export async function runBuildingAgent(args: RunBuildingAgentArgs): Promise<RunB
                 pavilions: input.pavilions ?? cur.openArea.pavilions,
                 pathLighting: input.pathLighting ?? cur.openArea.pathLighting,
               },
+              customElements: input.customElements ? upsertElements(elementsOf(cur), input.customElements) : cur.customElements,
             };
             return commitSpec(next);
+          }),
+      }),
+
+      sculpt_custom_elements: tool({
+        description:
+          'Add, update (by id), replace, remove or clear freeform 3D architectural elements (domes, arches, spires, fin arrays, cantilevered decks, sky-bridges, pergolas, glass atriums, pools, groves, helipads, sculptures; repeatable as colonnades or rings) live in 3D.',
+        inputSchema: sculptElementsInput,
+        execute: async (input) =>
+          trackTool('sculpt_custom_elements', input, () => {
+            const cur = workingSpec ?? defaultBaseSpec(args.site);
+            const have = elementsOf(cur);
+            const drop = new Set((input.ids ?? []).map((x) => x.trim().toLowerCase()));
+            const els =
+              input.mode === 'clear'
+                ? []
+                : input.mode === 'remove'
+                  ? have.filter((e) => !drop.has(e.id.toLowerCase()))
+                  : input.mode === 'replace'
+                    ? upsertElements([], input.elements ?? [])
+                    : upsertElements(have, input.elements ?? []);
+            return commitSpec({ ...cur, customElements: els.slice(0, 24) });
           }),
       }),
     };
@@ -695,7 +935,7 @@ export async function runBuildingAgent(args: RunBuildingAgentArgs): Promise<RunB
       system: buildAgentSystemPrompt(args.site, workingSpec),
       messages: nextMessages,
       tools,
-      stopWhen: stepCountIs(8),
+      stopWhen: stepCountIs(10),
       maxOutputTokens: 2048,
       maxRetries: 2,
       abortSignal: args.signal,
